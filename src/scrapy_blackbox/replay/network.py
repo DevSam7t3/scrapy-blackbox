@@ -2,86 +2,173 @@
 
 from __future__ import annotations
 
+import errno
 import socket
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+import sys
+from collections.abc import Callable
 from typing import Any
 
-# The position of the address among the arguments, without the socket itself.
-SOCKET_METHODS = {"connect": 0, "connect_ex": 0, "sendto": -1, "sendmsg": 3}
-LOOKUPS = ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr")
+from twisted.internet.interfaces import IHostnameResolver, IHostResolution
+from zope.interface import implementer  # type: ignore[import-untyped]
 
-_MISSING: Any = object()
+# Called with a description of what the code tried to reach.
+OnAttempt = Callable[[str], None]
+
+# How to find the address among the arguments of each function. Without one, a
+# message uses a connection that is already open, such as one between two parts of
+# this process.
+SOCKET_METHODS: dict[str, Callable[[Any], Any]] = {
+    "connect": lambda args: args[0],
+    "connect_ex": lambda args: args[0],
+    "sendto": lambda args: args[-1],
+    "sendmsg": lambda args: args[3] if len(args) > 3 else None,
+}
+LOOKUPS: dict[str, Callable[[Any], Any]] = {
+    "getaddrinfo": lambda args: args[:2],
+    "gethostbyaddr": lambda args: args[0],
+    "gethostbyname": lambda args: args[0],
+    "gethostbyname_ex": lambda args: args[0],
+    "getnameinfo": lambda args: args[0],
+}
 
 
 class ConnectionBlockedError(OSError):
     """Code of the project tried to connect to something during a replay."""
 
 
-@contextmanager
-def blocked_connections(on_attempt: Callable[[str], None]) -> Iterator[None]:
-    """Refuse connections and name lookups made with Python's sockets.
+class _Block:
+    """Refuses connections in the whole process while a replay is active.
 
-    This affects the whole process, so run one replay at a time. It does not stop
-    libraries written in C, such as curl and some database drivers, other
-    processes, or connections that were open before.
+    Other code can keep a reference to one of our functions for ever, for example
+    if it is imported during a replay. So each function works normally again when
+    no replay is active, also if it cannot be removed.
     """
-    replacements: list[tuple[Any, str, Any]] = [
-        (socket.socket, name, _refuse_method(name, position, on_attempt))
-        for name, position in SOCKET_METHODS.items()
-    ]
-    replacements += [(socket, name, _refuse_lookup(on_attempt)) for name in LOOKUPS]
-    # The class inherits these methods, so most of them are not its own.
-    originals = [vars(owner).get(name, _MISSING) for owner, name, _ in replacements]
-    try:
-        for owner, name, replacement in replacements:
-            setattr(owner, name, replacement)
-        yield
-    finally:
-        for (owner, name, replacement), original in zip(
-            replacements, originals, strict=True
-        ):
-            if vars(owner).get(name) is not replacement:
-                continue
-            if original is _MISSING:
-                delattr(owner, name)
-            else:
+
+    def __init__(self) -> None:
+        self._watchers: list[OnAttempt] = []
+        self._undo: list[Callable[[], None]] = []
+
+    @property
+    def is_active(self) -> bool:
+        return bool(self._watchers)
+
+    def add(self, on_attempt: OnAttempt) -> None:
+        if not self._watchers:
+            for name, find_address in SOCKET_METHODS.items():
+                self._replace(socket.socket, name, find_address)
+            for name, find_address in LOOKUPS.items():
+                self._replace(socket, name, find_address)
+            self._replace_twisted_resolver()
+        self._watchers.append(on_attempt)
+
+    def remove(self, on_attempt: OnAttempt) -> None:
+        self._watchers.remove(on_attempt)
+        if not self._watchers:
+            for undo in self._undo:
+                undo()
+            self._undo.clear()
+
+    def report(self, address: Any) -> str:
+        """Tell every replay about an attempt, and return the error message."""
+        target = _describe(address)
+        for on_attempt in self._watchers.copy():
+            on_attempt(target)
+        return f"Connections are blocked during a replay. This one was to {target}"
+
+    def _replace(
+        self, owner: Any, name: str, find_address: Callable[[Any], Any]
+    ) -> None:
+        is_own = name in vars(owner)
+        original = getattr(owner, name)
+        is_method = owner is socket.socket
+
+        def refuse(*args: Any, **kwargs: Any) -> Any:
+            found = [*args, *kwargs.values()][is_method:]
+            address = find_address(found) if found else ""
+            if not self.is_active or address is None:
+                return original(*args, **kwargs)
+            raise ConnectionBlockedError(errno.EACCES, self.report(address))
+
+        def undo() -> None:
+            if vars(owner).get(name) is not refuse:
+                return
+            if is_own:
                 setattr(owner, name, original)
+            else:
+                # The class inherits this method.
+                delattr(owner, name)
+
+        setattr(owner, name, refuse)
+        self._undo.append(undo)
+
+    def _replace_twisted_resolver(self) -> None:
+        """Twisted keeps its own reference to getaddrinfo()."""
+        if "twisted.internet.reactor" not in sys.modules:
+            return
+        reactor: Any = sys.modules["twisted.internet.reactor"]
+        if not hasattr(reactor, "installNameResolver"):
+            return
+        simple_resolver = reactor.resolver
+        refusing = _RefusingResolver(self)
+        refusing.original = reactor.installNameResolver(refusing)
+
+        def undo() -> None:
+            if reactor.nameResolver is refusing:
+                reactor.installNameResolver(refusing.original)
+                reactor.resolver = simple_resolver
+
+        self._undo.append(undo)
 
 
-def _refuse_method(
-    name: str, position: int, on_attempt: Callable[[str], None]
-) -> Callable[..., Any]:
-    original = getattr(socket.socket, name)
+@implementer(IHostResolution)
+class _NoResolution:
+    def __init__(self, name: str) -> None:
+        self.name = name
 
-    def method(self: socket.socket, *args: Any) -> Any:
-        if name == "sendmsg" and len(args) <= position:
-            # Without an address it uses a connection that is already open, such
-            # as one between two parts of this process.
-            return original(self, *args)
-        raise _blocked(args[position] if args else None, on_attempt)
-
-    return method
+    def cancel(self) -> None:
+        pass
 
 
-def _refuse_lookup(on_attempt: Callable[[str], None]) -> Callable[..., Any]:
-    def lookup(host: Any = None, port: Any = None, *args: Any, **kwargs: Any) -> Any:
-        raise _blocked(host if port is None else (host, port), on_attempt)
+@implementer(IHostnameResolver)
+class _RefusingResolver:
+    """Finds no address for any name."""
 
-    return lookup
+    original: Any
+
+    def __init__(self, block: _Block) -> None:
+        self._block = block
+
+    def resolveHostName(
+        self, resolutionReceiver: Any, hostName: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        if not self._block.is_active:
+            return self.original.resolveHostName(
+                resolutionReceiver, hostName, *args, **kwargs
+            )
+        self._block.report(hostName)
+        resolution = _NoResolution(hostName)
+        resolutionReceiver.resolutionBegan(resolution)
+        resolutionReceiver.resolutionComplete()
+        return resolution
 
 
-def _blocked(address: Any, on_attempt: Callable[[str], None]) -> ConnectionBlockedError:
-    target = _describe(address)
-    on_attempt(target)
-    return ConnectionBlockedError(
-        f"Connections are blocked during a replay. This one was to {target}"
-    )
+_block = _Block()
+
+
+def block_connections(on_attempt: OnAttempt) -> Callable[[], None]:
+    """Refuse connections and name lookups until the returned function is called.
+
+    It does not stop libraries written in C, such as curl and some database
+    drivers, other processes, or connections that were open before.
+    """
+    _block.add(on_attempt)
+    return lambda: _block.remove(on_attempt)
 
 
 def _describe(address: Any) -> str:
-    if isinstance(address, tuple) and len(address) >= 2:
-        return f"{address[0]}:{address[1]}"
+    if isinstance(address, (tuple, list)):
+        parts = [part for part in address[:2] if part is not None]
+        return ":".join(map(_describe, parts))
     if isinstance(address, bytes):
         return address.decode(errors="replace")
     return str(address)

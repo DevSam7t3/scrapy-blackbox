@@ -71,6 +71,15 @@ DOWNLOAD_META_KEYS = frozenset(
 )
 
 
+BODY_LOSS = "request body: not saved"
+# The second one is in recordings that were made by 0.1.0a2 or earlier.
+BODY_LOSSES = frozenset({BODY_LOSS, "request method and body: not saved"})
+
+
+def loss_of_argument(name: str, reason: str) -> str:
+    return f"cb_kwargs[{name!r}]: {reason}"
+
+
 @dataclass(frozen=True, slots=True)
 class CallbackInput:
     callback: str
@@ -114,16 +123,16 @@ class InputReader:
             if key not in DOWNLOAD_META_KEYS
         ]
         losses += [
-            f"cb_kwargs[{key!r}]: {reason}" for key, reason in cb_kwargs.losses.items()
+            loss_of_argument(key, reason) for key, reason in cb_kwargs.losses.items()
         ]
         losses += [
-            f"cb_kwargs[{name!r}]: made by a middleware"
+            loss_of_argument(name, "made by a middleware")
             for name in sorted(made_by_others)
         ]
         if self._redactor.url(response.url) != response.url:
             losses.append("url: redacted")
         if request.body:
-            losses.append("request body: not saved")
+            losses.append(BODY_LOSS)
         callback = callback_name(request.callback)
         problem = None
         if getattr(spider, callback, None) != (request.callback or spider._parse):

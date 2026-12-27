@@ -372,11 +372,9 @@ def test_a_hidden_header_matters_only_if_it_was_read(
 
     assert (unread.outcome, unread.doubts) == (Outcome.BROKEN, [])
     assert read.outcome is Outcome.UNCERTAIN
-    assert read.doubts == [
-        "it read the response header 'set-cookie', which is not saved"
-    ]
+    assert read.doubts == ["it read response.headers['set-cookie'], which is not saved"]
     assert request_read.doubts == [
-        "it read the request header 'User-Agent', which is not saved"
+        "it read response.request.headers['User-Agent'], which is not saved"
     ]
 
 

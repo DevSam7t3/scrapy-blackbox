@@ -157,6 +157,8 @@ class Page:
     # Requests that the callback yielded and that no middleware passed on yet.
     yielded: dict[int, RequestRecord] = field(default_factory=dict)
     inline_pages: list[Page] = field(default_factory=list)
+    # Inline requests that never got an answer, such as one that robots.txt forbids.
+    dropped_requests: list[RequestRecord] = field(default_factory=list)
     has_inline_requests: bool = False
     error: ErrorText | None = None
     reasons: set[Reason] = field(default_factory=set)

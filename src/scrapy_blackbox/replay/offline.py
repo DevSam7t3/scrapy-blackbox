@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
+import re
 from collections.abc import AsyncIterator
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Self
 
@@ -19,15 +21,18 @@ from scrapy.settings import BaseSettings, default_settings
 from scrapy.utils.misc import load_object
 
 from scrapy_blackbox.codec import Encoder, JsonObject, decode_fields
-from scrapy_blackbox.inputs import DEFAULT_CALLBACK
+from scrapy_blackbox.error_text import error_message
+from scrapy_blackbox.inputs import BODY_LOSSES, DEFAULT_CALLBACK, loss_of_argument
 from scrapy_blackbox.ordering import order_after_all, order_before_all
 from scrapy_blackbox.pages import RecordedPage
+from scrapy_blackbox.redact import REDACTED
 from scrapy_blackbox.replay.compare import Comparison, Outcome, compare_items
-from scrapy_blackbox.replay.headers import (
+from scrapy_blackbox.replay.session import PageInReplay, Session, current_page
+from scrapy_blackbox.replay.watch import (
     watch_request_headers,
-    watch_response_headers,
+    watch_response,
+    watched_request,
 )
-from scrapy_blackbox.replay.session import Session, current_page
 from scrapy_blackbox.responses import build_error, build_response
 
 logger = logging.getLogger(__name__)
@@ -139,47 +144,54 @@ class ServeRecordedPages:
         return cls(crawler)
 
     def process_request(self, request: Request) -> Response:
-        number = self._session.take_page(request)
-        if number is not None:
+        page = self._session.take_page(request)
+        if page is not None:
             # Scrapy can start a request while the callback of another page runs.
             current_page.set(None)
-            page = self._session.pages[number]
-            request.headers = watch_request_headers(
-                partial(_note_hidden, self._session, number, "request header")
-            )
-            return self._watch(build_response(page, request), number)
+            response = build_response(page.page, request)
+            return watch_response(response, "response", page.note_unsaved_value)
         waiting = current_page.get()
         if waiting is None:
-            raise NotRecordedError(f"{request} is not in the recording")
-        return self._answer(waiting, request)
+            raise self._not_recorded(request, "is not in the recording")
+        try:
+            return self._answer(waiting, request)
+        except NotRecordedError as error:
+            waiting.problem = waiting.problem or str(error)
+            raise
 
-    def _answer(self, waiting: int, request: Request) -> Response:
+    def _answer(self, waiting: PageInReplay, request: Request) -> Response:
         """Answer an inline request as in the recording, also with its error."""
-        fingerprint = self._crawler.request_fingerprinter.fingerprint(request).hex()
-        answer = self._session.take_answer(waiting, request, fingerprint)
+        fingerprint = None
+        # The recorder does not need it either.
+        with suppress(Exception):
+            fingerprinter = self._crawler.request_fingerprinter
+            fingerprint = fingerprinter.fingerprint(request).hex()
+        url = self._session.redactor.url(request.url)
+        answer = waiting.take_answer(request.method, url, fingerprint)
         if answer is None:
-            problem: str | None = "is not in the recording"
-        else:
-            problem = answer.problem
-        if answer is None or problem is not None:
-            error = NotRecordedError(f"{request} {problem}")
-            self._session.mark_missing(waiting, str(error))
-            raise error
+            raise self._not_recorded(request, "is not in the recording")
+        if answer.problem is not None:
+            raise self._not_recorded(request, answer.problem)
         if answer.response is None:
             raise build_error(answer)
-        return self._watch(build_response(answer.response, request), waiting)
 
-    def _watch(self, response: Response, number: int) -> Response:
-        note = partial(_note_hidden, self._session, number, "response header")
-        response.headers = watch_response_headers(response.headers, note)
-        return response
+        if answer.final_url is None:
+            request.meta.update(answer.meta)
+        else:
+            # The response belongs to the request of the last redirect.
+            meta = request.meta | answer.meta
+            request = request.replace(url=answer.final_url, meta=meta)
+        note = waiting.note_unsaved_value
+        watch_request_headers(request, "the awaited response.request", note)
+        try:
+            response = build_response(answer.response, request)
+        except Exception as error:
+            raise self._not_recorded(request, f"is damaged: {error}") from error
+        return watch_response(response, "the awaited response", note)
 
-
-def _note_hidden(session: Session, number: int, kind: str, name: str) -> None:
-    """Remember that a callback read a value that the recording does not have."""
-    # Other components read headers as well, before the callback runs.
-    if current_page.get() == number:
-        session.add_doubt(number, f"it read the {kind} {name!r}, which is not saved")
+    def _not_recorded(self, request: Request, problem: str) -> NotRecordedError:
+        # Others can log this error, so it must not hold a secret.
+        return NotRecordedError(self._session.redactor.text(f"{request} {problem}"))
 
 
 class InjectRecordedPages:
@@ -202,21 +214,21 @@ class InjectRecordedPages:
 
     async def process_start(self, start: AsyncIterator[Any]) -> AsyncIterator[Any]:
         problem = await self._set_up_spider()
-        for number, page in enumerate(self._session.pages):
+        for page in self._session.pages:
             try:
                 if problem is not None:
                     raise LookupError(problem)
-                request = self._build_request(number, page)
+                request = self._build_request(page)
             except Exception as error:
-                self._session.cannot_replay(number, str(error))
+                self._session.cannot_replay(page, str(error))
                 continue
-            self._session.add_request(request, number)
+            self._session.add_request(request, page)
             yield request
 
     async def _set_up_spider(self) -> str | None:
         """Call the spider's own setup. Return what went wrong, if anything."""
         set_up = getattr(self._crawler.spider, SETUP_METHOD, None)
-        if set_up is None:
+        if not callable(set_up):
             return None
         try:
             result = set_up()
@@ -233,18 +245,23 @@ class InjectRecordedPages:
             close = self._crawler.engine.close_spider_async(reason="finished")
             self._closing = asyncio.ensure_future(close)
 
-    def _build_request(self, number: int, page: RecordedPage) -> Request:
+    def _build_request(self, page_in_replay: PageInReplay) -> Request:
+        page = page_in_replay.page
         if page.replay_problem is not None:
             raise LookupError(page.replay_problem)
         callback = getattr(self._crawler.spider, page.callback, None)
-        if not callable(callback):
-            raise LookupError(f"the spider has no method {page.callback!r}")
-        return Request(
-            page.url,
+        if not callable(callback) or _is_method_of_scrapy(callback, page.callback):
+            raise LookupError(f"the spider has no callback {page.callback!r}")
+        return watched_request(
+            "response.request",
+            page_in_replay.note_unsaved_value,
+            has_lost_body=not BODY_LOSSES.isdisjoint(page.losses),
+            url=page.request_url or page.url,
+            priority=page.priority,
             method=page.method,
             # As in the crawl, so that others can tell that parse() is meant.
             callback=None if page.callback == DEFAULT_CALLBACK else callback,
-            errback=partial(self._page_failed, number),
+            errback=partial(self._page_failed, page_in_replay),
             cb_kwargs=decode_fields(page.cb_kwargs),
             # Repeated and offsite pages must reach their callback too.
             dont_filter=True,
@@ -252,9 +269,16 @@ class InjectRecordedPages:
             meta=decode_fields(page.meta) | {"handle_httpstatus_all": True},
         )
 
-    def _page_failed(self, number: int, failure: Any) -> None:
+    def _page_failed(self, page: PageInReplay, failure: Any) -> None:
         """Another component failed, so the callback never got the page."""
-        self._session.cannot_replay(number, repr(failure.value))
+        self._session.cannot_replay(page, repr(failure.value))
+
+
+def _is_method_of_scrapy(callback: Any, name: str) -> bool:
+    """Whether a recording names a method that is not meant as a callback."""
+    own = getattr(Spider, name, None)
+    is_inherited = own is not None and getattr(callback, "__func__", callback) is own
+    return is_inherited and name not in (DEFAULT_CALLBACK, "parse")
 
 
 class CollectOutput:
@@ -268,87 +292,135 @@ class CollectOutput:
         self._session = Session.of(crawler)
         # Recorded items lost their secrets, so replayed ones must lose them too.
         self._encoder = Encoder(self._session.redactor)
-        self._items: dict[int, list[JsonObject]] = {}
+        self._outputs: dict[PageInReplay, _Output] = {}
 
     @classmethod
     def from_crawler(cls, crawler: Crawler) -> Self:
         return cls(crawler)
 
     def process_spider_input(self, response: Response) -> None:
-        number = self._session.number_of(response)
-        current_page.set(number)
-        if number is None:
+        page = self._session.page_of(response)
+        current_page.set(page)
+        if page is None:
             return
-        self._session.start(number)
-        for loss in _losses_left(self._session.pages[number], response):
-            self._session.add_doubt(number, loss)
+        page.is_running = True
+        if response.request is not None:
+            # It was for errors before the callback. A callback cannot await a
+            # request that has one.
+            response.request.errback = None
+        for loss in _losses_left(page.page, response):
+            page.add_doubt(loss)
 
     async def process_spider_output(
         self, response: Response | None, result: AsyncIterator[Any]
     ) -> AsyncIterator[Any]:
-        number = self._session.number_of(response)
-        items: list[JsonObject] = []
-        if number is not None:
+        page = self._session.page_of(response)
+        output = _Output()
+        if page is not None:
             # Needed as well if the callback raises an error later.
-            self._items[number] = items
-        async for output in result:
+            self._outputs[page] = output
+        async for element in result:
             # Convert each item at once, as the recorder does, because the
             # callback may change it later.
-            if output is not None and not isinstance(output, Request):
-                items.append(self._encoder.item(output))
+            if element is not None and not isinstance(element, Request):
+                output.items.append(self._encoder.item(element))
+                output.classes.append(type(element).__name__)
 
-        if number is not None:
-            comparison = self._compare(number, items)
-            has_error = self._session.pages[number].error_type is not None
+        if page is not None:
+            comparison = self._compare(page, output)
+            has_error = page.page.error_type is not None
             if has_error and comparison.outcome is not Outcome.BROKEN:
                 # It raised an error when it was recorded, and now it does not.
                 comparison = replace(comparison, outcome=Outcome.FIXED)
-            self._session.add_result(number, comparison, items)
+            self._session.add_result(page, comparison, output.items)
 
         # An async generator needs a yield, even if it never runs.
         nothing: tuple[Any, ...] = ()
-        for output in nothing:
-            yield output
+        for element in nothing:
+            yield element
 
     def process_spider_exception(
         self, response: Response | None, exception: Exception
     ) -> tuple[()]:
-        number = self._session.number_of(response)
-        if number is not None:
-            self._add_failure(number, exception)
+        page = self._session.page_of(response)
+        if page is not None:
+            self._add_failure(page, exception)
         # Handled here, so that CloseSpider does not end the whole replay.
         return ()
 
-    def _add_failure(self, number: int, exception: Exception) -> None:
-        recorded_error = self._session.pages[number].error_type
-        items = self._items.get(number, [])
-        comparison = Comparison(Outcome.BROKEN)
+    def _add_failure(self, page: PageInReplay, exception: Exception) -> None:
+        recorded_type = page.page.error_type
+        output = self._outputs.get(page, _Output())
         # CloseSpider is a normal way to stop, so it was not saved as an error.
-        is_normal = isinstance(exception, CloseSpider) and not recorded_error
-        if is_normal or type(exception).__name__ == recorded_error:
-            comparison = self._compare(number, items)
-        elif attribute := _missing_attribute(exception, self._crawler.spider):
-            self._session.mark_missing(
-                number,
-                f"the spider has no attribute {attribute!r}. start() does not run "
-                f"in a replay, so set what it sets in {SETUP_METHOD}() too",
+        is_normal = isinstance(exception, CloseSpider) and not recorded_type
+        has_same_type = type(exception).__name__ == recorded_type
+        has_same_text = has_same_type and self._has_same_text(page.page, exception)
+        attribute = _missing_attribute(exception, self._crawler.spider)
+        if is_normal or has_same_text:
+            comparison = self._compare(page, output)
+        elif attribute is not None:
+            page.problem = page.problem or (
+                f"the spider has no attribute {attribute!r}. If start() sets it, set "
+                f"it in {SETUP_METHOD}() too, because a replay does not run start()"
             )
-        self._session.add_result(number, comparison, items, repr(exception))
+            comparison = Comparison(Outcome.CANNOT_REPLAY)
+        elif has_same_type:
+            comparison = self._compare(page, output)
+            if comparison.outcome is Outcome.SAME:
+                comparison = Comparison(Outcome.CHANGED)
+        else:
+            comparison = Comparison(Outcome.BROKEN)
+        self._session.add_result(page, comparison, output.items, repr(exception))
 
-    def _compare(self, number: int, items: list[JsonObject]) -> Comparison:
-        recorded = self._encoder.clean(self._session.pages[number].items)
-        return compare_items(recorded, items, self._session.ignored_fields)
+    def _has_same_text(self, page: RecordedPage, exception: Exception) -> bool:
+        if page.error_text is None:
+            return True
+        text = error_message(exception, self._session.redactor)
+        return _without_addresses(text) == _without_addresses(page.error_text)
+
+    def _compare(self, page: PageInReplay, output: _Output) -> Comparison:
+        recorded = self._encoder.clean(page.page.items)
+        # Not every read is noticed, but its value can be.
+        has_removed_value = _count_redacted(output.items) > _count_redacted(recorded)
+        if has_removed_value and not page.doubts:
+            page.add_doubt("an item has a value that was removed from the recording")
+        comparison = compare_items(recorded, output.items, self._session.ignored_fields)
+        has_other_classes = page.page.item_classes not in ([], output.classes)
+        if has_other_classes and comparison.outcome is Outcome.SAME:
+            return Comparison(Outcome.CHANGED)
+        return comparison
+
+
+@dataclass(slots=True)
+class _Output:
+    """The items that a callback yielded so far."""
+
+    items: list[JsonObject] = field(default_factory=list)
+    classes: list[str] = field(default_factory=list)
+
+
+def _count_redacted(items: list[JsonObject]) -> int:
+    return json.dumps(items).count(REDACTED)
+
+
+def _without_addresses(text: str) -> str:
+    """Remove the places in memory, which are different in every run."""
+    return re.sub(r"0x[0-9a-fA-F]+", "0x", text)
 
 
 def _losses_left(page: RecordedPage, response: Response) -> list[str]:
-    """What the recording lost, without the page objects that are made again."""
+    """What the recording lost, without what is noticed or made again."""
     assert response.request is not None
     made_again = tuple(
-        f"cb_kwargs[{name!r}]: "
+        loss_of_argument(name, "")
         for name in response.request.cb_kwargs
         if name not in page.cb_kwargs
     )
-    return [loss for loss in page.losses if not loss.startswith(made_again)]
+    return [
+        loss
+        for loss in page.losses
+        if loss not in BODY_LOSSES and not loss.startswith(made_again)
+    ]
 
 
 def _missing_attribute(exception: Exception, spider: Spider | None) -> str | None:

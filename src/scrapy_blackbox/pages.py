@@ -33,15 +33,13 @@ class InlineAnswer:
     # Missing in recordings that were made by 0.1.0a2 or earlier.
     fingerprint: str | None
     response: SavedResponse | None = None
+    # What retries, redirects and the download added to the meta of the request.
+    meta: JsonObject = field(default_factory=dict)
+    # The URL of the last request, if there was a redirect.
+    final_url: str | None = None
     error_type: str | None = None
     error_text: str | None = None
     problem: str | None = None
-
-    def fits(self, fingerprint: str, method: str, url: str) -> bool:
-        """Whether this is the answer to such a request, by its clean URL."""
-        if self.fingerprint is not None:
-            return self.fingerprint == fingerprint
-        return (self.method, self.url) == (method, url)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,12 +53,18 @@ class RecordedPage(SavedResponse):
     cb_kwargs: JsonObject
     meta: JsonObject
     items: list[JsonObject]
-    # The type of the error that the callback raised, if it did.
+    # The error that the callback raised, if it did.
     error_type: str | None = None
+    error_text: str | None = None
     # Why the page cannot be replayed at all, if that is so.
     replay_problem: str | None = None
     # What a replay cannot restore exactly, and why. Never holds the values.
     losses: list[str] = field(default_factory=list)
+    # The names of the classes of the items.
+    item_classes: list[str] = field(default_factory=list)
+    # It can differ from the URL of the response, for example by a #fragment.
+    request_url: str | None = None
     method: str = "GET"
+    priority: int = 0
     # What its callback awaited, in the order of the requests.
     answers: list[InlineAnswer] = field(default_factory=list)

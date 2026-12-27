@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Self
@@ -13,15 +14,12 @@ from scrapy.http import Response
 
 from scrapy_blackbox.codec import JsonObject
 from scrapy_blackbox.pages import InlineAnswer, RecordedPage
-from scrapy_blackbox.redact import Redactor
+from scrapy_blackbox.redact import Redactor, is_redacted
 from scrapy_blackbox.replay.compare import Comparison, Outcome
 
 logger = logging.getLogger(__name__)
 
 SESSION_SETTING = "BLACKBOX_REPLAY_SESSION"
-
-# The number of the page whose callback is running.
-current_page: ContextVar[int | None] = ContextVar("blackbox_page", default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,117 +38,158 @@ class PageResult:
         return self.comparison.outcome
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
+class PageInReplay:
+    """One recorded page, from its request to its result."""
+
+    page: RecordedPage
+    # The inline answers that its callback did not use yet.
+    answers: list[InlineAnswer]
+    is_requested: bool = False
+    # Its callback started and has no result yet.
+    is_running: bool = False
+    # Why it cannot be replayed, even if its callback hides the error.
+    problem: str | None = None
+    doubts: list[str] = field(default_factory=list)
+    result: PageResult | None = None
+
+    def add_doubt(self, doubt: str) -> None:
+        if doubt not in self.doubts:
+            self.doubts.append(doubt)
+
+    def note_unsaved_value(self, name: str) -> None:
+        """The callback read a value that the recording does not have."""
+        # A thread does not always know which page it works for. Other components
+        # also read values, but before the callback runs.
+        if self.is_running and current_page.get() in (self, None):
+            self.add_doubt(f"it read {name}, which is not saved")
+
+    def take_answer(
+        self, method: str, url: str, fingerprint: str | None
+    ) -> InlineAnswer | None:
+        """The next answer that the callback got for such a request."""
+        fits = [a for a in self.answers if fingerprint and a.fingerprint == fingerprint]
+        if not fits:
+            # The fingerprint differs if the URL had a secret, because the replay
+            # does not know it. Old recordings have no fingerprints.
+            fits = [
+                answer
+                for answer in self.answers
+                if (answer.method, answer.url) == (method, url)
+                and (not fingerprint or not answer.fingerprint or is_redacted(url))
+            ]
+        if not fits:
+            return None
+        self.answers.remove(fits[0])
+        return fits[0]
+
+
+# The page whose callback is running.
+current_page: ContextVar[PageInReplay | None] = ContextVar(
+    "blackbox_page", default=None
+)
+
+
 class Session:
-    """The pages being replayed and the results so far.
+    """All pages of a replay."""
 
-    A page is known by its number, which is its place in ``pages``.
-    """
-
-    pages: list[RecordedPage]
-    redactor: Redactor
-    ignored_fields: frozenset[str] = frozenset()
-    results: dict[int, PageResult] = field(default_factory=dict)
-    # Requests are recognised by id, because spiders can copy everything else.
-    _numbers: dict[int, int] = field(default_factory=dict)
-    # Why a page cannot be replayed, even if its callback hides the error.
-    _missing: dict[int, str] = field(default_factory=dict)
-    _doubts: dict[int, list[str]] = field(default_factory=dict)
-    # The inline answers that each page did not use yet.
-    _answers: dict[int, list[InlineAnswer]] = field(default_factory=dict)
-    _served: set[int] = field(default_factory=set)
-    _running: set[int] = field(default_factory=set)
-    _blocked: set[str] = field(default_factory=set)
+    def __init__(
+        self,
+        pages: Iterable[RecordedPage],
+        redactor: Redactor,
+        ignored_fields: Iterable[str] = (),
+    ) -> None:
+        self.pages = [PageInReplay(page, list(page.answers)) for page in pages]
+        self.redactor = redactor
+        self.ignored_fields = frozenset(ignored_fields)
+        # Requests are recognised by id, because spiders can copy everything else.
+        self._by_request: dict[int, PageInReplay] = {}
+        self._blocked: set[str] = set()
 
     @classmethod
     def of(cls, crawler: Crawler) -> Self:
         session: Self = crawler.settings[SESSION_SETTING]
         return session
 
-    def add_request(self, request: Request, number: int) -> None:
-        self._numbers[request.id] = number
+    @property
+    def progress(self) -> int:
+        """A number that grows while the replay makes progress."""
+        return sum(page.is_requested + (page.result is not None) for page in self.pages)
 
-    def number_of(self, response: Response | None) -> int | None:
+    def add_request(self, request: Request, page: PageInReplay) -> None:
+        self._by_request[request.id] = page
+
+    def page_of(self, response: Response | None) -> PageInReplay | None:
         if response is None or response.request is None:
             return None
-        return self._numbers.get(response.request.id)
+        return self._by_request.get(response.request.id)
 
-    def take_page(self, request: Request) -> int | None:
+    def take_page(self, request: Request) -> PageInReplay | None:
         """The page that a request asks for, the first time it does."""
-        number = self._numbers.get(request.id)
-        if number is None or number in self._served:
+        page = self._by_request.get(request.id)
+        if page is None or page.is_requested:
             return None
-        self._served.add(number)
-        return number
-
-    def take_answer(
-        self, number: int, request: Request, fingerprint: str
-    ) -> InlineAnswer | None:
-        """The next answer that the page's callback got for such a request."""
-        answers = self._answers.setdefault(number, list(self.pages[number].answers))
-        url = self.redactor.url(request.url)
-        for answer in answers:
-            if answer.fits(fingerprint, request.method, url):
-                answers.remove(answer)
-                return answer
-        return None
-
-    def start(self, number: int) -> None:
-        self._running.add(number)
-
-    def add_doubt(self, number: int, doubt: str) -> None:
-        doubts = self._doubts.setdefault(number, [])
-        if doubt not in doubts:
-            doubts.append(doubt)
+        page.is_requested = True
+        return page
 
     def connection_blocked(self, target: str) -> None:
         """Remember an attempt to connect. Any thread can make one."""
-        number = current_page.get()
-        # Some threads do not know their page. Then it can be any of these.
-        for each in self._running.copy() if number is None else {number}:
-            self.add_doubt(each, f"it tried to connect to {target}")
+        current = current_page.get()
+        for page in self.pages:
+            # Some threads do not know their page. Then it can be any of these.
+            if page is current or (current is None and page.is_running):
+                page.add_doubt(f"it tried to connect to {target}")
         if target not in self._blocked:
             self._blocked.add(target)
             logger.warning("The replay blocked a connection to %s.", target)
 
-    def mark_missing(self, number: int, reason: str) -> None:
-        """Remember why a page cannot be replayed. The first reason counts."""
-        self._missing.setdefault(number, reason)
-
-    def cannot_replay(self, number: int, reason: str) -> None:
-        self.mark_missing(number, reason)
-        self.add_result(number, Comparison(Outcome.CANNOT_REPLAY))
+    def cannot_replay(self, page: PageInReplay, reason: str) -> None:
+        page.problem = page.problem or reason
+        self.add_result(page, Comparison(Outcome.CANNOT_REPLAY))
 
     def add_result(
         self,
-        number: int,
+        page: PageInReplay,
         comparison: Comparison,
         items: list[JsonObject] | None = None,
         error: str | None = None,
     ) -> None:
-        self._running.discard(number)
-        if number in self.results:
+        page.is_running = False
+        if page.result is not None:
             # The callback failed, but another middleware recovered from it.
             return
-        doubts = self._doubts.get(number, [])
-        if number in self._missing:
+        if page.problem is not None:
             comparison = Comparison(Outcome.CANNOT_REPLAY)
-            error = self._missing[number]
-        elif doubts and comparison.outcome is not Outcome.SAME:
+            error = page.problem
+        elif page.doubts and comparison.outcome is not Outcome.SAME:
             comparison = replace(comparison, outcome=Outcome.UNCERTAIN)
-        self.results[number] = PageResult(
-            self.pages[number],
+        page.result = PageResult(
+            page.page,
             comparison,
             items or [],
             # Requests in the text can hold the secrets of the current settings.
             None if error is None else self.redactor.text(error),
-            [self.redactor.text(doubt) for doubt in doubts],
+            [self.redactor.text(doubt) for doubt in page.doubts],
         )
 
-    def finish(self) -> list[PageResult]:
-        for number in range(len(self.pages)):
-            if number not in self.results:
+    def give_up(self, seconds: float) -> None:
+        """Mark the callbacks that wait for something that never comes."""
+        for page in self.pages:
+            if page.is_running:
+                logger.warning("Gave up waiting for the callback of %s", page.page.url)
                 self.cannot_replay(
-                    number, "the callback did not finish, or the spider closed early"
+                    page,
+                    f"the callback made no progress for {seconds:g} seconds. It may "
+                    "wait for something that start() does, which a replay does not run",
                 )
-        return [self.results[number] for number in range(len(self.pages))]
+
+    def finish(self) -> list[PageResult]:
+        results = []
+        for page in self.pages:
+            if page.result is None:
+                self.cannot_replay(
+                    page, "the callback did not finish, or the spider closed early"
+                )
+            assert page.result is not None
+            results.append(page.result)
+        return results

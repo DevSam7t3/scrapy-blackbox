@@ -12,6 +12,13 @@ and [Semantic Versioning](https://semver.org/).
 - Requests that a callback awaits are saved with their fingerprint. A replay, which
   is not available yet, needs it.
 
+### Fixed
+
+- The recorder could make Scrapy's HTTP cache return the page of another request. It
+  happened for requests with `dont_filter=True` in projects whose fingerprints
+  include something that a downloader middleware adds, such as a header.
+- A page is no longer lost if its callback awaits `response.request` again.
+
 ## [0.1.0a2] - 2026-12-27
 
 ### Changed

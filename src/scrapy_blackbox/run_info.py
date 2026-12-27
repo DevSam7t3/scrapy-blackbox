@@ -54,12 +54,15 @@ def _saved_settings(settings: BaseSettings) -> dict[str, Any]:
     return {name: settings.get(name) for name in (*SAVED_SETTINGS, *names)}
 
 
-def _spider_args(redactor: Redactor) -> dict[str, str]:
+def _spider_args(redactor: Redactor) -> dict[str, str] | None:
     """The arguments given with ``-a`` on the command line.
 
     Scrapy does not keep the arguments. The attributes of the spider would show
-    them too, but also everything else that the spider stores there.
+    them too, but also everything else that the spider stores there. They are not
+    known if a script started the crawl.
     """
+    if not {"crawl", "runspider"} & set(sys.argv):
+        return None
     arguments: dict[str, str] = {}
     options = iter(sys.argv)
     for option in options:

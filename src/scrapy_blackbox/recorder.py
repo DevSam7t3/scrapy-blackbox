@@ -38,6 +38,7 @@ from scrapy_blackbox.config import (
     is_enabled,
     recordings_folder,
 )
+from scrapy_blackbox.error_text import MAX_ERROR_LENGTH, error_message, last_words
 from scrapy_blackbox.fields import FieldStats, is_empty_value
 from scrapy_blackbox.inputs import InputReader, callback_name
 from scrapy_blackbox.journal import Journal
@@ -54,7 +55,6 @@ from scrapy_blackbox.records import (
     current_item,
     current_request,
 )
-from scrapy_blackbox.redact import REDACTED
 from scrapy_blackbox.responses import (
     content_type,
     encoding,
@@ -74,16 +74,12 @@ T = TypeVar("T")
 # After this many errors of its own, the recorder turns itself off.
 MAX_INTERNAL_ERRORS = 10
 
-# The longest error message or traceback that is saved.
-MAX_ERROR_LENGTH = 20_000
 
 SECONDS_BETWEEN_FIELD_STATS = 30
 
 # How long the end of a run waits until old runs are deleted.
 SECONDS_FOR_CLEANING = 5
 
-# Cleaning a longer text would block the crawl.
-MAX_LENGTH_TO_CLEAN = 200_000
 
 LEVELS_WITH_DATA = (RecordLevel.FAILURES, RecordLevel.FULL)
 
@@ -393,7 +389,11 @@ class Recorder:
     def request_starts(self, request: Request) -> None:
         """The first downloader middleware received a request."""
         record = self._open.get(request.id)
-        if record is None and self._is_unscheduled(request):
+        is_awaited_again = (
+            # A callback awaits the request of its own response.
+            record is not None and record is self._waiting_callback()
+        )
+        if (record is None or is_awaited_again) and self._is_unscheduled(request):
             record = self._register_unscheduled(request)
         elif record is None:
             # The scheduler loaded it from an earlier run, or got it from another
@@ -406,10 +406,8 @@ class Recorder:
         if is_recorded and record.is_scheduled:
             record.fingerprint = self._fingerprint(request)
         elif is_recorded and record.awaited_by is not None:
-            # Helps a replay to find the answer. Scrapy itself does not need it, so
-            # a fingerprinter of the project may not expect such a request.
-            with suppress(Exception):
-                record.fingerprint = self._fingerprint(request)
+            # Helps a replay to find the answer.
+            record.fingerprint = self._fingerprint(request)
         # A request that another component makes now belongs to nobody.
         current_request.set(None)
 
@@ -562,16 +560,20 @@ class Recorder:
     def _register_unscheduled(self, request: Request) -> RequestRecord:
         """Register a request that a callback awaits, or a component needs."""
         previous = self._parent_of(request, None)
-        if previous is not None:
+        waiting = self._waiting_callback()
+        is_awaited_again = waiting is not None and waiting.id == request.id
+        if previous is not None and not is_awaited_again:
             # An attempt of an inline request that was retried or redirected.
             record = self._register(request, previous, Kind.OTHER)
             record.awaited_by = previous.awaited_by
             self._supersede(previous)
-        elif waiting := self._waiting_callback():
+        elif waiting is not None:
             record = self._register(request, waiting, Kind.INLINE)
             record.awaited_by = waiting
             if waiting.page is not None:
                 waiting.page.has_inline_requests = True
+            # Together they show in which order the callback made them.
+            record.t_yielded = self._now()
         else:
             record = self._register(request, None, Kind.OTHER)
         record.is_scheduled = False
@@ -646,6 +648,9 @@ class Recorder:
             self._journal.save_request(record, inputs)
             if is_failure:
                 self._journal.save_parents(record)
+        elif record.awaited_by is not None and record.awaited_by.page is not None:
+            # A replay needs it if the page of the callback is saved.
+            record.awaited_by.page.dropped_requests.append(record)
         else:
             self._count("requests_only_counted")
 
@@ -678,8 +683,16 @@ class Recorder:
             return False
         return not self._offsite.should_follow(request, self._crawler.spider)
 
-    def _fingerprint(self, request: Request) -> str:
-        return self._crawler.request_fingerprinter.fingerprint(request).hex()
+    def _fingerprint(self, request: Request) -> str | None:
+        """The fingerprint, if the project can make one for this request."""
+        # Scrapy remembers the fingerprint of a request object. If its duplicate
+        # filter does not need it now, a middleware can still change the request, so
+        # it must not be remembered yet.
+        is_early = request.dont_filter or self._is_unscheduled(request)
+        with suppress(Exception):
+            subject = request.copy() if is_early else request
+            return self._crawler.request_fingerprinter.fingerprint(subject).hex()
+        return None
 
     # Pages
 
@@ -903,8 +916,11 @@ class Recorder:
         if level is RecordLevel.NONE:
             is_selected = record.decision.record is not RecordLevel.NONE
             name = "only_counted" if is_selected else "not_selected"
-            self._count(f"requests_{name}")
+            self._count(f"requests_{name}", 1 + len(page.dropped_requests))
             return
+        for dropped in page.dropped_requests:
+            self._journal.save_request(dropped)
+            self._journal.save_parents(dropped)
         self._journal.save_page(page, level, self._now())
         self._journal.save_parents(record)
         is_good = page.has_started and page.is_finished and not page.reasons
@@ -1054,11 +1070,7 @@ class Recorder:
         self._crawler.stats.inc_value(f"blackbox/{name}", count)
 
     def _message_of(self, error: BaseException) -> str:
-        try:
-            text = str(error)
-        except Exception:
-            return "The error has no readable text."
-        return self._redactor.text(first_words(text))[:MAX_ERROR_LENGTH]
+        return error_message(error, self._redactor)
 
     def _describe_error(self, stage: str, error: BaseException) -> ErrorText:
         """Copy the text of an exception, which must not be kept itself."""
@@ -1089,26 +1101,6 @@ def _depth_of(request: Request) -> int | None:
 def _is_ignored(record: RequestRecord | None) -> bool:
     """Whether the items of a request do not matter."""
     return record is not None and record.decision.record is RecordLevel.NONE
-
-
-def first_words(text: str) -> str:
-    """The start of a text that is too long to clean as a whole.
-
-    A cut can split a URL, and then its secrets are not recognised. So the word at
-    the cut is left out.
-    """
-    if len(text) <= MAX_LENGTH_TO_CLEAN:
-        return text
-    words = text[:MAX_LENGTH_TO_CLEAN].rsplit(maxsplit=1)
-    return words[0] if len(words) == 2 else REDACTED
-
-
-def last_words(text: str) -> str:
-    """The end of a text that is too long to clean as a whole."""
-    if len(text) <= MAX_LENGTH_TO_CLEAN:
-        return text
-    words = text[-MAX_LENGTH_TO_CLEAN:].split(maxsplit=1)
-    return words[1] if len(words) == 2 else REDACTED
 
 
 def _deactivate(record: RequestRecord, result: T) -> T:

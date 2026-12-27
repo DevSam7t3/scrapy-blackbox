@@ -8,6 +8,7 @@ import zlib
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -23,31 +24,34 @@ class RecordingError(Exception):
 
 
 PAGES = """
-SELECT pages.*, bodies.data AS body, requests.method, (
-    SELECT type FROM errors WHERE page_id = pages.id AND stage = 'callback'
-) AS error_type
+SELECT pages.*, bodies.data AS body, requests.method, requests.priority,
+    requests.url AS request_url, errors.type AS error_type,
+    errors.message AS error_text
 FROM pages JOIN bodies ON bodies.hash = pages.body_hash
 LEFT JOIN requests ON requests.id = pages.request_id
+LEFT JOIN errors ON errors.page_id = pages.id AND errors.stage = 'callback'
 WHERE pages.is_finished AND pages.input_callback IS NOT NULL
+GROUP BY pages.id
 ORDER BY pages.id
 """
 
-# Every attempt of a request that a callback awaited, with its page if it has one.
+# Every attempt of a request that a callback awaited, in the order they were made.
 ATTEMPTS = """
-SELECT requests.id AS attempt_id, requests.parent_id, requests.kind,
-    requests.method, requests.url AS request_url, requests.fingerprint,
-    requests.error_type, requests.error_text, requests.t_reached,
-    pages.*, bodies.data AS body
-FROM requests
-LEFT JOIN pages ON pages.request_id = requests.id
-LEFT JOIN bodies ON bodies.hash = pages.body_hash
+SELECT requests.*, pages.id AS page_id
+FROM requests LEFT JOIN pages ON pages.request_id = requests.id
 WHERE requests.kind IN ('inline', 'retry', 'redirect')
-ORDER BY requests.t_reached IS NULL, requests.t_reached, pages.id
+ORDER BY coalesce(t_yielded, t_reached, pages.t_received, 1e9), pages.id
+"""
+
+PAGE = """
+SELECT pages.*, bodies.data AS body
+FROM pages LEFT JOIN bodies ON bodies.hash = pages.body_hash
+WHERE pages.id = ?
 """
 
 # Items that another middleware made are not what the callback yielded.
 ITEMS = """
-SELECT page_id, data_json FROM items
+SELECT page_id, data_json, item_class FROM items
 WHERE position IS NOT NULL AND data_json IS NOT NULL
 ORDER BY page_id, position
 """
@@ -81,21 +85,35 @@ def load_pages(path: Path) -> list[RecordedPage]:
     """Load every page that a replay can use, in the order they arrived."""
     with open_recording(path) as connection:
         items: dict[int, list[JsonObject]] = {}
-        for page_id, data in connection.execute(ITEMS):
+        classes: dict[int, list[str]] = {}
+        for page_id, data, item_class in connection.execute(ITEMS):
             items.setdefault(page_id, []).append(_json_object(data))
+            if item_class is not None:
+                classes.setdefault(page_id, []).append(item_class)
         answers = _load_answers(connection)
         return [
-            _to_page(row, items.get(row["id"], []), answers.get(row["request_id"], []))
+            replace(
+                _to_page(row, answers.get(row["request_id"], [])),
+                items=items.get(row["id"], []),
+                item_classes=classes.get(row["id"], []),
+            )
             for row in connection.execute(PAGES)
         ]
 
 
-def load_spider_args(path: Path) -> dict[str, str]:
-    """The arguments of the recorded run, without their secrets."""
+def load_spider_args(path: Path) -> dict[str, str] | None:
+    """The arguments of the recorded run without their secrets, if they are known."""
     with open_recording(path) as connection:
         row = connection.execute("SELECT spider_args_json FROM run").fetchone()
         text = row and row["spider_args_json"]
-        return {} if text is None else _json_object(text)
+        if text is None:
+            return None
+        arguments = _json_object(text)
+        if "crawler" in arguments or not all(
+            isinstance(value, str) for value in arguments.values()
+        ):
+            raise ValueError("it has spider arguments in the wrong form")
+        return arguments
 
 
 def _load_answers(connection: sqlite3.Connection) -> dict[str, list[InlineAnswer]]:
@@ -109,24 +127,58 @@ def _load_answers(connection: sqlite3.Connection) -> dict[str, list[InlineAnswer
             next_attempts[row["parent_id"]] = row
     answers: dict[str, list[InlineAnswer]] = {}
     for first in awaited:
-        last = first
+        attempts = [first]
         # A retry or redirect took over, so the callback got its answer.
-        while last["id"] is None and last["attempt_id"] in next_attempts:
-            last = next_attempts.pop(last["attempt_id"])
-        answers.setdefault(first["parent_id"], []).append(_to_answer(first, last))
+        while attempts[-1]["page_id"] is None and attempts[-1]["id"] in next_attempts:
+            attempts.append(next_attempts.pop(attempts[-1]["id"]))
+        answer = _to_answer(connection, attempts)
+        answers.setdefault(first["parent_id"], []).append(answer)
     return answers
 
 
-def _to_answer(first: sqlite3.Row, last: sqlite3.Row) -> InlineAnswer:
-    answer = InlineAnswer(first["method"], first["request_url"], first["fingerprint"])
-    if last["body"] is not None and last["headers_json"] is not None:
-        return replace(answer, response=_to_response(last))
-    if last["id"] is not None:
-        return replace(answer, problem="has no saved page")
-    if last["error_type"] in DOWNLOAD_ERRORS:
-        error_type, error_text = last["error_type"], last["error_text"]
+def _to_answer(
+    connection: sqlite3.Connection, attempts: list[sqlite3.Row]
+) -> InlineAnswer:
+    first, last = attempts[0], attempts[-1]
+    answer = InlineAnswer(first["method"], first["url"], first["fingerprint"])
+    if last["page_id"] is not None:
+        page = connection.execute(PAGE, [last["page_id"]]).fetchone()
+        if page["body"] is None or page["headers_json"] is None:
+            return replace(answer, problem="has no saved page")
+        is_redirected = any(row["kind"] == "redirect" for row in attempts)
+        return replace(
+            answer,
+            response=_to_response(page),
+            meta=_added_meta(attempts),
+            final_url=last["url"] if is_redirected else None,
+        )
+    error_type, error_text = last["error_type"], last["error_text"]
+    if error_type in DOWNLOAD_ERRORS:
         return replace(answer, error_type=error_type, error_text=error_text)
+    if error_type is not None:
+        problem = f"failed with {error_type}, which a replay cannot raise"
+        return replace(answer, problem=problem)
     return replace(answer, problem="has no answer in the recording")
+
+
+def _added_meta(attempts: list[sqlite3.Row]) -> JsonObject:
+    """What Scrapy added to the meta of a request until it got its response."""
+    meta: JsonObject = {}
+    if attempts[-1]["latency"] is not None:
+        meta["download_latency"] = attempts[-1]["latency"]
+    if retries := sum(row["kind"] == "retry" for row in attempts):
+        meta["retry_times"] = retries
+    redirected = [
+        before for before, after in pairwise(attempts) if after["kind"] == "redirect"
+    ]
+    if redirected:
+        meta["redirect_times"] = len(redirected)
+        meta["redirect_urls"] = [row["url"] for row in redirected]
+        meta["redirect_reasons"] = [
+            "meta refresh" if row["http_status"] == 200 else row["http_status"]
+            for row in redirected
+        ]
+    return meta
 
 
 def _to_response(row: Any) -> SavedResponse:
@@ -142,9 +194,7 @@ def _to_response(row: Any) -> SavedResponse:
     )
 
 
-def _to_page(
-    row: Any, items: list[JsonObject], answers: list[InlineAnswer]
-) -> RecordedPage:
+def _to_page(row: Any, answers: list[InlineAnswer]) -> RecordedPage:
     response = _to_response(row)
     hidden = [
         f"url of the awaited {answer.response.url}: redacted"
@@ -161,11 +211,14 @@ def _to_page(
         callback=row["input_callback"],
         cb_kwargs=_json_object(row["input_kwargs_json"]),
         meta=_json_object(row["input_meta_json"]),
-        items=items,
+        items=[],
         error_type=row["error_type"],
+        error_text=row["error_text"],
         replay_problem=row["replay_problem"],
         losses=[*json.loads(row["losses_json"]), *hidden],
+        request_url=row["request_url"],
         method=row["method"] or "GET",
+        priority=row["priority"] or 0,
         answers=answers,
     )
 

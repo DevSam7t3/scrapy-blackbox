@@ -18,7 +18,8 @@ from scrapy.http import HtmlResponse, Response
 from scrapy.linkextractors import LinkExtractor
 from scrapy.spiders import CrawlSpider, Rule
 
-from scrapy_blackbox.recorder import MAX_ERROR_LENGTH, Recorder
+from scrapy_blackbox.error_text import MAX_ERROR_LENGTH
+from scrapy_blackbox.recorder import Recorder
 from scrapy_blackbox.records import MAX_PARENTS
 from tests import crawling
 from tests.conftest import Crawl

@@ -88,7 +88,7 @@ def test_a_renamed_callback_cannot_be_replayed(
     (result,) = replay_offline(ProductSpider, record(OldSpider))
 
     assert result.outcome is Outcome.CANNOT_REPLAY
-    assert result.error == "the spider has no method 'parse_old'"
+    assert result.error == "the spider has no callback 'parse_old'"
 
 
 def test_start_pipelines_and_new_requests_do_not_run(
@@ -437,7 +437,8 @@ class TwoItemsThenError(SiteSpider):
 @pytest.mark.parametrize(
     ("items", "error", "outcome"),
     [
-        (2, ValueError("again"), Outcome.SAME),
+        (2, ValueError("bad price"), Outcome.SAME),
+        (2, ValueError("another text"), Outcome.CHANGED),
         (2, None, Outcome.FIXED),
         (3, None, Outcome.FIXED),
         (0, None, Outcome.BROKEN),
