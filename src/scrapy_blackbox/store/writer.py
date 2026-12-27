@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import sqlite3
 import zlib
 from dataclasses import dataclass
 from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Lock, Thread
@@ -21,12 +23,20 @@ logger = logging.getLogger(__name__)
 
 Row = dict[str, Any]
 
-ROWS_PER_COMMIT = 500
+ROWS_PER_COMMIT = 5000
 SECONDS_PER_COMMIT = 1.0
 SECONDS_TO_FINISH = 30.0
 
+# How long to wait while another program locks the file.
+SECONDS_FOR_LOCK = 30.0
+
+BODIES_PER_STATEMENT = 100
+
 # What a row costs besides its text.
 ROW_COST = 500
+
+# Errors of a single value. Any other error means that the file is unusable.
+DATA_ERRORS = (ValueError, OverflowError, TypeError, sqlite3.InterfaceError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,9 +55,6 @@ class RunWriter:
     """
 
     def __init__(self, path: Path, max_queued_bytes: int) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Recordings can hold private data, so only their owner may read them.
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         self.path = path
         self.lost_rows = 0
         self._max_queued_bytes = max_queued_bytes
@@ -55,14 +62,20 @@ class RunWriter:
         self._queued_bytes = 0
         self._lock = Lock()
         self._has_failed = False
-        self._uncommitted_rows = 0
-        # The thread is the only user of this connection from here on.
-        self._connection = sqlite3.connect(
-            path, isolation_level=None, check_same_thread=False
-        )
-        self._connection.execute("PRAGMA journal_mode = WAL")
-        self._connection.execute("PRAGMA synchronous = NORMAL")
-        self._connection.executescript(create_script())
+        self._rows_in_batch = 0
+        # Which bodies are in the file already.
+        self._saved_bodies: set[bytes] = set()
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Recordings can hold private data, so only their owner may read them.
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        try:
+            self._connection = _create_database(path)
+        except Exception:
+            # An empty file would look like a damaged recording.
+            path.unlink()
+            raise
+        # The thread is the only user of the connection from here on.
         self._thread = Thread(target=self._run, name="blackbox-writer", daemon=True)
         self._thread.start()
 
@@ -80,17 +93,25 @@ class RunWriter:
         size = ROW_COST + len(body)
         return self._put(_Entry("pages", page, size, body), self._max_queued_bytes)
 
-    def close(self) -> None:
-        """Save what is queued, and wait for that, but not forever."""
+    def close(self) -> bool:
+        """Save what is queued. Return whether the recording is complete.
+
+        This waits for the thread, but not forever.
+        """
         self._queue.put(None)
         self._thread.join(SECONDS_TO_FINISH)
         if self._thread.is_alive():
+            with self._lock:
+                self._has_failed = True
+                # Without the None that this method put in the queue.
+                self.lost_rows += self._rows_in_batch + self._queue.qsize() - 1
             logger.error(
                 "The recording %s is not complete. Writing it took longer than %d "
                 "seconds.",
                 self.path,
                 SECONDS_TO_FINISH,
             )
+        return not self._has_failed and self.lost_rows == 0
 
     def _put(self, entry: _Entry, limit: int) -> bool:
         with self._lock:
@@ -122,53 +143,109 @@ class RunWriter:
         is_open = True
         while is_open:
             entry = self._queue.get()
-            if entry is None:
-                return
+            batch: list[_Entry] = []
             commit_at = monotonic() + SECONDS_PER_COMMIT
-            self._connection.execute("BEGIN")
-            for _ in range(ROWS_PER_COMMIT):
-                self._write(entry)
+            while entry is not None and len(batch) < ROWS_PER_COMMIT:
+                batch.append(entry)
                 try:
                     entry = self._queue.get(timeout=max(0, commit_at - monotonic()))
                 except Empty:
                     break
-                if entry is None:
-                    is_open = False
-                    break
             else:
-                # The last entry that was read still has to be written.
-                self._write(entry)
+                if entry is not None:
+                    batch.append(entry)
+            is_open = entry is not None
+            self._rows_in_batch = len(batch)
+            self._connection.execute("BEGIN")
+            self._write_batch(batch)
             self._connection.execute("COMMIT")
-            self._uncommitted_rows = 0
+            self._rows_in_batch = 0
+            with self._lock:
+                self._queued_bytes -= sum(entry.size for entry in batch)
 
-    def _write(self, entry: _Entry) -> None:
-        self._uncommitted_rows += 1
-        row = dict.fromkeys(TABLES[entry.table]) | entry.row
-        if entry.body is not None:
-            row["body_hash"] = self._save_body(entry.body)
-        self._connection.execute(insert_statement(entry.table), row)
-        with self._lock:
-            self._queued_bytes -= entry.size
+    def _write_batch(self, batch: list[_Entry]) -> None:
+        self._save_bodies(batch)
+        rows_by_table: dict[str, list[Row]] = {}
+        for entry in batch:
+            rows_by_table.setdefault(entry.table, []).append(entry.row)
+        for table, rows in rows_by_table.items():
+            try:
+                self._insert(table, rows)
+            except DATA_ERRORS:
+                # Find the bad row, and save the others.
+                self._insert_one_by_one(table, rows)
 
-    def _save_body(self, body: bytes) -> str:
-        """Save a body, unless an equal one is already there."""
-        digest = sha256(body).hexdigest()
-        found = self._connection.execute(
-            "SELECT 1 FROM bodies WHERE hash = ?", [digest]
-        )
-        if found.fetchone() is None:
-            data = zlib.compress(body, level=1)
+    def _insert(self, table: str, rows: list[Row]) -> None:
+        """Insert all rows with one statement.
+
+        Python lets the crawl continue after every statement, and it can take 5 ms
+        until this thread may run again. One statement for each row would fall far
+        behind a busy crawl.
+        """
+        columns = TABLES[table]
+        data = [[_storable(row.get(name)) for name in columns] for row in rows]
+        self._connection.execute(insert_statement(table), [json.dumps(data)])
+
+    def _insert_one_by_one(self, table: str, rows: list[Row]) -> None:
+        for row in rows:
+            try:
+                self._insert(table, [row])
+            except DATA_ERRORS as error:
+                self.lost_rows += 1
+                logger.warning("Cannot save a row of %s: %r", table, error)
+
+    def _save_bodies(self, batch: list[_Entry]) -> None:
+        """Save each different body once, and point the page rows to them."""
+        new: dict[bytes, tuple[str, int, bytes]] = {}
+        for entry in batch:
+            if entry.body is None:
+                continue
+            digest = sha256(entry.body).digest()
+            entry.row["body_hash"] = digest.hex()
+            if digest not in self._saved_bodies and digest not in new:
+                data = zlib.compress(entry.body, level=1)
+                new[digest] = (digest.hex(), len(entry.body), data)
+        rows = list(new.values())
+        for start in range(0, len(rows), BODIES_PER_STATEMENT):
+            chunk = rows[start : start + BODIES_PER_STATEMENT]
+            values = ", ".join(["(?, ?, ?)"] * len(chunk))
             self._connection.execute(
-                insert_statement("bodies"),
-                {"hash": digest, "original_size": len(body), "data": data},
+                f"INSERT INTO bodies (hash, original_size, data) VALUES {values}",
+                [value for row in chunk for value in row],
             )
-        return digest
+        self._saved_bodies.update(new)
 
     def _count_lost_rows(self) -> None:
-        self.lost_rows += self._uncommitted_rows
+        self.lost_rows += self._rows_in_batch
         while True:
             try:
                 entry = self._queue.get_nowait()
             except Empty:
                 return
             self.lost_rows += entry is not None
+
+
+def _create_database(path: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(
+        path,
+        timeout=SECONDS_FOR_LOCK,
+        isolation_level=None,
+        check_same_thread=False,
+    )
+    try:
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = NORMAL")
+        connection.executescript(create_script())
+    except Exception:
+        connection.close()
+        raise
+    return connection
+
+
+def _storable(value: Any) -> Any:
+    """Replace what SQLite refuses: broken Unicode, and numbers without a value."""
+    if isinstance(value, str) and not value.isascii():
+        return value.encode("utf-8", "backslashreplace").decode()
+    if isinstance(value, float) and not isfinite(value):
+        return None
+    return value

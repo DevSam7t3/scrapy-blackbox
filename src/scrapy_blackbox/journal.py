@@ -8,9 +8,10 @@ from typing import Any
 
 from scrapy_blackbox.codec import Encoder, JsonObject
 from scrapy_blackbox.config import RecordLevel
+from scrapy_blackbox.inputs import CallbackInput
 from scrapy_blackbox.outcomes import BodyState
 from scrapy_blackbox.records import (
-    BaseExceptionText,
+    ErrorText,
     ItemRecord,
     Page,
     RequestRecord,
@@ -45,9 +46,9 @@ class Journal:
         self._write(
             "requests",
             {
-                "id": str(record.id),
-                "parent_id": _id_text(record.parent_id),
-                "root_id": str(record.root_id),
+                "id": record.row_id,
+                "parent_id": record.parent_id,
+                "root_id": record.root_id,
                 "url": record.url,
                 "key": decision.key and self._redactor.url(decision.key),
                 "fingerprint": record.fingerprint,
@@ -70,15 +71,17 @@ class Journal:
                 "t_reached": record.t_reached,
                 "t_left": record.t_left,
                 "latency": record.latency,
+                "is_chain_cut": record.is_chain_cut,
                 **(inputs or {}),
             },
         )
 
     def save_parents(self, record: RequestRecord) -> None:
-        """Save the chain above a request, up to a part that is already saved."""
+        """Save the chain above a request."""
         ancestor = record.parent
-        while ancestor is not None and not ancestor.is_saved:
-            if ancestor.decision.record is not RecordLevel.NONE:
+        while ancestor is not None:
+            is_selected = ancestor.decision.record is not RecordLevel.NONE
+            if is_selected and not ancestor.is_saved:
                 self.save_request(ancestor)
             ancestor = ancestor.parent
 
@@ -86,7 +89,7 @@ class Journal:
         is_full = level is RecordLevel.FULL
         row = {
             "id": page.id,
-            "request_id": str(page.request.id),
+            "request_id": page.request.row_id,
             "url": page.url,
             "status": page.status,
             "headers_json": json.dumps(self._redactor.headers(page.headers))
@@ -109,7 +112,7 @@ class Journal:
                 "input_meta_json": json.dumps(page.input.meta),
                 "input_kwargs_json": json.dumps(page.input.cb_kwargs),
                 "replay_problem": page.input.replay_problem,
-                "losses_json": json.dumps(page.input.losses),
+                "losses_json": json.dumps(_losses(page, page.input)),
             }
         self._write_page(page, row)
         for item in page.items:
@@ -127,7 +130,7 @@ class Journal:
             {
                 "id": self._last_item_id,
                 "page_id": item.page and item.page.id,
-                "request_id": request and str(request.id),
+                "request_id": request and request.row_id,
                 "position": item.position,
                 "item_class": item.item_class,
                 "data_json": _json_or_none(item.data) if is_full else None,
@@ -142,14 +145,14 @@ class Journal:
 
     def save_error(
         self,
-        error: BaseExceptionText,
+        error: ErrorText,
         request: RequestRecord | None,
         page: Page | None = None,
     ) -> None:
         self._write(
             "errors",
             {
-                "request_id": request and str(request.id),
+                "request_id": request and request.row_id,
                 "page_id": page and page.id,
                 "stage": error.stage,
                 "type": error.type,
@@ -160,7 +163,7 @@ class Journal:
         )
 
     def save_field_stats(self, row: Row) -> None:
-        self._write("field_stats", row)
+        self._write("field_stats", row | {"field": self._redactor.text(row["field"])})
 
     def _write_page(self, page: Page, row: Row) -> None:
         if page.body_state is BodyState.SAVED and page.body is not None:
@@ -178,8 +181,10 @@ class Journal:
             self._count("rows_lost")
 
 
-def _id_text(request_id: int | None) -> str | None:
-    return None if request_id is None else str(request_id)
+def _losses(page: Page, callback_input: CallbackInput) -> list[str]:
+    if page.is_complete:
+        return callback_input.losses
+    return [*callback_input.losses, "output: not read to the end"]
 
 
 def _json_or_none(data: JsonObject | None) -> str | None:

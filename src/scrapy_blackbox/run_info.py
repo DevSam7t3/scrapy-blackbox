@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import platform
 import subprocess
+import sys
 from importlib.metadata import PackageNotFoundError, version
+from itertools import pairwise
 from typing import Any
 
 from scrapy import Spider
@@ -41,7 +43,7 @@ def describe_run(
         "python_version": platform.python_version(),
         "blackbox_version": _version("scrapy-blackbox"),
         "settings": _saved_settings(crawler.settings),
-        "spider_args": _spider_args(spider, redactor),
+        "spider_args": _spider_args(redactor),
         "git_commit": _git_commit(),
         "pid": os.getpid(),
         "hostname": platform.node(),
@@ -53,16 +55,18 @@ def _saved_settings(settings: BaseSettings) -> dict[str, Any]:
     return {name: settings.get(name) for name in (*SAVED_SETTINGS, *names)}
 
 
-def _spider_args(spider: Spider, redactor: Redactor) -> dict[str, str]:
-    """The simple attributes of the spider.
+def _spider_args(redactor: Redactor) -> dict[str, str]:
+    """The arguments given with ``-a`` on the command line.
 
-    Scrapy does not keep the arguments, but spiders store them as attributes.
+    Scrapy does not keep the arguments. The attributes of the spider would show
+    them too, but also everything else that the spider stores there.
     """
-    arguments = {
-        name: str(value)
-        for name, value in vars(spider).items()
-        if isinstance(value, (str, int, float)) and not name.startswith("_")
-    }
+    arguments: dict[str, str] = {}
+    for option, value in pairwise([*sys.argv, ""]):
+        text = value if option == "-a" else option[2:]
+        if option.startswith("-a") and "=" in text:
+            name, _, argument = text.partition("=")
+            arguments[name] = argument
     return redactor.spider_args(arguments)
 
 
@@ -79,7 +83,7 @@ def _git_commit() -> str | None:
             ["git", "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
-            timeout=2,
+            timeout=1,
             check=True,
         )
     except (OSError, subprocess.SubprocessError):

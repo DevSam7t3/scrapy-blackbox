@@ -22,7 +22,7 @@ PAGE = RecordedPage(
     cb_kwargs={"category": "relays"},
     meta={"token": "[redacted]"},
     items=[{"price": 9.5, "tags": ["a"], "stock": None}],
-    has_failed=False,
+    error_type=None,
     replay_problem=None,
     losses=["meta['token']: redacted"],
 )
@@ -42,12 +42,15 @@ def write_pages(path: Path, pages: list[RecordedPage]) -> None:
             "input_callback": page.callback,
             "input_meta_json": json.dumps(page.meta),
             "input_kwargs_json": json.dumps(page.cb_kwargs),
-            "reasons_json": json.dumps(["callback_error"] * page.has_failed),
+            "reasons_json": "[]",
             "is_finished": True,
             "replay_problem": page.replay_problem,
             "losses_json": json.dumps(page.losses),
         }
         assert writer.write_body(row, page.body)
+        if page.error_type is not None:
+            error = {"page_id": page_id, "stage": "callback", "type": page.error_type}
+            assert writer.write("errors", error)
         for position, item in enumerate(page.items):
             item_row = {
                 "page_id": page_id,

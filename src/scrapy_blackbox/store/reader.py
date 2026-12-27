@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from scrapy_blackbox.codec import JsonObject
-from scrapy_blackbox.outcomes import Reason
 from scrapy_blackbox.pages import RecordedPage
 from scrapy_blackbox.responses import RESPONSE_CLASSES
 from scrapy_blackbox.store.schema import SCHEMA_VERSION
@@ -22,7 +21,9 @@ class RecordingError(Exception):
 
 
 PAGES = """
-SELECT pages.*, bodies.data AS body
+SELECT pages.*, bodies.data AS body, (
+    SELECT type FROM errors WHERE page_id = pages.id AND stage = 'callback'
+) AS error_type
 FROM pages JOIN bodies ON bodies.hash = pages.body_hash
 WHERE pages.is_finished AND pages.input_callback IS NOT NULL
 ORDER BY pages.id
@@ -84,7 +85,7 @@ def _to_page(row: Any, items: list[JsonObject]) -> RecordedPage:
         cb_kwargs=_json_object(row["input_kwargs_json"]),
         meta=_json_object(row["input_meta_json"]),
         items=items,
-        has_failed=Reason.CALLBACK_ERROR in json.loads(row["reasons_json"]),
+        error_type=row["error_type"],
         replay_problem=row["replay_problem"],
         losses=json.loads(row["losses_json"]),
     )

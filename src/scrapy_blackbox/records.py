@@ -16,6 +16,9 @@ from scrapy_blackbox.policy import Decision
 # "next page" links can have a chain without end.
 MAX_PARENTS = 200
 
+# The stage of an error that did not happen in the spider.
+MIDDLEWARE_STAGE = "middleware"
+
 
 @dataclass(slots=True, eq=False)
 class RequestRecord:
@@ -26,8 +29,11 @@ class RequestRecord:
     """
 
     id: int
-    parent_id: int | None
-    root_id: int
+    # The ids in the recording. They differ from Scrapy's if a spider yields the
+    # same request object again.
+    row_id: str
+    parent_id: str | None
+    root_id: str
     parent: RequestRecord | None
     decision: Decision
     url: str
@@ -53,9 +59,17 @@ class RequestRecord:
     page: Page | None = None
     # Its callback or errback is running, so it can await inline requests.
     is_active: bool = False
+    # How often the same request object came by before.
+    repeat: int = 0
+    is_closed: bool = False
+    # False if a callback awaits it, or a component downloads it by itself.
+    is_scheduled: bool = True
+    # The record of the same object that was open before this one.
+    earlier: RequestRecord | None = None
     # For an inline request, the request whose callback awaits it.
     awaited_by: RequestRecord | None = None
     chain_length: int = 1
+    is_chain_cut: bool = False
     is_saved: bool = False
 
     def __post_init__(self) -> None:
@@ -69,6 +83,7 @@ class RequestRecord:
                 assert ancestor.parent is not None
                 ancestor = ancestor.parent
             ancestor.parent = None
+            ancestor.is_chain_cut = True
             self.chain_length = MAX_PARENTS + 1
 
 
@@ -111,6 +126,10 @@ class Page:
     # The callback itself ran, and not only an errback.
     has_started: bool = False
     is_finished: bool = False
+    # Its output was read to the end, or to its own error.
+    is_complete: bool = False
+    # It raised CloseSpider, which is a normal way to stop.
+    closes_spider: bool = False
     callback_seconds: float = 0.0
     n_items: int = 0
     n_requests: int = 0
@@ -120,12 +139,12 @@ class Page:
     yielded: dict[int, RequestRecord] = field(default_factory=dict)
     inline_pages: list[Page] = field(default_factory=list)
     has_inline_requests: bool = False
-    error: BaseExceptionText | None = None
+    error: ErrorText | None = None
     reasons: set[Reason] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
-class BaseExceptionText:
+class ErrorText:
     """The text of an exception. Keeping the exception would keep the response."""
 
     stage: str

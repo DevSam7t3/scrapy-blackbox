@@ -241,6 +241,19 @@ def test_forms_headers_and_spider_arguments() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "name", ["db_password", "auth-token", "AWS_SECRET_ACCESS_KEY", "auth", "passwd"]
+)
+def test_long_names_of_secret_spider_arguments(name: str) -> None:
+    assert redactor.spider_args({name: SECRET}) == {name: "[redacted]"}
+
+
+def test_harmless_spider_arguments() -> None:
+    arguments = {"author": "Joe", "secretary": "Ann", "tokens": "5"}
+
+    assert redactor.spider_args(arguments) == arguments
+
+
 def test_extra_names_add_to_the_defaults() -> None:
     custom = Redactor(headers=["X-Sid"], params=["SID"], meta_keys=["Login"])
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import cache
+
 # Increase this when the tables change. It is saved in the file.
 SCHEMA_VERSION = 1
 
@@ -56,6 +58,8 @@ TABLES: dict[str, dict[str, str]] = {
         "t_reached": "REAL",
         "t_left": "REAL",
         "latency": "REAL",
+        # Older parents were forgotten, because the chain was too long.
+        "is_chain_cut": "INTEGER",
     },
     "pages": {
         "id": "INTEGER PRIMARY KEY",
@@ -141,8 +145,17 @@ def create_script() -> str:
     return ";\n".join(statements)
 
 
+@cache
 def insert_statement(table: str) -> str:
-    """The SQL that adds a row, or replaces the row with the same key."""
+    """The SQL that adds rows, or replaces rows with the same key.
+
+    Its only value is JSON text: a list of rows, each a list in column order.
+    """
     columns = TABLES[table]
-    values = ", ".join(f":{name}" for name in columns)
-    return f"INSERT OR REPLACE INTO {table} ({', '.join(columns)}) VALUES ({values})"
+    values = ", ".join(
+        f"json_extract(value, '$[{number}]')" for number in range(len(columns))
+    )
+    return (
+        f"INSERT OR REPLACE INTO {table} ({', '.join(columns)}) "
+        f"SELECT {values} FROM json_each(?)"
+    )

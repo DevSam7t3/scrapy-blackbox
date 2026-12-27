@@ -23,6 +23,7 @@ from scrapy.linkextractors import LinkExtractor
 from scrapy.spiders import CrawlSpider, Rule
 
 from scrapy_blackbox.compare import Outcome
+from tests.conftest import Crawl
 from tests.crawling import SiteSpider
 from tests.integration.conftest import Record, Replay, recorder_settings, recordings
 from tests.integration.spiders import BrokenProductSpider, ProductSpider
@@ -437,6 +438,70 @@ def test_a_callback_that_failed_before_can_be_fixed(
 
     assert still_failing.outcome is Outcome.SAME
     assert repaired.outcome is Outcome.FIXED
+
+
+class TwoItemsThenError(SiteSpider):
+    """The class attributes change what happens after the recording."""
+
+    items = 2
+    error: Exception | None = ValueError("bad price")
+
+    def parse(self, response: Response) -> Iterator[Any]:
+        for number in range(self.items):
+            yield {"number": number}
+        if self.error is not None:
+            raise self.error
+
+
+@pytest.mark.parametrize(
+    ("items", "error", "outcome"),
+    [
+        (2, ValueError("again"), Outcome.SAME),
+        (2, None, Outcome.FIXED),
+        (3, None, Outcome.FIXED),
+        (0, None, Outcome.BROKEN),
+        (1, ValueError("earlier"), Outcome.BROKEN),
+        (2, KeyError("another"), Outcome.BROKEN),
+    ],
+)
+def test_outcomes_for_a_callback_that_failed_before(
+    record: Record,
+    replay_offline: Replay,
+    items: int,
+    error: Exception | None,
+    outcome: Outcome,
+) -> None:
+    class Changed(TwoItemsThenError):
+        pass
+
+    Changed.items, Changed.error = items, error
+
+    (result,) = replay_offline(Changed, record(TwoItemsThenError))
+
+    assert result.outcome is outcome
+
+
+def test_an_output_that_was_not_read_to_the_end_makes_a_difference_uncertain(
+    crawl: Crawl, replay_offline: Replay, tmp_path: Path
+) -> None:
+    class StopEarly:
+        async def process_spider_output(
+            self, response: Response, result: AsyncIterator[Any]
+        ) -> AsyncIterator[Any]:
+            async for output in result:
+                yield output
+                return
+
+    class TwoItems(TwoItemsThenError):
+        error = None
+
+    settings = recorder_settings(tmp_path) | {"SPIDER_MIDDLEWARES": {StopEarly: 500}}
+    crawl(TwoItems, settings)
+    (path,) = recordings(tmp_path)
+
+    (result,) = replay_offline(TwoItems, path)
+
+    assert result.outcome is Outcome.UNCERTAIN
 
 
 def test_a_nested_function_as_callback_gives_the_reason(

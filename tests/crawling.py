@@ -106,14 +106,14 @@ class CrawlThread:
         settings: Mapping[str, Any] | None = None,
         **spider_args: Any,
     ) -> CrawlResult:
-        return self.run(_crawl(spider, settings or {}, spider_args))
+        return self.run(run_crawl(spider, settings or {}, spider_args))
 
     def stop(self) -> None:
         self._reactor.callFromThread(self._reactor.stop)
         self._thread.join(STOP_TIMEOUT)
 
 
-async def _crawl(
+async def run_crawl(
     spider: type[Spider], settings: Mapping[str, Any], spider_args: dict[str, Any]
 ) -> CrawlResult:
     all_settings = Settings(BASE_SETTINGS)

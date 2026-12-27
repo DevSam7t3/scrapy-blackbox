@@ -31,8 +31,9 @@ to it, and let you rerun your callback on it without touching the network.
 
 ## Privacy
 
-Recordings contain page bodies and items, which can include personal data. Do not
-share recordings or commit them to Git.
+Recordings contain page bodies, items, error messages and tracebacks, which can
+include personal data. They also name your computer, the Git commit and the
+arguments of the spider. Do not share recordings or commit them to Git.
 
 Secrets are removed from URLs, `meta` and callback arguments by name, such as
 `token`, `password` or `Authorization`. A secret with another name is saved,
@@ -43,9 +44,9 @@ Only URLs are cleaned inside items, so an item field named `token` is saved. Pag
 bodies are saved as they are, and so is a secret inside other text, such as
 `{"token": "..."}` in a string.
 
-Request bodies are not saved. Headers are, except for `Cookie`, `Set-Cookie`,
-`Authorization` and similar ones. A callback that reads anything that was not
-saved can give another result in a replay.
+Response headers are saved, except for `Set-Cookie` and similar ones. Request
+bodies are not saved, and request headers only if the download failed. A callback
+that reads anything that was not saved can give another result in a replay.
 
 Replay runs methods of your spider that the recording names, so only replay
 recordings that you trust.

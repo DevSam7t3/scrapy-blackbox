@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
 import threading
 from dataclasses import replace
@@ -19,7 +20,7 @@ MEGABYTE = 1024 * 1024
 
 def test_pages_survive_a_round_trip_in_order(tmp_path: Path) -> None:
     path = tmp_path / "new-folder" / "run.db"
-    failed = replace(PAGE, has_failed=True, items=[], replay_problem="a lambda")
+    failed = replace(PAGE, error_type="ValueError", items=[], replay_problem="a lambda")
 
     write_pages(path, [PAGE, failed])
 
@@ -53,7 +54,7 @@ def test_a_recording_can_be_read_while_it_is_written(tmp_path: Path) -> None:
 def test_more_rows_than_fit_in_one_commit_are_all_saved(tmp_path: Path) -> None:
     path = tmp_path / "run.db"
     count = 2 * writer_module.ROWS_PER_COMMIT + 1
-    writer = RunWriter(path, 10 * MEGABYTE)
+    writer = RunWriter(path, 100 * MEGABYTE)
     for number in range(count):
         assert writer.write("requests", {"id": str(number)})
     writer.close()
@@ -65,13 +66,13 @@ def test_a_full_queue_refuses_bodies_first_and_then_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     may_write = threading.Event()
-    original = RunWriter._write
+    original = RunWriter._write_batch
 
-    def slow_write(self: RunWriter, entry: writer_module._Entry) -> None:
+    def slow_write(self: RunWriter, batch: list[writer_module._Entry]) -> None:
         may_write.wait(10)
-        original(self, entry)
+        original(self, batch)
 
-    monkeypatch.setattr(RunWriter, "_write", slow_write)
+    monkeypatch.setattr(RunWriter, "_write_batch", slow_write)
     writer = RunWriter(tmp_path / "run.db", max_queued_bytes=10_000)
 
     assert writer.write_body({"id": 1}, b"a" * 9_000)
@@ -99,6 +100,58 @@ def test_a_failing_disk_is_logged_once_and_rows_are_counted(
     assert writer.lost_rows == accepted
     assert not writer.write("run", {"run_id": "late"})
     assert len(caplog.records) == 1
+
+
+def test_a_bad_value_loses_only_its_own_row(tmp_path: Path) -> None:
+    path = tmp_path / "run.db"
+    writer = RunWriter(path, MEGABYTE)
+    writer.write("requests", {"id": "1", "note": "cut emoji \ud83d"})
+    writer.write("requests", {"id": "2", "priority": 2**70, "latency": math.nan})
+    writer.write("requests", {"id": "3", "note": object()})
+    writer.write("requests", {"id": "4", "note": "ü"})
+
+    assert not writer.close()
+    rows = query(path, "SELECT id, note, latency FROM requests ORDER BY id")
+    assert [(row["id"], row["note"]) for row in rows] == [
+        ("1", "cut emoji \\ud83d"),
+        ("2", None),
+        ("4", "ü"),
+    ]
+    assert rows[1]["latency"] is None
+    assert writer.lost_rows == 1
+
+
+def test_a_writer_that_is_too_slow_is_not_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    may_write = threading.Event()
+    monkeypatch.setattr(RunWriter, "_write_batch", lambda *_: may_write.wait(10))
+    monkeypatch.setattr(writer_module, "SECONDS_TO_FINISH", 0.1)
+    monkeypatch.setattr(writer_module, "SECONDS_PER_COMMIT", 0)
+    writer = RunWriter(tmp_path / "run.db", MEGABYTE)
+    for number in range(5):
+        writer.write("run", {"run_id": str(number)})
+
+    assert not writer.close()
+    assert writer.lost_rows > 0
+    assert "is not complete" in caplog.text
+    may_write.set()
+
+
+def test_a_closed_recording_is_one_file(tmp_path: Path) -> None:
+    write_pages(tmp_path / "run.db", [PAGE])
+
+    assert [path.name for path in tmp_path.iterdir()] == ["run.db"]
+
+
+def test_a_recording_that_cannot_start_leaves_no_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(writer_module, "create_script", lambda: "not SQL")
+
+    with pytest.raises(sqlite3.OperationalError):
+        RunWriter(tmp_path / "run.db", MEGABYTE)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_loading_a_missing_file_does_not_create_it(tmp_path: Path) -> None:

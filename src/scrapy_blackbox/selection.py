@@ -7,20 +7,26 @@ from hashlib import sha256
 
 from scrapy_blackbox.config import BodyMode, RecordLevel
 from scrapy_blackbox.outcomes import BodyState, Reason
-from scrapy_blackbox.records import Page
+from scrapy_blackbox.records import MIDDLEWARE_STAGE, Page
 
 
 def failure_reasons(page: Page, empty_is_failure: bool) -> set[Reason]:
     """Everything that went wrong with a finished page."""
     reasons = set(page.reasons)
     if page.error is not None:
-        reasons.add(Reason.CALLBACK_ERROR)
+        is_middleware = page.error.stage == MIDDLEWARE_STAGE
+        reasons.add(Reason.MIDDLEWARE_ERROR if is_middleware else Reason.CALLBACK_ERROR)
     is_rejected = page.is_for_callback and not page.has_started
     if is_rejected and not 200 <= page.status < 300:
         reasons.add(Reason.HTTP_ERROR)
-    has_output = page.n_items or page.n_requests or page.has_inline_requests
+    has_output = (
+        page.n_items
+        or page.n_requests
+        or page.has_inline_requests
+        or page.closes_spider
+    )
     is_empty = page.has_started and page.is_finished and not has_output
-    if is_empty and empty_is_failure and Reason.CALLBACK_ERROR not in reasons:
+    if is_empty and empty_is_failure and page.error is None:
         reasons.add(Reason.EMPTY_OUTPUT)
     if any(item.missing for item in page.items):
         reasons.add(Reason.MISSING_FIELD)

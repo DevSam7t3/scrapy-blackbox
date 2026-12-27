@@ -270,6 +270,7 @@ class _CollectOutput:
         self._session = _Session.of(crawler)
         # Recorded items lost their secrets, so replayed ones must lose them too.
         self._encoder = Encoder(Config.from_settings(crawler.settings).redactor())
+        self._items: dict[int, list[JsonObject]] = {}
 
     @classmethod
     def from_crawler(cls, crawler: Crawler) -> Self:
@@ -281,18 +282,21 @@ class _CollectOutput:
     async def process_spider_output(
         self, response: Response | None, result: AsyncIterator[Any]
     ) -> AsyncIterator[Any]:
+        number = self._session.number_of(response)
         items: list[JsonObject] = []
+        if number is not None:
+            # Needed as well if the callback raises an error later.
+            self._items[number] = items
         async for output in result:
             # Convert each item at once, as the recorder does, because the
             # callback may change it later.
             if output is not None and not isinstance(output, Request):
                 items.append(self._encoder.item(output))
 
-        number = self._session.number_of(response)
         if number is not None:
             page = self._session.pages[number]
             comparison = compare_items(self._encoder.clean(page.items), items)
-            if page.has_failed:
+            if page.error_type and comparison.outcome is not Outcome.BROKEN:
                 # It raised an error when it was recorded, and now it does not.
                 comparison = replace(comparison, outcome=Outcome.FIXED)
             self._session.add_result(number, comparison, items)
@@ -307,8 +311,11 @@ class _CollectOutput:
     ) -> tuple[()]:
         number = self._session.number_of(response)
         if number is not None:
-            has_failed_before = self._session.pages[number].has_failed
-            outcome = Outcome.SAME if has_failed_before else Outcome.BROKEN
-            self._session.add_result(number, Comparison(outcome), error=repr(exception))
+            page = self._session.pages[number]
+            items = self._items.get(number, [])
+            comparison = Comparison(Outcome.BROKEN)
+            if type(exception).__name__ == page.error_type:
+                comparison = compare_items(self._encoder.clean(page.items), items)
+            self._session.add_result(number, comparison, items, repr(exception))
         # Handled here, so that CloseSpider does not end the whole replay.
         return ()

@@ -29,11 +29,12 @@ class State(StrEnum):
 
 
 class Reason(StrEnum):
-    """Why a page or request counts as a failure."""
+    """Why a page counts as a failure."""
 
-    DOWNLOAD_ERROR = "download_error"
     HTTP_ERROR = "http_error"
     CALLBACK_ERROR = "callback_error"
+    # Another spider middleware raised an error.
+    MIDDLEWARE_ERROR = "middleware_error"
     EMPTY_OUTPUT = "empty_output"
     MISSING_FIELD = "missing_field"
     ITEM_DROPPED = "item_dropped"

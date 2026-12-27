@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 import traceback
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import wraps
-from inspect import iscoroutine, signature
+from inspect import signature
 from pathlib import Path
 from time import monotonic
 from typing import Any, ParamSpec, Self, TypeVar
@@ -18,21 +20,25 @@ from itemadapter import ItemAdapter
 from scrapy import Request, Spider, signals
 from scrapy.crawler import Crawler
 from scrapy.downloadermiddlewares.offsite import OffsiteMiddleware
-from scrapy.exceptions import IgnoreRequest, NotConfigured
+from scrapy.exceptions import CloseSpider, IgnoreRequest, NotConfigured
 from scrapy.http import BodyFileResponse, Response, TextResponse
 from scrapy.spidermiddlewares.httperror import HttpError
+from scrapy.utils.asyncio import is_asyncio_available
 from scrapy.utils.project import data_path
 from twisted.python.failure import Failure
 
+from scrapy_blackbox.buffer import BodyBuffer
 from scrapy_blackbox.codec import Encoder
 from scrapy_blackbox.config import Config, RecordLevel, is_enabled
+from scrapy_blackbox.errbacks import FollowedErrback, restore_errback
 from scrapy_blackbox.fields import FieldStats, is_empty_value
 from scrapy_blackbox.inputs import InputReader, callback_name
 from scrapy_blackbox.journal import Journal
 from scrapy_blackbox.outcomes import BodyState, ItemOutcome, Kind, Reason, State
 from scrapy_blackbox.policy import META_KEY, Policy
 from scrapy_blackbox.records import (
-    BaseExceptionText,
+    MIDDLEWARE_STAGE,
+    ErrorText,
     ItemRecord,
     ItemsInTransit,
     Page,
@@ -89,7 +95,7 @@ class Recorder:
     """The Scrapy extension that owns the recording of one run.
 
     Its hooks are called by signals and by the small components in
-    ``middlewares`` and ``pipeline``.
+    ``middlewares``.
     """
 
     def __init__(self, crawler: Crawler) -> None:
@@ -109,13 +115,16 @@ class Recorder:
         self._run: dict[str, Any] = {}
         self._started_at = monotonic()
         self._offsite: OffsiteMiddleware | None = None
+        # The item observer is always there.
+        pipelines = crawler.settings.get_component_priority_dict_with_base(
+            "ITEM_PIPELINES"
+        )
+        self._has_pipelines = len(pipelines) > 1
 
         self._open: dict[int, RequestRecord] = {}
         self._pages: WeakKeyDictionary[Response, Page] = WeakKeyDictionary()
         self._last_page_id = 0
-        # Pages whose body waits for a decision, the oldest first.
-        self._waiting: dict[Page, int] = {}
-        self._waiting_bytes = 0
+        self._bodies = BodyBuffer(self._buffer_size)
         self._items_to_engine = ItemsInTransit()
         self._items_to_pipelines = ItemsInTransit()
 
@@ -147,8 +156,10 @@ class Recorder:
         self._started_at = monotonic()
         now = datetime.now(UTC)
         run_id = f"{now:%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
+        # The name of a spider can hold any character, also a "/".
+        folder = re.sub(r"[^\w\-]+", "_", spider.name)
         try:
-            path = Path(data_path(self._config.dir)) / spider.name / f"{run_id}.db"
+            path = Path(data_path(self._config.dir)) / folder / f"{run_id}.db"
             self._writer = RunWriter(path, self._buffer_size)
             self._journal = Journal(self._writer, self._redactor, self._count)
             self._run = {"run_id": run_id, "started_at": now.isoformat()}
@@ -161,56 +172,69 @@ class Recorder:
             return
         self.is_on = True
 
-    def spider_closed(self, reason: str) -> None:
+    async def spider_closed(self, reason: str) -> None:
         if self._writer is None:
             return
-        self._finish_everything()
+        for record in list(self._open.values()):
+            self._finish_record(record)
+        self._save_field_stats()
+        self._save_end_of_run(reason)
+        self.is_on = False
+        # In a thread, because other spiders can run in the same event loop.
+        if is_asyncio_available():
+            is_complete = await asyncio.to_thread(self._writer.close)
+        else:
+            is_complete = self._writer.close()
+        if self._writer.lost_rows:
+            self._count("rows_lost", self._writer.lost_rows)
+        if is_complete:
+            logger.info("Saved the recording %s", self._writer.path)
+
+    @guarded
+    def _finish_record(self, record: RequestRecord) -> None:
+        """Save a request that was still in progress when the run ended."""
+        if record.page is not None:
+            for item in record.page.items:
+                item.outcome = item.outcome or ItemOutcome.UNFINISHED
+            self._settle(record.page)
+        elif record.state is State.DOWNLOADING and record.t_left is not None:
+            # Another component stopped it without telling anyone.
+            record.error_type = record.error_type or "NoResponse"
+            self._close(record, State.FAILED)
+        else:
+            self._close(record, record.state)
+
+    @guarded
+    def _save_field_stats(self) -> None:
+        for row in self._field_stats.rows():
+            self._journal.save_field_stats(row)
+
+    def _save_end_of_run(self, reason: str) -> None:
         try:
-            stats = self._crawler.stats.get_stats()
             self._run |= {
                 "finished_at": datetime.now(UTC).isoformat(),
                 "finish_reason": reason,
-                "stats": stats,
+                "stats": self._crawler.stats.get_stats(),
             }
             self._journal.save_run(self._run)
         except Exception:
             self.note_internal_error()
-        self.is_on = False
-        self._writer.close()
-        if self._writer.lost_rows:
-            self._count("rows_lost", self._writer.lost_rows)
-        logger.info("Saved the recording %s", self._writer.path)
-
-    @guarded
-    def _finish_everything(self) -> None:
-        """Save what was still in progress when the run ended."""
-        for record in list(self._open.values()):
-            if record.page is not None:
-                for item in record.page.items:
-                    item.outcome = item.outcome or ItemOutcome.UNFINISHED
-                self._settle(record.page)
-            elif record.state is State.DOWNLOADING and record.t_left is not None:
-                # A downloader middleware stopped it without telling the others.
-                record.error_type = record.error_type or "NoResponse"
-                self._close(record, State.FAILED)
-            else:
-                self._close(record, record.state)
-        for row in self._field_stats.rows():
-            self._journal.save_field_stats(row)
 
     def note_internal_error(self) -> None:
         """Log an error of the recorder. Call this from an except block."""
         self._count("internal_errors")
         self._internal_errors += 1
         logger.exception("The recorder failed. The crawl is not affected.")
-        if self._internal_errors >= MAX_INTERNAL_ERRORS:
-            self.is_on = False
-            self._open.clear()
-            self._waiting.clear()
-            logger.error(
-                "The recorder failed %d times and is now off for the rest of the run.",
-                self._internal_errors,
-            )
+        if self._internal_errors < MAX_INTERNAL_ERRORS:
+            return
+        self.is_on = False
+        self._count("requests_abandoned", len(self._open))
+        self._open.clear()
+        self._bodies.clear()
+        logger.error(
+            "The recorder failed %d times and is now off for the rest of the run.",
+            self._internal_errors,
+        )
 
     # Requests
 
@@ -232,21 +256,33 @@ class Recorder:
         if record is not None and record.page is not None:
             record.page.yielded.pop(request.id, None)
 
-    @guarded
     def request_scheduled(self, request: Request) -> None:
+        # A retry is a copy. This must work even if the recorder is off.
+        restore_errback(request)
+        self._request_scheduled(request)
+
+    @guarded
+    def _request_scheduled(self, request: Request) -> None:
         record = self._open.get(request.id)
-        if record is None:
+        if record is None or record.state is not State.YIELDED:
             parent = self._parent_of(request, None)
             kind = Kind.START if request.parent_id is None else Kind.OTHER
             record = self._register(request, parent, kind)
             self._supersede(parent)
+        else:
+            # Spider middlewares change these after the callback yields.
+            record.depth = _depth_of(request)
+            record.priority = request.priority
+            record.decision = self._policy.decide(request.meta.get(META_KEY))
         record.t_scheduled = self._now()
-        record.fingerprint = self._fingerprint(request)
         if self._is_offsite(request):
             self._close(record, State.OFFSITE)
             return
         record.state = State.SCHEDULED
-        if record.decision.record in (RecordLevel.EVENTS, RecordLevel.FULL):
+        if record.decision.record is RecordLevel.NONE:
+            return
+        record.fingerprint = self._fingerprint(request)
+        if record.decision.record is not RecordLevel.FAILURES:
             # Saved now as well, in case the process is killed.
             self._journal.save_request(record)
 
@@ -257,13 +293,23 @@ class Recorder:
 
     @guarded
     def request_starts(self, request: Request) -> None:
-        """The first downloader middleware received a request.
-
-        If the scheduler never saw it, a callback awaits it, or a component such
-        as RobotsTxtMiddleware needs it.
-        """
-        if request.id not in self._open:
-            self._register_unscheduled(request)
+        """The first downloader middleware received a request."""
+        if self._is_unscheduled(request):
+            if request.id not in self._open:
+                self._register_unscheduled(request)
+        else:
+            if request.id not in self._open:
+                # The scheduler loaded it from an earlier run, or got it from
+                # another process.
+                is_start = request.parent_id is None
+                kind = Kind.START if is_start else Kind.CALLBACK
+                self._register(request, None, kind).fingerprint = self._fingerprint(
+                    request
+                )
+            restore_errback(request)
+            request.errback = FollowedErrback(
+                request, self._errback_starts, self._errback_failed
+            )
         # A request that another component makes now belongs to nobody.
         current_request.set(None)
 
@@ -288,18 +334,35 @@ class Recorder:
     def attempt_failed(self, request: Request, exception: Exception) -> None:
         """A download failed. Another middleware can still retry it."""
         if record := self._open.get(request.id):
-            record.error_type = type(exception).__name__
-            record.error_text = self._redactor.text(str(exception))
+            self._note_error(record, exception)
 
     @guarded
-    def request_failed(self, request: Request, exception: Exception) -> None:
-        """No middleware could recover from a failed download."""
+    def inline_request_failed(self, request: Request, exception: Exception) -> None:
+        """No middleware could recover from the failure of an inline request."""
         record = self._open.get(request.id)
-        if record is None:
+        if record is not None and not record.is_scheduled:
+            self._fail(record, request, exception)
+
+    @guarded
+    def _errback_starts(self, request: Request, failure: Failure) -> None:
+        """No middleware could recover from a failure. The errback runs next."""
+        record = self._open.get(request.id)
+        current_request.set(record)
+        if record is None or failure.value is None:
             return
-        self.attempt_failed(request, exception)
-        if request.errback is not None:
-            self._follow_errback(request, record)
+        record.is_active = True
+        self._fail(record, request, failure.value)
+
+    @guarded
+    def _errback_failed(self, request: Request) -> None:
+        record = current_request.get()
+        if record is not None and record.id == request.id:
+            record.is_active = False
+
+    def _fail(
+        self, record: RequestRecord, request: Request, exception: BaseException
+    ) -> None:
+        self._note_error(record, exception)
         if isinstance(exception, IgnoreRequest):
             self._close(record, State.DROPPED)
             return
@@ -307,6 +370,10 @@ class Recorder:
         if record.is_saved:
             error = self._describe_error("download", exception)
             self._journal.save_error(error, record)
+
+    def _note_error(self, record: RequestRecord, exception: BaseException) -> None:
+        record.error_type = type(exception).__name__
+        record.error_text = self._redactor.text(_text_of(exception))
 
     def _register(
         self,
@@ -321,11 +388,18 @@ class Recorder:
             kind, attempt = Kind.RETRY, parent.attempt + 1
         elif parent is not None and redirect_times > parent.redirect_times:
             kind = Kind.REDIRECT
+        # A spider can yield the same object again. Each time is a new request.
+        same = parent if parent is not None and parent.id == request.id else None
+        same = self._open.get(request.id, same)
+        repeat = 0 if same is None else same.repeat + 1
+        row_id = f"{request.id}-{repeat}" if repeat else str(request.id)
+        parent_id = None if request.parent_id is None else str(request.parent_id)
         errback = request.errback
         record = RequestRecord(
             id=request.id,
-            parent_id=request.parent_id if parent is None else parent.id,
-            root_id=request.id if parent is None else parent.root_id,
+            row_id=row_id,
+            parent_id=parent_id if parent is None else parent.row_id,
+            root_id=row_id if parent is None else parent.root_id,
             parent=parent,
             decision=self._policy.decide(request.meta.get(META_KEY)),
             url=self._redactor.url(request.url),
@@ -334,39 +408,53 @@ class Recorder:
             errback=None if errback is None else callback_name(errback),
             kind=kind,
             attempt=attempt,
-            depth=request.meta.get("depth"),
+            depth=_depth_of(request),
             priority=request.priority,
             state=State.YIELDED,
             retry_times=retry_times,
             redirect_times=redirect_times,
+            repeat=repeat,
+            earlier=self._open.get(request.id),
         )
         self._open[request.id] = record
         return record
 
     def _register_unscheduled(self, request: Request) -> None:
+        """Register a request that a callback awaits, or a component needs."""
         previous = self._parent_of(request, None)
         if previous is not None:
             # An attempt of an inline request that was retried or redirected.
             record = self._register(request, previous, Kind.OTHER)
+            record.is_scheduled = False
             record.awaited_by = previous.awaited_by
             self._supersede(previous)
             return
         waiting = current_request.get()
-        if waiting is None or not waiting.is_active:
-            self._register(request, None, Kind.OTHER)
+        item = current_item.get()
+        is_in_pipeline = item is not None and item.outcome is None
+        if waiting is None or not waiting.is_active or is_in_pipeline:
+            self._register(request, None, Kind.OTHER).is_scheduled = False
             return
         record = self._register(request, waiting, Kind.INLINE)
+        record.is_scheduled = False
         record.awaited_by = waiting
         if waiting.page is not None:
             waiting.page.has_inline_requests = True
 
+    def _is_unscheduled(self, request: Request) -> bool:
+        """Whether a component downloads this request without the scheduler."""
+        middlewares = self._crawler.engine.downloader.middleware
+        return request in middlewares._unscheduled_requests
+
     def _parent_of(
         self, request: Request, candidate: RequestRecord | None
     ) -> RequestRecord | None:
-        if request.parent_id is None:
-            return None
-        if candidate is not None and candidate.id == request.parent_id:
+        # If a spider yields the request of its response again, it is its own
+        # parent for Scrapy.
+        if candidate is not None and candidate.id in (request.parent_id, request.id):
             return candidate
+        if request.parent_id in (None, request.id):
+            return None
         return self._open.get(request.parent_id)
 
     def _supersede(self, record: RequestRecord | None) -> None:
@@ -388,7 +476,7 @@ class Recorder:
 
         An attempt that is not final does not count as a failure.
         """
-        self._open.pop(record.id, None)
+        self._forget(record)
         record.state = state
         level = record.decision.record
         is_failure = is_final and state is State.FAILED
@@ -400,6 +488,19 @@ class Recorder:
                 self._journal.save_parents(record)
         else:
             self._count("requests_only_counted")
+
+    def _forget(self, record: RequestRecord) -> None:
+        record.is_closed = True
+        if self._open.get(record.id) is not record:
+            return
+        earlier = record.earlier
+        while earlier is not None and earlier.is_closed:
+            earlier = earlier.earlier
+        record.earlier = None
+        if earlier is None:
+            del self._open[record.id]
+        else:
+            self._open[record.id] = earlier
 
     def _describe_request(
         self, request: Request, record: RequestRecord
@@ -420,28 +521,6 @@ class Recorder:
     def _fingerprint(self, request: Request) -> str:
         return self._crawler.request_fingerprinter.fingerprint(request).hex()
 
-    def _follow_errback(self, request: Request, record: RequestRecord) -> None:
-        """Know which request an errback belongs to while it runs.
-
-        Scrapy calls no middleware before the errback of a failed download, so
-        this wraps it. The first call puts the original back, so the spider
-        never sees the wrapper.
-        """
-        original: Any = request.errback
-
-        def errback(failure: Failure) -> Any:
-            request.errback = original
-            current_request.set(record)
-            record.is_active = True
-            try:
-                output = original(failure)
-            except BaseException:
-                record.is_active = False
-                raise
-            return _finish_errback(output, record) if iscoroutine(output) else output
-
-        request.errback = errback
-
     # Pages
 
     @guarded
@@ -453,7 +532,9 @@ class Recorder:
         page = self._create_page(self._last_page_id, response, record)
         record.page = page
         record.http_status = response.status
-        self._hold_body(page)
+        dropped = self._bodies.add(page, self._bytes_in_queue())
+        if dropped:
+            self._count("bodies_lost_to_full_buffer", dropped)
         if page.is_for_callback:
             self._pages[response] = page
             return
@@ -479,6 +560,9 @@ class Recorder:
         if page is None or self._crawler.spider is None:
             return
         page.has_started = True
+        if response.request is not None:
+            # Scrapy only sets it later, and then a missing depth becomes 0.
+            page.request.depth = _depth_of(response.request) or 0
         decision = page.request.decision
         if decision.record in LEVELS_WITH_DATA:
             page.input = self._input_reader.read(
@@ -503,12 +587,41 @@ class Recorder:
             record.page.callback_seconds += seconds
 
     @guarded
-    def callback_failed(self, response: Response | None, exception: Exception) -> None:
+    def callback_failed(
+        self, response: Response | None, exception: BaseException
+    ) -> None:
+        """A callback or errback raised an error, or never started."""
         page = None if response is None else self._pages.get(response)
-        if page is None or page.error is not None or isinstance(exception, HttpError):
+        if page is None:
             return
-        stage = "callback" if page.has_started else "errback"
-        page.error = self._describe_error(stage, exception)
+        page.is_complete = page.has_started
+        if page.has_started:
+            self._note_page_error(page, "callback", exception)
+        else:
+            stage = MIDDLEWARE_STAGE if page.request.errback is None else "errback"
+            self._note_page_error(page, stage, exception)
+
+    @guarded
+    def middleware_failed(
+        self, response: Response | None, exception: BaseException
+    ) -> None:
+        """A spider middleware raised an error, or none recovered from one."""
+        page = None if response is None else self._pages.get(response)
+        if page is not None:
+            self._note_page_error(page, MIDDLEWARE_STAGE, exception)
+
+    @guarded
+    def callback_completed(self, record: RequestRecord | None) -> None:
+        if record is not None and record.page is not None:
+            record.page.is_complete = True
+
+    def _note_page_error(
+        self, page: Page, stage: str, exception: BaseException
+    ) -> None:
+        if isinstance(exception, CloseSpider):
+            page.closes_spider = True
+        elif page.error is None and not isinstance(exception, HttpError):
+            page.error = self._describe_error(stage, exception)
 
     @guarded
     def output_finished(self, record: RequestRecord | None) -> None:
@@ -532,9 +645,16 @@ class Recorder:
     def spider_error(self, failure: Failure, response: Any) -> None:
         """Save an error of start(), or of an errback after a failed download.
 
-        Errors that belong to a page are saved with the page.
+        The spider middlewares report errors that belong to a page. But Scrapy
+        does not tell them if the same exception object is raised again.
         """
-        if isinstance(response, Response) or failure.value is None:
+        if failure.value is None:
+            return
+        if isinstance(response, Response):
+            page = self._pages.get(response)
+            if page is not None and not page.is_finished:
+                self.callback_failed(response, failure.value)
+                self.output_finished(page.request)
             return
         record = current_request.get()
         if record is not None and record.decision.record is RecordLevel.NONE:
@@ -544,7 +664,10 @@ class Recorder:
         self._journal.save_error(error, None if response is None else record)
 
     def _create_page(
-        self, page_id: int, response: Response, record: RequestRecord
+        self,
+        page_id: int,
+        response: Response,
+        record: RequestRecord,
     ) -> Page:
         is_on_disk = isinstance(response, BodyFileResponse)
         body = None if is_on_disk else response.body
@@ -569,26 +692,11 @@ class Recorder:
             body_state=body_state,
             t_received=self._now(),
             headers=headers_to_text(response.headers) if has_data else None,
-            # The scheduler does not see inline requests.
-            is_for_callback=record.t_scheduled is not None,
+            is_for_callback=record.is_scheduled,
         )
 
-    def _hold_body(self, page: Page) -> None:
-        """Keep a body until the page settles, within the memory limit."""
-        if page.body is None:
-            return
-        self._waiting[page] = len(page.body)
-        self._waiting_bytes += len(page.body)
-        queued = 0 if self._writer is None else self._writer.queued_bytes
-        while self._waiting and self._waiting_bytes + queued > self._buffer_size:
-            oldest = next(iter(self._waiting))
-            self._release_body(oldest)
-            oldest.body = None
-            oldest.body_state = BodyState.BUFFER_FULL
-            self._count("bodies_lost_to_full_buffer")
-
-    def _release_body(self, page: Page) -> None:
-        self._waiting_bytes -= self._waiting.pop(page, 0)
+    def _bytes_in_queue(self) -> int:
+        return 0 if self._writer is None else self._writer.queued_bytes
 
     def _settle_if_complete(self, page: Page) -> None:
         if page.is_finished and page.n_items_open == 0:
@@ -605,11 +713,14 @@ class Recorder:
         keeps_body = self._selector.keeps_body(page, is_example)
         self._save_settled(page, level, keeps_body)
         for inline_page in page.inline_pages:
-            self._save_settled(inline_page, level, keeps_body)
+            # A request with a level of its own keeps it.
+            own = inline_page.request.decision.record
+            inline_level = level if own is RecordLevel.FAILURES else own
+            self._save_settled(inline_page, inline_level, keeps_body)
         page.inline_pages.clear()
 
     def _save_settled(self, page: Page, level: RecordLevel, keeps_body: bool) -> None:
-        self._release_body(page)
+        self._bodies.release(page)
         if not keeps_body and page.body_state is BodyState.SAVED:
             page.body_state = BodyState.SAMPLED_OUT
         record = page.request
@@ -617,7 +728,7 @@ class Recorder:
         record.page = None
         record.is_active = False
         record.state = State.DONE
-        self._open.pop(record.id, None)
+        self._forget(record)
         if level is not RecordLevel.NONE or record.is_saved:
             self._journal.save_request(record)
         if level is RecordLevel.NONE:
@@ -660,7 +771,11 @@ class Recorder:
     @guarded
     def item_scraped(self, item: Any) -> None:
         item_record = current_item.get()
-        if item_record is not None and item_record.data is not None:
+        if (
+            self._has_pipelines
+            and item_record is not None
+            and item_record.data is not None
+        ):
             final = self._encoder.item(item)
             if final != item_record.data:
                 item_record.final = final
@@ -734,7 +849,9 @@ class Recorder:
         if level is RecordLevel.FAILURES:
             is_good = item.outcome is ItemOutcome.SCRAPED and not item.missing
             level = RecordLevel.NONE if is_good else RecordLevel.FULL
-        if level is not RecordLevel.NONE:
+        if level is RecordLevel.NONE:
+            self._count("items_only_counted")
+        else:
             self._journal.save_item(item, level)
 
     def _level_of(self, item: ItemRecord) -> RecordLevel:
@@ -754,15 +871,18 @@ class Recorder:
     def _count(self, name: str, count: int = 1) -> None:
         self._crawler.stats.inc_value(f"blackbox/{name}", count)
 
-    def _describe_error(self, stage: str, error: BaseException) -> BaseExceptionText:
+    def _describe_error(self, stage: str, error: BaseException) -> ErrorText:
         """Copy the text of an exception, which must not be kept itself."""
-        lines = traceback.format_exception(error)
-        return BaseExceptionText(
+        try:
+            lines = "".join(traceback.format_exception(error))
+        except Exception:
+            lines = ""
+        # Cleaned before it is cut, because a part of a URL is not recognised.
+        return ErrorText(
             stage=stage,
             type=type(error).__name__,
-            message=self._redactor.text(str(error)),
-            # The last part is the most useful one.
-            traceback=self._redactor.text("".join(lines)[-MAX_TRACEBACK_LENGTH:]),
+            message=self._redactor.text(_text_of(error)),
+            traceback=self._redactor.text(lines)[-MAX_TRACEBACK_LENGTH:],
             t=self._now(),
         )
 
@@ -772,8 +892,13 @@ def _count_in_meta(request: Request, name: str) -> int:
     return value if isinstance(value, int) else 0
 
 
-async def _finish_errback(output: Any, record: RequestRecord) -> Any:
+def _depth_of(request: Request) -> int | None:
+    depth = request.meta.get("depth")
+    return depth if isinstance(depth, int) else None
+
+
+def _text_of(error: BaseException) -> str:
     try:
-        return await output
-    finally:
-        record.is_active = False
+        return str(error)
+    except Exception:
+        return "The error has no readable text."

@@ -25,8 +25,8 @@ class RecordedPage:
     cb_kwargs: JsonObject
     meta: JsonObject
     items: list[JsonObject]
-    # The callback raised an error when the page was recorded.
-    has_failed: bool = False
+    # The type of the error that the callback raised, if it did.
+    error_type: str | None = None
     # Why the page cannot be replayed at all, if that is so.
     replay_problem: str | None = None
     # What a replay cannot restore exactly, and why. Never holds the values.

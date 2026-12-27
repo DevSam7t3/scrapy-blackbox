@@ -69,3 +69,28 @@ def test_a_retried_response_does_not_send_response_received(crawl: Crawl) -> Non
 
     assert len(result.requests("request_left_downloader")) == 2
     assert [response.status for response in responses] == [200]
+
+
+def test_the_downloader_knows_which_requests_were_not_scheduled(crawl: Crawl) -> None:
+    unscheduled: dict[str, bool] = {}
+
+    class Spider(SiteSpider):
+        async def parse(self, response: Response) -> None:
+            await Request(self.site.url("/inline"))
+
+    class Middleware:
+        def __init__(self, crawler: Any) -> None:
+            self.crawler = crawler
+
+        @classmethod
+        def from_crawler(cls, crawler: Any) -> Any:
+            return cls(crawler)
+
+        def process_request(self, request: Request) -> None:
+            # This is private in Scrapy, and nothing public tells the same.
+            requests = self.crawler.engine.downloader.middleware._unscheduled_requests
+            unscheduled[request.url.rpartition("/")[2]] = request in requests
+
+    crawl(Spider, {"DOWNLOADER_MIDDLEWARES": {Middleware: 1}})
+
+    assert unscheduled == {"product": False, "inline": True}

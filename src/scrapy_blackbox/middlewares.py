@@ -15,6 +15,7 @@ from scrapy.crawler import Crawler
 from scrapy.exceptions import NotConfigured
 from scrapy.http import Response
 
+from scrapy_blackbox.errbacks import restore_errback
 from scrapy_blackbox.recorder import Recorder
 
 
@@ -53,6 +54,7 @@ class CallbackObserver(_Observer):
             try:
                 output = await anext(outputs)
             except StopAsyncIteration:
+                self._recorder.callback_completed(record)
                 return
             finally:
                 self._recorder.callback_ran(record, monotonic() - started_at)
@@ -94,7 +96,7 @@ class OutputObserver(_Observer):
         self, response: Response | None, exception: Exception
     ) -> None:
         # No other middleware recovered from the error, so nothing will follow.
-        self._recorder.callback_failed(response, exception)
+        self._recorder.middleware_failed(response, exception)
         self._recorder.output_finished(self._recorder.record_for(response))
 
 
@@ -104,9 +106,13 @@ class RequestObserver(_Observer):
     def process_request(self, request: Request) -> None:
         self._recorder.request_starts(request)
 
+    def process_response(self, request: Request, response: Response) -> Response:
+        restore_errback(request)
+        return response
+
     def process_exception(self, request: Request, exception: Exception) -> None:
         # The other middlewares were asked first, and none of them retried it.
-        self._recorder.request_failed(request, exception)
+        self._recorder.inline_request_failed(request, exception)
 
 
 class AttemptObserver(_Observer):
