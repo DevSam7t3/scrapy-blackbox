@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -12,6 +13,7 @@ from scrapy import Request
 from scrapy.http import Response
 
 from scrapy_blackbox.limits import LimitStep
+from scrapy_blackbox.recorder import Recorder
 from scrapy_blackbox.store.runs import list_runs
 from tests.conftest import Crawl
 from tests.crawling import SiteSpider
@@ -112,6 +114,8 @@ def test_what_each_step_still_saves(
     assert run["limit_step"] == step
     assert run["finish_reason"] == "finished"
     assert caplog.text.count("BLACKBOX_MAX_RUN_MB") == (step > 0)
+    if step is LimitStep.EVERYTHING:
+        assert json.loads(run["stats_json"])["blackbox/requests_not_recorded"] > 20
     if step in (LimitStep.GOOD_REQUESTS, LimitStep.ALL_BODIES):
         # The chain of a failure is still complete.
         requests = {row["id"]: row for row in query(path, "SELECT * FROM requests")}
@@ -144,6 +148,46 @@ def test_a_real_run_stays_below_its_limit(
     assert query(path, "SELECT limit_step FROM run") == [
         {"limit_step": LimitStep.GOOD_REQUESTS}
     ]
+
+
+def test_the_limit_also_drops_the_bodies_of_inline_requests(
+    crawl: Crawl, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class InlineSpider(SiteSpider):
+        async def parse(self, response: Response) -> list[Any]:
+            await Request(self.site.url("/inline"))
+            return [{"a": 1}]
+
+    step = LimitStep.GOOD_BODIES
+    monkeypatch.setattr("scrapy_blackbox.recorder.limit_step", lambda *_: step)
+    crawl(InlineSpider, recorder_settings(tmp_path) | {"BLACKBOX_BODY": "all"})
+    (path,) = recordings(tmp_path)
+
+    states = [row["body_state"] for row in query(path, "SELECT * FROM pages")]
+    assert states == ["cap_reached", "cap_reached"]
+
+
+def test_field_counts_are_saved_during_the_run(
+    crawl: Crawl, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A killed run must not look like a run without items."""
+    monkeypatch.setattr("scrapy_blackbox.recorder.SECONDS_BETWEEN_FIELD_STATS", 0)
+    monkeypatch.setattr(Recorder, "_save_end_of_run", lambda *_: None)
+
+    class SlowSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(5):
+                await asyncio.sleep(0.3)
+                yield Request(self.site.url(f"/{number}"))
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"price": 1}
+
+    crawl(SlowSpider, recorder_settings(tmp_path))
+    (path,) = recordings(tmp_path)
+
+    (row,) = query(path, "SELECT * FROM field_stats")
+    assert (row["items"], row["filled"]) == (5, 5)
 
 
 def test_good_callbacks_are_saved_with_the_run(crawl: Crawl, tmp_path: Path) -> None:

@@ -72,6 +72,8 @@ MAX_INTERNAL_ERRORS = 10
 # The longest error message or traceback that is saved.
 MAX_ERROR_LENGTH = 20_000
 
+SECONDS_BETWEEN_FIELD_STATS = 30
+
 # How long the end of a run waits until old runs are deleted.
 SECONDS_FOR_CLEANING = 5
 
@@ -119,6 +121,7 @@ class Recorder:
         self._input_reader = InputReader(self._redactor)
         self._selector = Selector(self._config.first_n)
         self._field_stats = FieldStats()
+        self._save_field_stats_at = monotonic() + 1
 
         self.is_on = False
         self._internal_errors = 0
@@ -231,10 +234,13 @@ class Recorder:
             self._cleaner.join(SECONDS_FOR_CLEANING)
         return writer.close()
 
+    def _save_field_stats(self) -> None:
+        for row in self._field_stats.rows():
+            self._journal.save_field_stats(row)
+
     def _save_end_of_run(self, reason: str) -> None:
         try:
-            for row in self._field_stats.rows():
-                self._journal.save_field_stats(row)
+            self._save_field_stats()
             self._run |= {
                 "finished_at": datetime.now(UTC).isoformat(),
                 "finish_reason": reason,
@@ -253,14 +259,14 @@ class Recorder:
         if self._writer is None:
             return
         max_size = self._config.max_run_mb * 1024 * 1024
-        step = limit_step(self._writer.saved_bytes, max_size)
+        step = limit_step(self._writer.expected_file_size, max_size)
         if step <= self._limit_step:
             return
         self._limit_step = step
         logger.warning(
             "The recording has %d MB. BLACKBOX_MAX_RUN_MB is %d, so it no longer "
             "saves %s.",
-            self._writer.saved_bytes // 1024**2,
+            self._writer.expected_file_size // 1024**2,
             self._config.max_run_mb,
             DESCRIPTIONS[step],
         )
@@ -276,17 +282,27 @@ class Recorder:
         return decision.record
 
     def _limit_drops_body(self, page: Page) -> bool:
-        if page.body_state is not BodyState.SAVED:
-            return False
         is_good = not page.reasons
         last_step = LimitStep.GOOD_BODIES if is_good else LimitStep.ALL_BODIES
         return self._limit_step >= last_step
 
+    def _drop_body(self, page: Page) -> None:
+        self._bodies.release(page)
+        if page.body_state is BodyState.SAVED:
+            page.body = None
+            page.body_state = BodyState.CAP_REACHED
+
     def _turn_off(self) -> None:
         self.is_on = False
+        self._crawler.signals.connect(
+            self._count_unrecorded_request, signal=signals.request_scheduled
+        )
         self._count("requests_abandoned", len(self._open))
         self._open.clear()
         self._bodies.clear()
+
+    def _count_unrecorded_request(self) -> None:
+        self._count("requests_not_recorded")
 
     def note_internal_error(self) -> None:
         """Log an error of the recorder. Call this from an except block."""
@@ -828,9 +844,10 @@ class Recorder:
         level = self._level(page.request.decision)
         level = self._selector.level(page, level, is_example)
         keeps_body = self._selector.keeps_body(page, is_example)
-        if keeps_body and self._limit_drops_body(page):
-            self._bodies.release(page)
-            page.body_state = BodyState.CAP_REACHED
+        if self._limit_drops_body(page):
+            # A replay needs the bodies of its inline requests as well.
+            for each in (page, *page.inline_pages):
+                self._drop_body(each)
         self._save_settled(page, level, keeps_body)
         for inline_page in page.inline_pages:
             # A request with a level of its own keeps it.
@@ -936,6 +953,10 @@ class Recorder:
         if position is not None:
             callback = "" if record is None else record.callback
             self._field_stats.add(callback, item_class, fields)
+            if monotonic() >= self._save_field_stats_at:
+                # Now and then, because the process can be killed.
+                self._save_field_stats()
+                self._save_field_stats_at = monotonic() + SECONDS_BETWEEN_FIELD_STATS
         required = self._policy.required_fields(decision, item_class)
         has_data = decision.record in LEVELS_WITH_DATA
         item_record = ItemRecord(

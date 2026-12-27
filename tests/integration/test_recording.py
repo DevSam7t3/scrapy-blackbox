@@ -535,7 +535,8 @@ def test_the_name_of_a_spider_cannot_leave_the_folder(
     crawl(OddSpider, recorder_settings(tmp_path / "inside"))
 
     (path,) = recordings(tmp_path / "inside")
-    assert path.parent.name == "shop_outside"
+    assert path.parent.parent == tmp_path / "inside"
+    assert path.parent.name.startswith("shop_outside-")
 
 
 def test_closing_does_not_block_the_event_loop(

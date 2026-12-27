@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from argparse import ArgumentParser, Namespace
-from datetime import datetime
+from contextlib import suppress
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from scrapy.commands import ScrapyCommand
 from scrapy.exceptions import UsageError
+from scrapy.settings import SETTINGS_PRIORITIES, Settings
 from scrapy.utils.project import data_path
 
 from scrapy_blackbox.config import Config
-from scrapy_blackbox.limits import LimitStep
 from scrapy_blackbox.store.reader import RecordingError
 from scrapy_blackbox.store.runs import (
     Run,
+    RunInUseError,
     Status,
     count_rows,
     delete_run,
@@ -27,6 +30,9 @@ from scrapy_blackbox.store.runs import (
 )
 
 NOTHING_FOUND = 2
+COULD_NOT_DELETE = 2
+
+COMMAND_LINE_PRIORITY = SETTINGS_PRIORITIES["cmdline"]
 
 
 class BlackboxCommand(ScrapyCommand):
@@ -71,12 +77,12 @@ class BlackboxCommand(ScrapyCommand):
             raise UsageError(str(error), print_help=False) from error
         folder = Path(opts.dir or data_path(config.dir))
         spider_folders = _spider_folders(folder, args[1] if len(args) == 2 else None)
-        runs = {path: list_runs(path) for path in spider_folders}
-        if not any(runs.values()):
-            print(f"No recordings in {folder}")
+        spiders = [runs for path in spider_folders if (runs := list_runs(path))]
+        if not spiders:
+            print("[]" if opts.json else f"No recordings in {folder}")
             self.exitcode = NOTHING_FOUND
             return
-        commands[args[0]](list(runs.values()), opts, config)
+        commands[args[0]](spiders, opts, config)
 
     def _runs(self, spiders: list[list[Run]], opts: Namespace, config: Config) -> None:
         rows = []
@@ -89,28 +95,43 @@ class BlackboxCommand(ScrapyCommand):
             _print_table(rows)
 
     def _clean(self, spiders: list[list[Run]], opts: Namespace, config: Config) -> None:
-        chosen: list[Run] = []
+        rows = []
         for runs in spiders:
+            protected = protected_runs(runs)
             if opts.all:
-                chosen += [run for run in runs if run.can_be_deleted]
+                chosen = [run for run in runs if run.can_be_deleted]
             else:
-                chosen += runs_to_delete(runs, config.keep_runs)
-        if opts.yes:
+                chosen = runs_to_delete(runs, self._runs_to_keep(runs[0], config))
             for run in chosen:
-                delete_run(run)
+                row = _describe(run, run.path in protected, with_counts=False)
+                row |= self._delete(run) if opts.yes else {"result": "can be deleted"}
+                rows.append(row)
         if opts.json:
-            result = {"runs": [str(run.path) for run in chosen], "deleted": opts.yes}
-            print(json.dumps(result, indent=2))
+            print(json.dumps(rows, indent=2))
             return
-        for run in chosen:
-            print(f"{run.path}  {_size_text(run.size)}")
-        total = _size_text(sum(run.size for run in chosen))
-        if not chosen:
-            print("There is nothing to delete.")
-        elif opts.yes:
-            print(f"Deleted {len(chosen)} runs, {total}.")
-        else:
-            print(f"These {len(chosen)} runs, {total}, are deleted if you add --yes.")
+        for row in rows:
+            note = " (protected)" if row["protected"] else ""
+            size = _size_text(row["size"])
+            print(f"{row['result']}{note}: {row['path']}  {size}")
+        _print_summary(rows, spiders, is_deleted=opts.yes)
+
+    def _delete(self, run: Run) -> dict[str, str]:
+        try:
+            delete_run(run)
+        except (OSError, sqlite3.Error, RunInUseError) as error:
+            self.exitcode = COULD_NOT_DELETE
+            return {"result": "NOT deleted", "error": str(error)}
+        return {"result": "deleted"}
+
+    def _runs_to_keep(self, newest: Run, config: Config) -> int:
+        """The number that the spider used, because it can have its own setting."""
+        assert self.settings is not None
+        name = "BLACKBOX_KEEP_RUNS"
+        is_on_command_line = self.settings.getpriority(name) == COMMAND_LINE_PRIORITY
+        saved = json.loads(newest.row.get("settings_json") or "{}").get(name)
+        if is_on_command_line or saved is None:
+            return config.keep_runs
+        return Config.from_settings(Settings({name: saved})).keep_runs
 
 
 def _spider_folders(folder: Path, spider: str | None) -> list[Path]:
@@ -119,27 +140,47 @@ def _spider_folders(folder: Path, spider: str | None) -> list[Path]:
     return sorted(path for path in folder.glob("*") if path.is_dir())
 
 
-def _describe(run: Run, is_protected: bool) -> dict[str, Any]:
-    counts = dict.fromkeys(("requests", "pages", "failures", "items"))
-    status = run.status
-    if status is not Status.UNREADABLE:
-        try:
+def _describe(
+    run: Run, is_protected: bool, *, with_counts: bool = True
+) -> dict[str, Any]:
+    counts: dict[str, int | None] = {}
+    if with_counts:
+        counts = dict.fromkeys(("requests", "pages", "failures", "items"))
+        with suppress(RecordingError):
             counts |= count_rows(run)
-        except RecordingError:
-            status = Status.UNREADABLE
     return {
         "spider": run.row.get("spider") or run.path.parent.name,
         "run": run.id,
-        "status": status,
+        "status": run.status,
         "finish_reason": run.row.get("finish_reason"),
         "started_at": run.row.get("started_at"),
         "finished_at": run.row.get("finished_at"),
+        "seconds": run.duration and run.duration.total_seconds(),
         **counts,
         "size": run.size,
         "protected": is_protected,
-        "limit": LimitStep(run.row.get("limit_step") or 0).name.lower(),
+        "limit": run.limit_step.name.lower(),
         "path": str(run.path),
     }
+
+
+def _print_summary(
+    rows: list[dict[str, Any]], spiders: list[list[Run]], *, is_deleted: bool
+) -> None:
+    done = [row for row in rows if row["result"] != "NOT deleted"]
+    names = ", ".join(sorted({row["spider"] for row in done}))
+    size = _size_text(sum(row["size"] for row in done))
+    if not rows:
+        print("There is nothing to delete.")
+    elif is_deleted:
+        print(f"Deleted {len(done)} runs of {names or 'no spider'}, {size}.")
+    else:
+        print(f"Add --yes to delete these {len(done)} runs of {names}, {size}.")
+    runs = [run for of_spider in spiders for run in of_spider]
+    for status in (Status.RUNNING, Status.UNREADABLE):
+        count = sum(run.status is status for run in runs)
+        if count:
+            print(f"Left alone, because they are {status}: {count}")
 
 
 def _print_table(rows: list[dict[str, Any]]) -> None:
@@ -155,7 +196,7 @@ def _print_table(rows: list[dict[str, Any]]) -> None:
                 row["spider"],
                 row["run"],
                 row["finish_reason"] or row["status"],
-                _duration_text(row["started_at"], row["finished_at"]),
+                _duration_text(row["seconds"]),
                 *("" if count is None else str(count) for count in counts),
                 _size_text(row["size"]),
                 ", ".join(notes),
@@ -167,11 +208,8 @@ def _print_table(rows: list[dict[str, Any]]) -> None:
         print("  ".join(cells).rstrip())
 
 
-def _duration_text(started_at: str | None, finished_at: str | None) -> str:
-    if started_at is None or finished_at is None:
-        return ""
-    duration = datetime.fromisoformat(finished_at) - datetime.fromisoformat(started_at)
-    return str(duration).partition(".")[0]
+def _duration_text(seconds: float | None) -> str:
+    return "" if seconds is None else str(timedelta(seconds=round(seconds)))
 
 
 def _size_text(size: int) -> str:

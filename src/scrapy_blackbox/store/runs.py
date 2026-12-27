@@ -7,16 +7,31 @@ import logging
 import os
 import platform
 import re
+import sqlite3
 import time
-from collections.abc import Iterable
+from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from scrapy_blackbox.store.reader import RecordingError, open_recording
+from scrapy_blackbox.limits import LimitStep
+from scrapy_blackbox.store.protection import (
+    Example,
+    FillCounts,
+    ItemKind,
+    last_good_examples,
+)
+from scrapy_blackbox.store.reader import open_recording
 
 logger = logging.getLogger(__name__)
+
+
+class RunInUseError(Exception):
+    """A recording cannot be deleted, because a program has it open."""
+
 
 # The writer touches the file of an active run once a minute.
 SECONDS_BETWEEN_SIGNS_OF_LIFE = 60
@@ -26,12 +41,8 @@ SECONDS_UNTIL_CRASHED = 5 * SECONDS_BETWEEN_SIGNS_OF_LIFE
 # After this time, another process probably got the same number.
 SECONDS_TO_TRUST_PROCESS = 24 * 60 * 60
 
-# A field is normally filled if it was filled in this share of the items.
-NORMAL_FILL_RATE = 0.95
-# A field was lost if its fill rate fell by this much.
-SUSPICIOUS_DROP = 0.20
-# With fewer items, a run cannot prove that all is well.
-ENOUGH_ITEMS = 50
+# A run on another computer cannot be examined, and the clocks can differ.
+SECONDS_UNTIL_CRASHED_ELSEWHERE = 24 * 60 * 60
 
 # Callbacks with a good page whose body is saved, for a run that crashed.
 GOOD_CALLBACKS = """
@@ -61,21 +72,6 @@ class Status(StrEnum):
     UNREADABLE = "unreadable"
 
 
-# (callback, item class) and the name of a field.
-ItemKind = tuple[str, str]
-
-
-@dataclass(frozen=True, slots=True)
-class FillCounts:
-    """How many items of a kind a run yielded, and how often fields were filled."""
-
-    items: int = 0
-    filled: dict[str, int] = field(default_factory=dict)
-
-    def rate(self, name: str) -> float:
-        return self.filled.get(name, 0) / self.items if self.items else 0.0
-
-
 @dataclass(frozen=True, slots=True)
 class Run:
     """One recording file."""
@@ -84,6 +80,8 @@ class Run:
     status: Status
     size: int
     row: dict[str, Any] = field(default_factory=dict)
+    limit_step: LimitStep = LimitStep.NOTHING
+    duration: timedelta | None = None
     # Callbacks with at least one good page that a replay can use.
     good_callbacks: frozenset[str] = frozenset()
     fill_counts: dict[ItemKind, FillCounts] = field(default_factory=dict)
@@ -98,8 +96,16 @@ class Run:
 
 
 def folder_name(spider_name: str) -> str:
-    """The folder of a spider, whose name can hold any character, also a "/"."""
-    return re.sub(r"[^\w\-]+", "_", spider_name)
+    """The folder of a spider. Different names always have different folders.
+
+    A name can hold any character, also a "/". Some file systems do not
+    distinguish upper and lower case.
+    """
+    if re.fullmatch(r"[a-z0-9_\-]+", spider_name):
+        return spider_name
+    readable = re.sub(r"[^\w\-]+", "_", spider_name)
+    digest = sha256(spider_name.encode("utf-8", "replace")).hexdigest()
+    return f"{readable}-{digest[:8]}"
 
 
 def list_runs(folder: Path) -> list[Run]:
@@ -114,23 +120,17 @@ def count_rows(run: Run) -> dict[str, int]:
         return dict(connection.execute(COUNTS).fetchone())
 
 
-def protected_runs(runs: Iterable[Run]) -> set[Path]:
+def protected_runs(runs: list[Run]) -> set[Path]:
     """The runs that hold the last good pages of a callback.
 
-    These are the examples to compare with when a site changes. ``runs`` must be
-    the newest first, as from ``list_runs``.
+    ``runs`` must be the newest first, as from ``list_runs``.
     """
-    oldest_first = [run for run in reversed(list(runs)) if run.can_be_deleted]
-    protected: set[Path] = set()
-    for callback in {name for run in oldest_first for name in run.good_callbacks}:
-        with_examples = [run for run in oldest_first if callback in run.good_callbacks]
-        trusted = with_examples[0]
-        for run in with_examples[1:]:
-            if _can_replace(trusted, run, callback):
-                trusted = run
-        # The newest is kept as well, in case the site really changed.
-        protected |= {trusted.path, with_examples[-1].path}
-    return protected
+    examples = [
+        Example(run.path, run.good_callbacks, run.fill_counts)
+        for run in reversed(runs)
+        if run.can_be_deleted
+    ]
+    return {run.path for run in runs if run.path in last_good_examples(examples)}
 
 
 def runs_to_delete(runs: list[Run], keep: int) -> list[Run]:
@@ -141,37 +141,38 @@ def runs_to_delete(runs: list[Run], keep: int) -> list[Run]:
 
 
 def delete_run(run: Run) -> None:
-    for suffix in ("-wal", "-shm", ""):
+    """Delete the files of a run.
+
+    Raises ``RunInUseError`` if a program still has it open, whatever its status
+    says. A computer that slept for days makes an active run look like a crashed
+    one.
+    """
+    with closing(
+        sqlite3.connect(f"{run.path.absolute().as_uri()}?mode=rw", uri=True, timeout=0)
+    ) as connection:
+        try:
+            # Only possible if no other connection is open.
+            connection.execute("PRAGMA journal_mode = DELETE")
+        except sqlite3.OperationalError as error:
+            raise RunInUseError(f"{run.path} is in use") from error
+    for suffix in ("", "-wal", "-shm"):
         run.path.with_name(run.path.name + suffix).unlink(missing_ok=True)
 
 
 def clean_folder(folder: Path, keep: int) -> None:
     """Delete the old runs of a spider. Never raises an error."""
     try:
-        for run in runs_to_delete(list_runs(folder), keep):
-            delete_run(run)
-            logger.info("Deleted the old recording %s", run.path)
+        old_runs = runs_to_delete(list_runs(folder), keep)
     except Exception:
-        logger.exception("Cannot delete old recordings in %s", folder)
-
-
-def _can_replace(trusted: Run, newer: Run, callback: str) -> bool:
-    """Whether a newer run is as good an example as the trusted one.
-
-    A page whose price silently became empty looks like a good page. The fill
-    rates of a whole run show it.
-    """
-    for kind, before in trusted.fill_counts.items():
-        if kind[0] != callback:
-            continue
-        now = newer.fill_counts.get(kind, FillCounts())
-        if now.items < min(ENOUGH_ITEMS, before.items):
-            return False
-        for name in before.filled:
-            was_normal = before.rate(name) >= NORMAL_FILL_RATE
-            if was_normal and before.rate(name) - now.rate(name) >= SUSPICIOUS_DROP:
-                return False
-    return True
+        logger.exception("Cannot read the recordings in %s", folder)
+        return
+    for run in old_runs:
+        try:
+            delete_run(run)
+        except Exception as error:
+            logger.warning("Cannot delete the old recording %s: %r", run.path, error)
+        else:
+            logger.info("Deleted the old recording %s", run.path)
 
 
 def _read_run(path: Path) -> Run:
@@ -180,27 +181,42 @@ def _read_run(path: Path) -> Run:
         size = path.stat().st_size
         with open_recording(path) as connection:
             (row,) = connection.execute("SELECT * FROM run").fetchall()
-            saved = row["good_callbacks_json"]
-            good_callbacks = (
-                [name for (name,) in connection.execute(GOOD_CALLBACKS)]
-                if saved is None
-                else json.loads(saved)
+            return Run(
+                path=path,
+                status=_status(path, row),
+                size=size,
+                row=dict(row),
+                limit_step=LimitStep(row["limit_step"] or 0),
+                duration=_duration(row),
+                good_callbacks=_good_callbacks(connection, row),
+                fill_counts=_fill_counts(connection),
             )
-            fill_counts: dict[ItemKind, FillCounts] = {}
-            for counts in connection.execute("SELECT * FROM field_stats"):
-                kind = (counts["callback"], counts["item_class"])
-                known = fill_counts.setdefault(kind, FillCounts(counts["items"]))
-                known.filled[counts["field"]] = counts["filled"]
-    except (OSError, RecordingError):
+    except Exception as error:
+        # One damaged file must not hide the others. It is never deleted.
+        logger.debug("Cannot read %s: %r", path, error)
         return Run(path, Status.UNREADABLE, size)
-    return Run(
-        path,
-        _status(path, row),
-        size,
-        dict(row),
-        frozenset(good_callbacks),
-        fill_counts,
-    )
+
+
+def _duration(row: Any) -> timedelta | None:
+    if row["started_at"] is None or row["finished_at"] is None:
+        return None
+    started_at = datetime.fromisoformat(row["started_at"])
+    return datetime.fromisoformat(row["finished_at"]) - started_at
+
+
+def _good_callbacks(connection: sqlite3.Connection, row: Any) -> frozenset[str]:
+    if row["good_callbacks_json"] is not None:
+        return frozenset(json.loads(row["good_callbacks_json"]))
+    return frozenset(name for (name,) in connection.execute(GOOD_CALLBACKS))
+
+
+def _fill_counts(connection: sqlite3.Connection) -> dict[ItemKind, FillCounts]:
+    counts: dict[ItemKind, FillCounts] = {}
+    for row in connection.execute("SELECT * FROM field_stats"):
+        kind = (row["callback"], row["item_class"])
+        known = counts.setdefault(kind, FillCounts(row["items"]))
+        known.filled[row["field"]] = row["filled"]
+    return counts
 
 
 def _status(path: Path, row: Any) -> Status:
@@ -209,10 +225,11 @@ def _status(path: Path, row: Any) -> Status:
     silence = time.time() - path.stat().st_mtime
     if silence < SECONDS_UNTIL_CRASHED:
         return Status.RUNNING
-    is_here = row["hostname"] == platform.node()
-    if is_here and silence < SECONDS_TO_TRUST_PROCESS and _exists(row["pid"]):
-        return Status.RUNNING
-    return Status.CRASHED
+    if row["hostname"] != platform.node():
+        is_crashed = silence >= SECONDS_UNTIL_CRASHED_ELSEWHERE
+    else:
+        is_crashed = silence >= SECONDS_TO_TRUST_PROCESS or not _exists(row["pid"])
+    return Status.CRASHED if is_crashed else Status.RUNNING
 
 
 def _exists(pid: int) -> bool:

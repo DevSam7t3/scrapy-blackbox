@@ -35,6 +35,7 @@ BODIES_PER_STATEMENT = 100
 
 # What a row costs besides its text.
 ROW_COST = 500
+ROW_COST_ON_DISK = 100
 
 # Errors of a single value. Any other error means that the file is unusable.
 DATA_ERRORS = (
@@ -53,6 +54,12 @@ class _Entry:
     size: int
     body: bytes | None = None
 
+    @property
+    def size_on_disk(self) -> int:
+        """An estimate. Bodies are compressed."""
+        text = self.size - ROW_COST
+        return ROW_COST_ON_DISK + (text if self.body is None else text // 4)
+
 
 class RunWriter:
     """Owns the file of one run.
@@ -64,8 +71,8 @@ class RunWriter:
     def __init__(self, path: Path, max_queued_bytes: int) -> None:
         self.path = path
         self.lost_rows = 0
-        # The size of the file after the last commit.
-        self.saved_bytes = 0
+        self._saved_bytes = 0
+        self._queued_bytes_on_disk = 0
         self._max_queued_bytes = max_queued_bytes
         self._queue: SimpleQueue[_Entry | None] = SimpleQueue()
         self._queued_bytes = 0
@@ -93,10 +100,19 @@ class RunWriter:
     def queued_bytes(self) -> int:
         return self._queued_bytes
 
-    def write(self, table: str, row: Row) -> bool:
-        """Queue a row. Missing columns become NULL. False if it was refused."""
+    @property
+    def expected_file_size(self) -> int:
+        """The size of the file once everything in the queue is saved."""
+        return self._saved_bytes + self._queued_bytes_on_disk
+
+    def write(self, table: str, row: Row, *, is_essential: bool = False) -> bool:
+        """Queue a row. Missing columns become NULL. False if it was refused.
+
+        An essential row is accepted even if the queue is full.
+        """
         size = ROW_COST + sum(len(v) for v in row.values() if isinstance(v, str))
-        return self._put(_Entry(table, row, size), 2 * self._max_queued_bytes)
+        limit = None if is_essential else 2 * self._max_queued_bytes
+        return self._put(_Entry(table, row, size), limit)
 
     def write_body(self, page: Row, body: bytes) -> bool:
         """Queue a page row together with its body. False if it was refused."""
@@ -121,13 +137,18 @@ class RunWriter:
                 self.path,
                 SECONDS_TO_FINISH,
             )
+        if not self.path.exists():
+            logger.error("The recording %s was deleted during the run.", self.path)
+            return False
         return not self._has_failed and self.lost_rows == 0
 
-    def _put(self, entry: _Entry, limit: int) -> bool:
+    def _put(self, entry: _Entry, limit: int | None) -> bool:
         with self._lock:
-            if self._has_failed or self._queued_bytes + entry.size > limit:
+            is_full = limit is not None and self._queued_bytes + entry.size > limit
+            if self._has_failed or is_full:
                 return False
             self._queued_bytes += entry.size
+            self._queued_bytes_on_disk += entry.size_on_disk
         self._queue.put(entry)
         return True
 
@@ -158,10 +179,12 @@ class RunWriter:
             self._write_batch(batch)
             self._connection.execute("COMMIT")
             self._rows_in_batch = 0
-            self.saved_bytes = self._size()
             self._show_sign_of_life()
+            saved_bytes = self._size()
             with self._lock:
+                self._saved_bytes = saved_bytes
                 self._queued_bytes -= sum(entry.size for entry in batch)
+                self._queued_bytes_on_disk -= sum(e.size_on_disk for e in batch)
 
     def _next_batch(self) -> tuple[list[_Entry], bool]:
         """Collect rows for a commit, and say whether more can follow."""
@@ -175,7 +198,9 @@ class RunWriter:
         while entry is not None:
             batch.append(entry)
             size += entry.size
-            if len(batch) >= ROWS_PER_COMMIT or size >= max_size:
+            # The row of the run tells other processes that this run exists.
+            is_urgent = entry.table == "run"
+            if is_urgent or len(batch) >= ROWS_PER_COMMIT or size >= max_size:
                 return batch, True
             try:
                 entry = self._queue.get(timeout=max(0, commit_at - monotonic()))

@@ -10,6 +10,7 @@ from scrapy.exceptions import UsageError
 from scrapy.settings import Settings
 
 from scrapy_blackbox.commands import BlackboxCommand
+from scrapy_blackbox.store.runs import RunInUseError
 from tests.unit.test_runs import write_run
 
 FINISHED: dict[str, Any] = {
@@ -35,9 +36,15 @@ def folder(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def execute(folder: Path, *arguments: str, **settings: Any) -> int:
+def execute(
+    folder: Path,
+    *arguments: str,
+    command_line: dict[str, Any] | None = None,
+    **project: Any,
+) -> int:
     command = BlackboxCommand()
-    command.settings = Settings({"BLACKBOX_DIR": str(folder)} | settings)
+    command.settings = Settings({"BLACKBOX_DIR": str(folder)} | project)
+    command.settings.setdict(command_line or {}, priority="cmdline")
     parser = ArgumentParser(conflict_handler="resolve")
     command.add_options(parser)
     options, names = parser.parse_known_args(arguments)
@@ -89,18 +96,46 @@ def test_clean_only_deletes_with_yes(
     assert files(folder) == before
 
     execute(folder, "clean", "--yes", BLACKBOX_KEEP_RUNS=1)
-    assert "Deleted 1 runs" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "Deleted 1 runs of shop" in output
+    assert "Left alone, because they are running: 1" in output
     assert files(folder) == ["news/1", "shop/1", "shop/3", "shop/4"]
 
 
 def test_clean_all_also_deletes_protected_runs_but_not_active_ones(
-    folder: Path,
+    folder: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     execute(folder, "clean", "shop", "--all")
     assert len(files(folder)) == 5
+    assert capsys.readouterr().out.count("(protected)") == 1
 
     execute(folder, "clean", "shop", "--all", "--yes")
     assert files(folder) == ["news/1", "shop/4"]
+
+
+def test_clean_uses_the_number_of_runs_that_the_spider_keeps(folder: Path) -> None:
+    settings_json = '{"BLACKBOX_KEEP_RUNS": 100}'
+    write_run(folder / "shop/5.db", settings_json=settings_json, **FINISHED)
+
+    execute(folder, "clean", "shop", "--yes", BLACKBOX_KEEP_RUNS=1)
+    assert len(files(folder)) == 6
+
+    execute(folder, "clean", "shop", "--yes", command_line={"BLACKBOX_KEEP_RUNS": 1})
+    assert files(folder) == ["news/1", "shop/1", "shop/4", "shop/5"]
+
+
+def test_clean_reports_what_it_cannot_delete(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(run: Any) -> None:
+        raise RunInUseError("somebody reads it")
+
+    monkeypatch.setattr("scrapy_blackbox.commands.delete_run", fail)
+
+    assert execute(folder, "clean", "news", "--all", "--yes", "--json") == 2
+    (row,) = json.loads(capsys.readouterr().out)
+    assert row["result"] == "NOT deleted"
+    assert row["error"] == "somebody reads it"
 
 
 def test_the_dir_option_wins_over_the_setting(folder: Path) -> None:
@@ -108,8 +143,13 @@ def test_the_dir_option_wins_over_the_setting(folder: Path) -> None:
 
 
 @pytest.mark.parametrize("arguments", [["runs"], ["clean"], ["runs", "unknown"]])
-def test_nothing_found_is_an_error(tmp_path: Path, arguments: list[str]) -> None:
+def test_nothing_found_is_an_error(
+    tmp_path: Path, arguments: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
     assert execute(tmp_path, *arguments) == 2
+    assert "No recordings" in capsys.readouterr().out
+    assert execute(tmp_path, *arguments, "--json") == 2
+    assert json.loads(capsys.readouterr().out) == []
 
 
 @pytest.mark.parametrize("arguments", [[], ["unknown"], ["runs", "a", "b"]])

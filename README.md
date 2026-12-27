@@ -61,9 +61,13 @@ Each run gets one file in `.scrapy/blackbox/<spider>/`. `BLACKBOX_MAX_RUN_MB`
 (500) limits its size: first the bodies of good pages are no longer saved, then
 good requests, and failures the longest.
 
+The size can be a little larger, because the limit is checked while pages are
+still on their way to the disk.
+
 When a run starts, older runs of the same spider are deleted, except for the
-newest `BLACKBOX_KEEP_RUNS` (10). The last run with good pages of each callback
-is protected, so that there is always an example from before a site changed.
+newest `BLACKBOX_KEEP_RUNS` (10). For each callback, the last run with good pages
+is protected. If a field is suddenly empty in many items, the run before that is
+protected as well, so that there is an example from before the site changed.
 
 ```sh
 scrapy blackbox runs [spider]         # list the recordings
@@ -71,20 +75,21 @@ scrapy blackbox clean [spider]        # show what can be deleted
 scrapy blackbox clean [spider] --yes  # delete it
 ```
 
-`clean --all --yes` also deletes protected runs. No command deletes an active
-run. If a spider sets `BLACKBOX_DIR` in its `custom_settings`, tell the commands
+`clean --all --yes` also deletes protected runs, of every spider if you name
+none. A run that is still open in any program is never deleted. If a spider sets `BLACKBOX_DIR` in its `custom_settings`, tell the commands
 with `--dir`.
 
 ## Limits
 
 The recorder remembers every request that waits in the queue, about 500 bytes
-for each, also with `JOBDIR`. A queue of a million requests needs about 500 MB
-more.
+for each with a short URL, also with `JOBDIR`. A queue of a million requests needs
+about 500 MB more.
 
 Recording costs 1 to 4 ms of processor time for each page, depending on the level
-and the number of items. If the site answers in 250 ms, a crawl takes up to about
-5% longer. It matters more if pages arrive faster than the spider can parse them.
-`python -m tests.benchmarks.overhead` measures it.
+and the number of items. If the site answers in 250 ms, a crawl with 16 requests at
+once takes up to about 6% longer. It matters more if pages arrive faster than the
+spider can parse them. `PYTHONPATH=src python -m tests.benchmarks.overhead`
+measures it, on macOS and Linux.
 
 ## Contributing
 

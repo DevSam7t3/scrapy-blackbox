@@ -6,93 +6,32 @@ import platform
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from scrapy_blackbox.store import writer as writer_module
 from scrapy_blackbox.store.runs import (
     SECONDS_TO_TRUST_PROCESS,
     SECONDS_UNTIL_CRASHED,
-    FillCounts,
+    SECONDS_UNTIL_CRASHED_ELSEWHERE,
     Run,
     Status,
     clean_folder,
     count_rows,
+    delete_run,
     folder_name,
     list_runs,
-    protected_runs,
     runs_to_delete,
 )
 from scrapy_blackbox.store.writer import RunWriter
 
-PRODUCT = ("parse", "ProductItem")
 
-
-def run(
-    number: int,
-    price: float | None,
-    items: int = 100,
-    status: Status = Status.FINISHED,
-    callback: str = "parse",
-) -> Run:
-    """A run whose items have a name, and a price in this share of the items.
-
-    Without a price, no page of the run is good.
-    """
-    path = Path(f"{number:03}.db")
-    if price is None:
-        return Run(path, status, 0)
-    counts = FillCounts(items, {"name": items, "price": round(items * price)})
-    kind = (callback, "ProductItem")
-    return Run(path, status, 0, {}, frozenset({callback}), {kind: counts})
-
-
-def protected(*oldest_first: Run) -> list[int]:
-    paths = protected_runs(reversed(oldest_first))
-    return sorted(int(path.stem) for path in paths)
-
-
-def test_only_the_newest_good_run_is_protected() -> None:
-    assert protected(run(1, 1), run(2, 1), run(3, 0.98)) == [3]
-
-
-def test_runs_without_good_pages_do_not_take_over() -> None:
-    assert protected(run(1, 1), run(2, None), run(3, None)) == [1]
-
-
-def test_a_silently_broken_run_does_not_take_over() -> None:
-    assert protected(run(1, 1), run(2, 0), run(3, 0), run(4, 0.79)) == [1, 4]
-
-
-def test_a_repaired_run_takes_over_again() -> None:
-    assert protected(run(1, 1), run(2, 0), run(3, 1)) == [3]
-
-
-def test_a_small_drop_is_normal() -> None:
-    assert protected(run(1, 1), run(2, 0.85)) == [2]
-
-
-def test_a_field_that_is_often_empty_says_nothing() -> None:
-    assert protected(run(1, 0.9), run(2, 0.1)) == [2]
-
-
-def test_a_run_with_few_items_cannot_prove_that_all_is_well() -> None:
-    assert protected(run(1, 1, items=100), run(2, 1, items=10)) == [1, 2]
-    # But small runs replace each other, or the first would stay forever.
-    assert protected(run(1, 1, items=10), run(2, 1, items=10)) == [2]
-    assert protected(run(1, 1, items=10), run(2, 1, items=100)) == [2]
-    assert protected(run(1, 1, items=10), run(2, 0, items=10)) == [1, 2]
-
-
-def test_an_item_class_that_disappears_is_suspicious() -> None:
-    gone = Run(Path("002.db"), Status.FINISHED, 0, {}, frozenset({"parse"}), {})
-
-    assert protected(run(1, 1), gone) == [1, 2]
-
-
-def test_each_callback_keeps_its_own_example() -> None:
-    assert protected(run(1, 1, callback="parse_old"), run(2, 1), run(3, 1)) == [1, 3]
+def run(number: int, callback: str | None, status: Status = Status.FINISHED) -> Run:
+    callbacks = frozenset({callback} if callback else ())
+    return Run(Path(f"{number}.db"), status, 0, good_callbacks=callbacks)
 
 
 def test_only_old_runs_that_have_ended_are_deleted() -> None:
@@ -102,7 +41,7 @@ def test_only_old_runs_that_have_ended_are_deleted() -> None:
         run(5, None, status=Status.CRASHED),
         run(4, None, status=Status.UNREADABLE),
         run(3, None, status=Status.RUNNING),
-        run(2, 1),
+        run(2, "parse"),
         run(1, None),
         run(0, None, status=Status.CRASHED),
     ]
@@ -118,6 +57,14 @@ def test_the_folder_of_a_spider_is_always_one_level(name: str) -> None:
 
     assert folder not in ("", ".", "..")
     assert Path(folder).name == folder
+
+
+def test_different_spiders_have_different_folders() -> None:
+    names = ["a_com", "a.com", "a com", "A_com", "a/com", "ä.com"]
+    folders = {folder_name(name).lower() for name in names}
+
+    assert len(folders) == len(names)
+    assert folder_name("shop-2_new") == "shop-2_new"
 
 
 # Reading real files
@@ -151,7 +98,9 @@ def dead_process() -> int:
         ({}, SECONDS_UNTIL_CRASHED + 1, "running"),
         # Another process has the same number by now.
         ({}, SECONDS_TO_TRUST_PROCESS + 1, "crashed"),
-        ({"hostname": "elsewhere"}, SECONDS_UNTIL_CRASHED + 1, "crashed"),
+        # The clock of another computer can be wrong.
+        ({"hostname": "elsewhere"}, SECONDS_UNTIL_CRASHED + 1, "running"),
+        ({"hostname": "elsewhere"}, SECONDS_UNTIL_CRASHED_ELSEWHERE + 1, "crashed"),
     ],
 )
 def test_the_status_of_a_run(
@@ -175,18 +124,107 @@ def test_a_file_that_is_not_a_recording_is_never_deleted(tmp_path: Path) -> None
     assert sorted(path.name for path in tmp_path.iterdir()) == ["0.db", "1.db"]
 
 
-def test_cleaning_a_folder_never_raises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_a_run_that_is_still_open_is_never_deleted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def fail(*args: Any, **kwargs: Any) -> None:
-        raise PermissionError
-
-    write_run(tmp_path / "1.db", finished_at="2026-12-27")
-    monkeypatch.setattr(Path, "unlink", fail)
+    """Such as the run of a computer that slept over the weekend."""
+    path = tmp_path / "1.db"
+    writer = RunWriter(path, 10**6)
+    writer.write("run", {"run_id": "1", "hostname": platform.node(), "pid": 1})
+    wait_until(lambda: list_runs(tmp_path)[0].status is not Status.UNREADABLE)
+    set_age(path, 10 * SECONDS_TO_TRUST_PROCESS)
+    (found,) = list_runs(tmp_path)
+    assert found.status is Status.CRASHED
 
     clean_folder(tmp_path, keep=0)
 
-    assert "Cannot delete old recordings" in caplog.text
+    assert "is in use" in caplog.text
+    writer.write("requests", {"id": "1"})
+    assert writer.close()
+    delete_run(found)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_recording_that_disappears_is_noticed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    writer = RunWriter(tmp_path / "1.db", 10**6)
+    writer.write("run", {"run_id": "1"})
+    wait_until(lambda: list_runs(tmp_path)[0].status is not Status.UNREADABLE)
+    for path in tmp_path.iterdir():
+        path.unlink()
+
+    assert not writer.close()
+    assert "was deleted during the run" in caplog.text
+
+
+def test_one_file_that_cannot_be_deleted_does_not_stop_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    original = Path.unlink
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == "2.db":
+            raise PermissionError
+        original(self, missing_ok)
+
+    for number in range(4):
+        write_run(tmp_path / f"{number}.db", finished_at="2026-12-27")
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+    clean_folder(tmp_path, keep=0)
+
+    assert [path.name for path in tmp_path.iterdir()] == ["2.db"]
+    assert "Cannot delete the old recording" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"pid": None},
+        {"good_callbacks_json": "5"},
+        {"limit_step": 9},
+        {"started_at": "soon", "finished_at": "later"},
+    ],
+)
+def test_a_damaged_run_does_not_hide_the_others(
+    tmp_path: Path, row: dict[str, Any]
+) -> None:
+    write_run(tmp_path / "1.db", **row)
+    set_age(tmp_path / "1.db", SECONDS_UNTIL_CRASHED + 1)
+    write_run(tmp_path / "2.db", finished_at="2026-12-27")
+
+    statuses = [found.status for found in list_runs(tmp_path)]
+
+    assert statuses == [Status.FINISHED, Status.UNREADABLE]
+
+
+def test_an_active_run_shows_signs_of_life(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(writer_module, "SECONDS_BETWEEN_SIGNS_OF_LIFE", 0.05)
+    path = tmp_path / "1.db"
+    writer = RunWriter(path, 10**6)
+
+    # While it waits for something to write:
+    set_age(path, 1000)
+    wait_until(lambda: time.time() - path.stat().st_mtime < 10)
+
+    # While it always has something to write:
+    monkeypatch.setattr(RunWriter, "_wait_for_entry", lambda self: self._queue.get())
+    writer.write("requests", {"id": "0"})
+    time.sleep(0.1)
+    set_age(path, 1000)
+    writer.write("run", {"run_id": "1"})
+    wait_until(lambda: time.time() - path.stat().st_mtime < 10)
+    writer.close()
+
+
+def wait_until(is_done: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 10
+    while not is_done():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
 
 
 def test_good_callbacks_of_a_crashed_run_are_found(tmp_path: Path) -> None:
