@@ -158,19 +158,24 @@ a sample of the rest.
 `meta["blackbox"]` changes the options of one request, and wins over the settings:
 
 ```python
-yield Request(url, meta={"blackbox": False})     # do not record it
-yield Request(url, meta={"blackbox": True})      # record all, and keep the page
+yield Request(url, meta={"blackbox": False})  # do not record it
+yield Request(url, meta={"blackbox": True})  # record all, and keep the page
 yield Request(url, meta={"blackbox": "events"})  # set only the level
-yield Request(url, meta={"blackbox": {
-    "record": "full",
-    "body": "all",
-    "sample": 0.1,
-    "key": "https://shop.example/p/123",
-    "tags": ["category:relays"],
-    "note": "price sometimes missing",
-    "required": ["price", "sku"],
-    "redact": ["login"],
-}})
+yield Request(
+    url,
+    meta={
+        "blackbox": {
+            "record": "full",
+            "body": "all",
+            "sample": 0.1,
+            "key": "https://shop.example/p/123",
+            "tags": ["category:relays"],
+            "note": "price sometimes missing",
+            "required": ["price", "sku"],
+            "redact": ["login"],
+        }
+    },
+)
 ```
 
 | Key | Meaning |
