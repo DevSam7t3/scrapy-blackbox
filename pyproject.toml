@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = ["scrapy>=2.20"]
+dependencies = ["itemadapter", "scrapy>=2.20"]
 keywords = ["scrapy", "scraping", "debugging", "replay"]
 classifiers = [
     "Development Status :: 1 - Planning",
@@ -27,9 +27,11 @@ Changelog = "https://github.com/DevSam7t3/scrapy-blackbox/blob/main/CHANGELOG.md
 
 [dependency-groups]
 dev = [
+    "attrs",
     "itemloaders",
     "mypy",
     "parsel",
+    "pydantic",
     "pytest",
     "ruff",
     "scrapy>=2.20",

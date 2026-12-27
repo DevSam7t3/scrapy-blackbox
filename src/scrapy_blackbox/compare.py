@@ -5,9 +5,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
 
-from scrapy_blackbox.pages import JsonObject
+from scrapy_blackbox.codec import JsonObject, has_unsaved_value, is_empty
 
 
 class Outcome(StrEnum):
@@ -15,7 +14,7 @@ class Outcome(StrEnum):
     CHANGED = "changed"
     FIXED = "fixed"
     BROKEN = "broken"
-    # The page differs, but it used data that the recording does not hold.
+    # The recording does not hold everything that is needed to tell.
     UNCERTAIN = "uncertain"
     CANNOT_REPLAY = "cannot replay"
 
@@ -35,8 +34,11 @@ def compare_items(recorded: list[JsonObject], replayed: list[JsonObject]) -> Com
     Losing an item or a value counts more than gaining one, so a page with both
     is broken.
     """
-    if _as_text(recorded) == _as_text(replayed):
-        return Comparison(Outcome.SAME)
+    recorded_text = _as_text(recorded)
+    if recorded_text == _as_text(replayed):
+        # Two values that were not saved look the same, but they can differ.
+        is_certain = not has_unsaved_value(recorded_text)
+        return Comparison(Outcome.SAME if is_certain else Outcome.UNCERTAIN)
     emptied: set[str] = set()
     filled: set[str] = set()
     # The number of items can differ. Only items present in both are compared.
@@ -61,8 +63,3 @@ def compare_items(recorded: list[JsonObject], replayed: list[JsonObject]) -> Com
 def _as_text(items: list[JsonObject]) -> str:
     """Tell apart values that Python calls equal, such as True, 1 and 1.0."""
     return json.dumps(items, sort_keys=True)
-
-
-def is_empty(value: Any) -> bool:
-    """Zero and False are real values, unlike None and empty containers."""
-    return value is None or value in ("", [], {})

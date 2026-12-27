@@ -7,6 +7,9 @@ import os
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterable, Iterator
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -25,6 +28,12 @@ from scrapy_blackbox.store import PageWriter
 from tests.crawling import SiteSpider
 from tests.integration.conftest import Record, Replay, recorder_settings, recordings
 from tests.integration.spiders import BrokenProductSpider, ProductSpider
+
+
+@dataclass
+class PartialItem:
+    name: str
+    price: Decimal
 
 
 def test_an_unchanged_spider_gives_the_same_items(
@@ -251,20 +260,88 @@ def test_a_callback_that_is_no_longer_a_method_affects_only_its_own_page(
     }
 
 
-def test_a_difference_is_uncertain_when_the_page_had_meta(
+def test_meta_and_arguments_are_restored_with_their_types(
     record: Record, replay_offline: Replay
 ) -> None:
-    class MetaSpider(SiteSpider):
+    class TypedSpider(SiteSpider):
         async def start(self) -> AsyncIterator[Any]:
-            yield Request(self.site.url("/product"), meta={"category": "relays"})
+            yield Request(
+                self.site.url("/product"),
+                meta={"day": date(2026, 12, 27)},
+                cb_kwargs={"partial": PartialItem(name="Relay", price=Decimal("9.50"))},
+            )
+
+        def parse(self, response: Response, partial: PartialItem) -> Iterator[Any]:
+            partial.price += 1
+            yield {
+                "item": partial,
+                "year": response.meta["day"].year,
+                "depth": response.meta["depth"],
+            }
+
+    (result,) = replay_offline(TypedSpider, record(TypedSpider))
+
+    assert result.outcome is Outcome.SAME
+    assert result.items[0]["year"] == 2026
+    assert result.page.losses == []
+
+
+def test_a_difference_is_uncertain_when_a_secret_was_removed(
+    record: Record, replay_offline: Replay
+) -> None:
+    class SecretSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request(self.site.url("/product"), meta={"token": "secret"})
 
         def parse(self, response: Response) -> Iterator[Any]:
-            yield {"category": response.meta.get("category")}
+            yield {"length": len(response.meta["token"])}
 
-    (result,) = replay_offline(MetaSpider, record(MetaSpider))
+    (result,) = replay_offline(SecretSpider, record(SecretSpider))
 
     assert result.outcome is Outcome.UNCERTAIN
-    assert result.page.unsaved_inputs == ["meta['category']"]
+    assert result.page.losses == ["meta['token']: redacted"]
+
+
+def test_items_with_a_secret_in_a_url_are_the_same(
+    record: Record, replay_offline: Replay
+) -> None:
+    class UrlSpider(SiteSpider):
+        start_path = "/product?token=secret"
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"url": response.url, "next": "https://a.example/?token=secret"}
+
+    (result,) = replay_offline(UrlSpider, record(UrlSpider))
+
+    assert result.outcome is Outcome.SAME
+
+
+def test_a_value_that_cannot_be_saved_is_never_called_the_same(
+    record: Record, replay_offline: Replay
+) -> None:
+    numbers = iter(range(10))
+
+    class ComplexSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"value": complex(next(numbers), 1)}
+
+    (result,) = replay_offline(ComplexSpider, record(ComplexSpider))
+
+    assert result.outcome is Outcome.UNCERTAIN
+
+
+def test_redaction_settings_can_change_before_a_replay(
+    record: Record, replay_offline: Replay
+) -> None:
+    class UrlSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"next": "/?sid=5"}
+
+    settings = {"BLACKBOX_REDACT_PARAMS": ["sid"]}
+    (result,) = replay_offline(UrlSpider, record(UrlSpider), settings)
+
+    assert result.outcome is Outcome.SAME
+    assert result.items == [{"next": "/?sid=[redacted]"}]
 
 
 def test_a_caught_inline_request_still_cannot_be_replayed(
@@ -335,18 +412,18 @@ def test_replay_does_not_change_the_recorded_arguments(
     assert result.page.cb_kwargs == {"tags": []}
 
 
-def test_an_item_that_can_no_longer_be_saved_gives_the_reason(
+def test_an_output_that_is_not_an_item_gives_the_reason(
     record: Record, replay_offline: Replay
 ) -> None:
-    class ObjectSpider(SiteSpider):
+    class NumberSpider(SiteSpider):
         def parse(self, response: Response) -> Iterable[Any]:
-            yield {"name": object()}
+            yield 42
 
-    (result,) = replay_offline(ObjectSpider, record(ProductSpider))
+    (result,) = replay_offline(NumberSpider, record(ProductSpider))
 
     assert result.outcome is Outcome.CANNOT_REPLAY
     assert result.error
-    assert "not JSON serializable" in result.error
+    assert "an item cannot be saved" in result.error
 
 
 def test_items_that_change_after_they_are_yielded_are_the_same(
@@ -479,7 +556,8 @@ def test_nothing_is_downloaded_without_a_reactor(tmp_path: Path, scheme: str) ->
             callback="parse",
             cb_kwargs={},
             items=[{"size": 4}],
-            unsaved_inputs=[],
+            meta={},
+            losses=[],
         )
     )
     writer.close()

@@ -4,11 +4,13 @@ from typing import Any
 
 import pytest
 
-from scrapy_blackbox.compare import Outcome, compare_items, is_empty
+from scrapy_blackbox.compare import Outcome, compare_items
 
 FULL = {"name": "Relay", "price": "9.50"}
 NO_PRICE = {"name": "Relay", "price": None}
 NO_NAME = {"name": "", "price": "9.50"}
+UNSAVED = {"image": {"$type": "not saved", "value": "its type is a:B"}}
+LOOKS_UNSAVED = {"text": '"$type": "not saved"'}
 
 
 @pytest.mark.parametrize(
@@ -23,6 +25,9 @@ NO_NAME = {"name": "", "price": "9.50"}
         ([FULL], [], Outcome.BROKEN),
         ([FULL, FULL], [FULL], Outcome.BROKEN),
         ([{"stock": 1}], [{"stock": True}], Outcome.CHANGED),
+        ([{"a": 1, "b": 2}], [{"b": 2, "a": 1}], Outcome.SAME),
+        ([UNSAVED], [UNSAVED], Outcome.UNCERTAIN),
+        ([LOOKS_UNSAVED], [LOOKS_UNSAVED], Outcome.SAME),
         ([NO_PRICE], [FULL], Outcome.FIXED),
         ([], [FULL], Outcome.FIXED),
         ([NO_PRICE], [NO_NAME], Outcome.BROKEN),
@@ -39,13 +44,3 @@ def test_both_lost_and_gained_fields_are_listed() -> None:
 
     assert comparison.emptied_fields == ["name"]
     assert comparison.filled_fields == ["price"]
-
-
-@pytest.mark.parametrize("value", [None, "", [], {}])
-def test_empty_values(value: Any) -> None:
-    assert is_empty(value)
-
-
-@pytest.mark.parametrize("value", [0, 0.0, False, " ", [None]])
-def test_values_that_are_not_empty(value: Any) -> None:
-    assert not is_empty(value)
