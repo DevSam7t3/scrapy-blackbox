@@ -8,7 +8,6 @@ imports a module and never calls the constructor of an item class.
 from __future__ import annotations
 
 import json
-import re
 import sys
 from base64 import b64decode, b64encode
 from collections.abc import Callable, Iterable, Mapping
@@ -141,8 +140,8 @@ class _Encoding:
             return self._secret(value)
         was_in_proxy = self._is_in_proxy
         # Such as "proxy", "http_proxy" or "proxies".
-        is_proxy = type(name) is str and re.search("prox(y|ies)", name, re.I)
-        self._is_in_proxy = was_in_proxy or bool(is_proxy)
+        is_proxy = type(name) is str and "prox" in name.lower()
+        self._is_in_proxy = was_in_proxy or is_proxy
         encoded = self._encode(value, parents)
         self._is_in_proxy = was_in_proxy
         return encoded

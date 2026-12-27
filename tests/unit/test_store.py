@@ -78,7 +78,9 @@ def test_a_full_queue_refuses_bodies_first_and_then_rows(
     assert writer.write_body({"id": 1}, b"a" * 9_000)
     assert not writer.write_body({"id": 2}, b"a" * 9_000)
     assert writer.write("run", {"run_id": "a", "project": "a" * 9_000})
-    assert not writer.write("run", {"run_id": "b", "project": "a" * 9_000})
+    row = {"run_id": "b", "project": "a" * 9_000}
+    assert not writer.write("run", row)
+    assert writer.write("run", row, is_essential=True)
 
     may_write.set()
     writer.close()

@@ -25,6 +25,10 @@ TABLES: dict[str, dict[str, str]] = {
         "spider_args_json": "TEXT",
         "git_commit": "TEXT",
         "stats_json": "TEXT",
+        # Callbacks with a good page whose body is saved.
+        "good_callbacks_json": "TEXT",
+        # How far the size limit was reached. See LimitStep.
+        "limit_step": "INTEGER",
         "pid": "INTEGER",
         "hostname": "TEXT",
     },
@@ -134,6 +138,10 @@ INDEXES = {
 }
 
 
+# At most one row for each of these, so that newer counts replace older ones.
+UNIQUE = {"field_stats": ("callback", "item_class", "field")}
+
+
 def create_script() -> str:
     """The SQL that creates every table and index."""
     statements = [f"PRAGMA user_version = {SCHEMA_VERSION}"]
@@ -142,6 +150,9 @@ def create_script() -> str:
         statements.append(f"CREATE TABLE {table} ({definitions})")
     for table, names in INDEXES.items():
         statements += [f"CREATE INDEX {table}_{n} ON {table} ({n})" for n in names]
+    for table, columns_of_key in UNIQUE.items():
+        key = ", ".join(columns_of_key)
+        statements.append(f"CREATE UNIQUE INDEX {table}_key ON {table} ({key})")
     return ";\n".join(statements)
 
 

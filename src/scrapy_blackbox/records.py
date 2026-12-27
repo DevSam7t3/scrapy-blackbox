@@ -29,11 +29,9 @@ class RequestRecord:
     """
 
     id: int
-    # The ids in the recording. They differ from Scrapy's if a spider yields the
-    # same request object again.
-    row_id: str
+    # Ids in the recording. The root is None for a request that is the root.
     parent_id: str | None
-    root_id: str
+    root_id: str | None
     parent: RequestRecord | None
     decision: Decision
     url: str
@@ -61,6 +59,7 @@ class RequestRecord:
     is_active: bool = False
     # How often the same request object came by before.
     repeat: int = 0
+    shared_id: str | None = None
     is_closed: bool = False
     # The downloader middlewares received it.
     has_started: bool = False
@@ -73,6 +72,22 @@ class RequestRecord:
     chain_length: int = 1
     is_chain_cut: bool = False
     is_saved: bool = False
+
+    @property
+    def row_id(self) -> str:
+        """The id in the recording.
+
+        It differs from Scrapy's if a spider yields the same request object again.
+        It is not stored, because many requests can wait in the queue.
+        """
+        if self.shared_id is not None:
+            return self.shared_id
+        return f"{self.id}-{self.repeat}" if self.repeat else str(self.id)
+
+    def id_for_children(self) -> str:
+        """The same id, as one object that all children share."""
+        self.shared_id = self.row_id
+        return self.shared_id
 
     def __post_init__(self) -> None:
         if self.parent is None:

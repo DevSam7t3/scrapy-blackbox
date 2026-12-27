@@ -224,6 +224,23 @@ def test_metadata_and_settings_select_requests(
     assert result.stats["blackbox/requests_not_selected"] == 1
 
 
+def test_items_of_requests_that_are_not_recorded_leave_no_trace(
+    crawl: Crawl, tmp_path: Path
+) -> None:
+    class HiddenItemsSpider(ProductSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            yield {"from": "start"}
+            yield Request(self.site.url("/hidden"), meta={"blackbox": False})
+            yield Request(self.site.url("/seen"))
+
+    result = crawl(HiddenItemsSpider, recorder_settings(tmp_path))
+    (path,) = recordings(tmp_path)
+
+    assert len(result.items()) == 3
+    assert len(query(path, "SELECT * FROM items")) == 2
+    assert {r["items"] for r in query(path, "SELECT * FROM field_stats")} == {1}
+
+
 def test_the_events_level_saves_no_data(crawl: Crawl, tmp_path: Path) -> None:
     crawl(ProductSpider, recorder_settings(tmp_path) | {"BLACKBOX_RECORD": "events"})
     (path,) = recordings(tmp_path)
@@ -518,7 +535,8 @@ def test_the_name_of_a_spider_cannot_leave_the_folder(
     crawl(OddSpider, recorder_settings(tmp_path / "inside"))
 
     (path,) = recordings(tmp_path / "inside")
-    assert path.parent.name == "shop_outside"
+    assert path.parent.parent == tmp_path / "inside"
+    assert path.parent.name.startswith("shop_outside-")
 
 
 def test_closing_does_not_block_the_event_loop(
@@ -562,7 +580,7 @@ def test_one_error_at_the_end_does_not_lose_the_rest(
             yield {"a": 1}
             raise CloseSpider("enough")
 
-    original = Recorder._close
+    original = Recorder._forget
     failures = iter([True])
 
     def fail_once(self: Recorder, *args: Any, **kwargs: Any) -> None:
@@ -570,7 +588,7 @@ def test_one_error_at_the_end_does_not_lose_the_rest(
             raise RuntimeError("a bug in the recorder")
         original(self, *args, **kwargs)
 
-    monkeypatch.setattr(Recorder, "_close", fail_once)
+    monkeypatch.setattr(Recorder, "_forget", fail_once)
     settings = {"CONCURRENT_REQUESTS": 1}
     result = crawl(StoppingSpider, recorder_settings(tmp_path) | settings)
     (path,) = recordings(tmp_path)

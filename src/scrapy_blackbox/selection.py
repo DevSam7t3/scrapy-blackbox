@@ -46,9 +46,8 @@ class Selector:
         self._good_pages[callback] += 1
         return self._good_pages[callback] <= self._first_n
 
-    def level(self, page: Page, is_example: bool) -> RecordLevel:
-        """How much to save about this page."""
-        level = page.request.decision.record
+    def level(self, page: Page, level: RecordLevel, is_example: bool) -> RecordLevel:
+        """How much to save about this page, if its request has this level."""
         if level is not RecordLevel.FAILURES:
             return level
         return RecordLevel.FULL if page.reasons or is_example else RecordLevel.NONE

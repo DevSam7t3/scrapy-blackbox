@@ -38,7 +38,7 @@ class Journal:
             values = row.pop(name, None)
             if values is not None:
                 row[f"{name}_json"] = json.dumps(self._encoder.fields(values).data)
-        self._write("run", row)
+        self._write("run", row, is_essential=True)
 
     def save_request(self, record: RequestRecord, inputs: Row | None = None) -> None:
         decision = record.decision
@@ -48,7 +48,7 @@ class Journal:
             {
                 "id": record.row_id,
                 "parent_id": record.parent_id,
-                "root_id": record.root_id,
+                "root_id": record.root_id or record.row_id,
                 "url": record.url,
                 "key": decision.key and self._redactor.url(decision.key),
                 "fingerprint": record.fingerprint,
@@ -163,7 +163,8 @@ class Journal:
         )
 
     def save_field_stats(self, row: Row) -> None:
-        self._write("field_stats", row | {"field": self._redactor.text(row["field"])})
+        row = row | {"field": self._redactor.text(row["field"])}
+        self._write("field_stats", row, is_essential=True)
 
     def _write_page(self, page: Page, row: Row) -> None:
         if page.body_state is BodyState.SAVED and page.body is not None:
@@ -176,8 +177,8 @@ class Journal:
         row["body_state"] = page.body_state
         self._write("pages", row)
 
-    def _write(self, table: str, row: Row) -> None:
-        if not self._writer.write(table, row):
+    def _write(self, table: str, row: Row, *, is_essential: bool = False) -> None:
+        if not self._writer.write(table, row, is_essential=is_essential):
             self._count("rows_lost")
 
 
