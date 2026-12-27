@@ -5,7 +5,7 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.1.0a1] - not released yet
+## [0.1.0a1] - 2026-12-27
 
 The first alpha. Replay is not available yet.
 
@@ -25,3 +25,6 @@ The first alpha. Replay is not available yet.
   longest. Old runs are deleted when a new one starts, but the last run with good
   pages of each callback is kept.
 - `meta`, dates, decimals, tuples and item objects are saved with their types.
+
+[Unreleased]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.1.0a1...HEAD
+[0.1.0a1]: https://github.com/DevSam7t3/scrapy-blackbox/releases/tag/v0.1.0a1
