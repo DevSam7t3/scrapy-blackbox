@@ -4,8 +4,8 @@ A flight recorder for [Scrapy](https://scrapy.org) spiders. It will record what
 happened in a crawl, so you can replay your parsing code offline and find out
 why an item is missing.
 
-> **Status: early development.** There is nothing to install yet. The project
-> currently contains only the tests that check how Scrapy behaves.
+> **Status: early development.** There is no release yet. A first, thin
+> version can record pages and replay their callbacks, but it has no commands.
 
 ## Why
 
@@ -31,8 +31,16 @@ to it, and let you rerun your callback on it without touching the network.
 
 ## Privacy
 
-Recordings will contain page bodies, which can include personal or private
-data. Do not commit recordings to Git.
+Recordings contain page bodies, items, URLs and callback arguments as they are.
+These can include personal data, and secrets such as an API key in a URL.
+Do not share recordings or commit them to Git.
+
+Request headers, cookies, request bodies and the values in `meta` are not saved,
+and `Content-Type` is the only response header that is. A callback that reads
+anything else can give another result in a replay.
+
+Replay runs methods of your spider that the recording names, so only replay
+recordings that you trust.
 
 ## Contributing
 

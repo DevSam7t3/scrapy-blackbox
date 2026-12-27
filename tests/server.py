@@ -19,6 +19,7 @@ PRODUCT_PAGE = """
 
 # How long the server may take to notice that it should stop.
 POLL_SECONDS = 0.01
+SECRET_COOKIE = "secret-cookie-value"
 
 
 class Site:
@@ -53,11 +54,14 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._reply(200)
 
+    do_POST = do_GET
+
     def _reply(self, status: int, location: str | None = None) -> None:
         body = PRODUCT_PAGE.encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Set-Cookie", f"session={SECRET_COOKIE}")
         if location:
             self.send_header("Location", location)
         self.end_headers()
