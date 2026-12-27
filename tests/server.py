@@ -54,6 +54,8 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._reply(200)
 
+    do_POST = do_GET
+
     def _reply(self, status: int, location: str | None = None) -> None:
         body = PRODUCT_PAGE.encode()
         self.send_response(status)

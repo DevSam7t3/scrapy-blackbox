@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from scrapy_blackbox.pages import RecordedPage
+from scrapy_blackbox.responses import RESPONSE_CLASSES
 
 SCHEMA = """
 CREATE TABLE pages (
@@ -24,17 +25,17 @@ CREATE TABLE pages (
     callback TEXT NOT NULL,
     cb_kwargs_json TEXT NOT NULL,
     items_json TEXT NOT NULL,
-    unsaved_meta_json TEXT NOT NULL
+    unsaved_inputs_json TEXT NOT NULL
 )
 """
 
 INSERT = """
 INSERT INTO pages (
     url, status, response_class, content_type, encoding, body, callback,
-    cb_kwargs_json, items_json, unsaved_meta_json
+    cb_kwargs_json, items_json, unsaved_inputs_json
 ) VALUES (
     :url, :status, :response_class, :content_type, :encoding, :body, :callback,
-    :cb_kwargs_json, :items_json, :unsaved_meta_json
+    :cb_kwargs_json, :items_json, :unsaved_inputs_json
 )
 """
 
@@ -68,7 +69,7 @@ class PageWriter:
                 "callback": page.callback,
                 "cb_kwargs_json": json.dumps(page.cb_kwargs),
                 "items_json": json.dumps(page.items),
-                "unsaved_meta_json": json.dumps(page.unsaved_meta),
+                "unsaved_inputs_json": json.dumps(page.unsaved_inputs),
             },
         )
 
@@ -85,14 +86,16 @@ def load_pages(path: Path) -> list[RecordedPage]:
             connection.row_factory = sqlite3.Row
             rows = connection.execute("SELECT * FROM pages ORDER BY id")
             return [_to_page(row) for row in rows]
-    except (sqlite3.Error, zlib.error, LookupError, ValueError) as error:
+    except (sqlite3.Error, zlib.error, LookupError, TypeError, ValueError) as error:
         raise RecordingError(f"Cannot read the recording {path}: {error}") from error
 
 
 def _to_page(row: Any) -> RecordedPage:
+    if row["response_class"] not in RESPONSE_CLASSES:
+        raise ValueError(f"unknown response class {row['response_class']!r}")
     return RecordedPage(
         url=row["url"],
-        status=row["status"],
+        status=int(row["status"]),
         response_class=row["response_class"],
         content_type=row["content_type"],
         encoding=row["encoding"],
@@ -100,5 +103,5 @@ def _to_page(row: Any) -> RecordedPage:
         callback=row["callback"],
         cb_kwargs=json.loads(row["cb_kwargs_json"]),
         items=json.loads(row["items_json"]),
-        unsaved_meta=json.loads(row["unsaved_meta_json"]),
+        unsaved_inputs=json.loads(row["unsaved_inputs_json"]),
     )

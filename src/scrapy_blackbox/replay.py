@@ -124,7 +124,7 @@ class _Session:
         if number in self.missing:
             comparison = Comparison(Outcome.CANNOT_REPLAY)
             error = self.missing[number]
-        elif page.unsaved_meta and comparison.outcome is not Outcome.SAME:
+        elif page.unsaved_inputs and comparison.outcome is not Outcome.SAME:
             comparison = replace(comparison, outcome=Outcome.UNCERTAIN)
         self.results[number] = PageResult(page, comparison, items or [], error)
 
@@ -135,7 +135,9 @@ class _Session:
     def finish(self) -> list[PageResult]:
         for number in range(len(self.pages)):
             if number not in self.results:
-                self.cannot_replay(number, "the page never finished its callback")
+                self.cannot_replay(
+                    number, "the callback did not finish, or the spider closed early"
+                )
         return [self.results[number] for number in range(len(self.pages))]
 
 
@@ -280,10 +282,25 @@ class _CollectOutput:
     async def process_spider_output(
         self, response: Response | None, result: AsyncIterator[Any]
     ) -> AsyncIterator[Any]:
-        outputs = [output async for output in result if output is not None]
+        items: list[JsonObject] = []
+        problem: str | None = None
+        async for output in result:
+            if output is None or isinstance(output, Request):
+                continue
+            # Convert each item at once, as the recorder does, because the
+            # callback may change it later.
+            try:
+                items.append(item_to_json(output))
+            except Exception as error:
+                problem = f"an item cannot be saved: {error!r}"
+
         number = self._session.number_of(response)
-        if number is not None:
-            self._compare(number, outputs)
+        if number is not None and problem is not None:
+            self._session.cannot_replay(number, problem)
+        elif number is not None:
+            recorded = self._session.pages[number].items
+            self._session.add_result(number, compare_items(recorded, items), items)
+
         # An async generator needs a yield, even if it never runs.
         nothing: tuple[Any, ...] = ()
         for output in nothing:
@@ -299,16 +316,3 @@ class _CollectOutput:
             )
         # Handled here, so that CloseSpider does not end the whole replay.
         return ()
-
-    def _compare(self, number: int, outputs: list[Any]) -> None:
-        page = self._session.pages[number]
-        try:
-            items = [
-                item_to_json(output)
-                for output in outputs
-                if not isinstance(output, Request)
-            ]
-        except Exception as error:
-            self._session.cannot_replay(number, f"an item cannot be saved: {error!r}")
-        else:
-            self._session.add_result(number, compare_items(page.items, items), items)

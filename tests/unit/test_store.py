@@ -19,7 +19,7 @@ PAGE = RecordedPage(
     callback="parse_product",
     cb_kwargs={"category": "relays"},
     items=[{"price": 9.5, "tags": ["a"], "stock": None}],
-    unsaved_meta=["token"],
+    unsaved_inputs=["meta['token']"],
 )
 
 
@@ -50,13 +50,17 @@ def test_loading_a_missing_file_does_not_create_it(tmp_path: Path) -> None:
     assert not path.exists()
 
 
-def test_a_damaged_page_names_the_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "damage",
+    ["body = x'00'", "body = 'text'", "status = 'x'", "response_class = 'os.system'"],
+)
+def test_a_damaged_page_names_the_file(tmp_path: Path, damage: str) -> None:
     path = tmp_path / "run.db"
     writer = PageWriter(path)
     writer.add(PAGE)
     writer.close()
     with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE pages SET body = x'00'")
+        connection.execute(f"UPDATE pages SET {damage}")
 
     with pytest.raises(RecordingError, match=r"run\.db"):
         load_pages(path)

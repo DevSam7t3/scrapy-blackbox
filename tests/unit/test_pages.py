@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 import pytest
@@ -14,6 +16,10 @@ class DataclassItem:
     name: str
 
 
+class Color(StrEnum):
+    RED = "red"
+
+
 class ScrapyItem(scrapy.Item):
     name = scrapy.Field()
 
@@ -25,9 +31,12 @@ def test_every_item_type_becomes_plain_data(item: Any) -> None:
     assert item_to_json(item) == {"name": "Relay"}
 
 
-@pytest.mark.parametrize("value", [(1, 2), {1: "a"}, object(), b"bytes"])
+@pytest.mark.parametrize(
+    "value",
+    [(1, 2), {1: "a"}, [{"deep": (1,)}], defaultdict(int), Color.RED, object(), b"a"],
+)
 def test_arguments_that_json_would_change_are_refused(value: Any) -> None:
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises(TypeError):
         arguments_to_json({"value": value})
 
 

@@ -33,8 +33,11 @@ to it, and let you rerun your callback on it without touching the network.
 
 Recordings contain page bodies, items, URLs and callback arguments as they are.
 These can include personal data, and secrets such as an API key in a URL.
-Request headers, cookies and the values in `meta` are not saved. Do not share
-recordings or commit them to Git.
+Do not share recordings or commit them to Git.
+
+Request headers, cookies, request bodies and the values in `meta` are not saved,
+and `Content-Type` is the only response header that is. A callback that reads
+anything else can give another result in a replay.
 
 Replay runs methods of your spider that the recording names, so only replay
 recordings that you trust.

@@ -43,7 +43,7 @@ def test_a_rebuilt_response_matches_the_original(
         callback="parse",
         cb_kwargs={},
         items=[],
-        unsaved_meta=[],
+        unsaved_inputs=[],
     )
 
     rebuilt = build_response(page, Request(URL))

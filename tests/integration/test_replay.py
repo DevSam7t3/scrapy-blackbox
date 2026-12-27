@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -263,7 +264,7 @@ def test_a_difference_is_uncertain_when_the_page_had_meta(
     (result,) = replay_offline(MetaSpider, record(MetaSpider))
 
     assert result.outcome is Outcome.UNCERTAIN
-    assert result.page.unsaved_meta == ["category"]
+    assert result.page.unsaved_inputs == ["meta['category']"]
 
 
 def test_a_caught_inline_request_still_cannot_be_replayed(
@@ -348,6 +349,101 @@ def test_an_item_that_can_no_longer_be_saved_gives_the_reason(
     assert "not JSON serializable" in result.error
 
 
+def test_items_that_change_after_they_are_yielded_are_the_same(
+    record: Record, replay_offline: Replay
+) -> None:
+    class ReusingSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            item: dict[str, Any] = {}
+            for number in range(3):
+                item["number"] = number
+                yield item
+            item["number"] = None
+
+    (result,) = replay_offline(ReusingSpider, record(ReusingSpider))
+
+    assert result.outcome is Outcome.SAME
+
+
+def test_meta_does_not_matter_when_the_items_are_the_same(
+    record: Record, replay_offline: Replay
+) -> None:
+    class UnusedMetaSpider(ProductSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request(self.site.url("/product"), meta={"unused": True})
+
+    (result,) = replay_offline(UnusedMetaSpider, record(UnusedMetaSpider))
+
+    assert result.outcome is Outcome.SAME
+
+
+def test_every_page_gets_a_result_when_the_spider_closes_early(
+    record: Record, replay_offline: Replay
+) -> None:
+    class ManyPagesSpider(ProductSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(20):
+                yield Request(self.site.url(f"/{number}"))
+
+    class ClosingSpider(ManyPagesSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            engine = self.crawler.engine
+            self.closing = asyncio.ensure_future(engine.close_spider_async())
+            yield from super().parse(response)
+
+    results = replay_offline(ClosingSpider, record(ManyPagesSpider))
+    unfinished = [r for r in results if r.outcome is Outcome.CANNOT_REPLAY]
+
+    assert len(results) == 20
+    assert unfinished
+    assert "closed early" in str(unfinished[0].error)
+
+
+def test_the_spider_can_tell_that_it_is_replayed(
+    record: Record, replay_offline: Replay
+) -> None:
+    class CuriousSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"is_replay": self.settings.getbool("BLACKBOX_REPLAY")}
+
+    (result,) = replay_offline(CuriousSpider, record(CuriousSpider))
+
+    assert result.items == [{"is_replay": True}]
+
+
+class ForbiddenComponent:
+    """Stands for a component that could connect to a shared server."""
+
+    @classmethod
+    def from_crawler(cls, crawler: Crawler) -> Any:
+        raise AssertionError("replay must not create this component")
+
+    def __init__(self, *args: Any) -> None:
+        raise AssertionError("replay must not create this component")
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"DOWNLOADER": ForbiddenComponent},
+        {"DOWNLOADER_MIDDLEWARES": {ForbiddenComponent: 1}},
+        {"DOWNLOAD_HANDLERS": {"http": ForbiddenComponent}},
+        {"DUPEFILTER_CLASS": ForbiddenComponent},
+        {"EXTENSIONS": {ForbiddenComponent: 1}},
+        {"ITEM_PIPELINES": {ForbiddenComponent: 1}},
+        {"ITEM_PROCESSOR": ForbiddenComponent},
+        {"STATS_CLASS": ForbiddenComponent},
+    ],
+    ids=lambda settings: next(iter(settings)),
+)
+def test_components_that_could_connect_somewhere_are_not_created(
+    record: Record, replay_offline: Replay, settings: dict[str, Any]
+) -> None:
+    (result,) = replay_offline(ProductSpider, record(ProductSpider), settings)
+
+    assert result.outcome is Outcome.SAME
+
+
 REPLAY_WITHOUT_REACTOR = """
 import asyncio, sys
 from pathlib import Path
@@ -383,7 +479,7 @@ def test_nothing_is_downloaded_without_a_reactor(tmp_path: Path, scheme: str) ->
             callback="parse",
             cb_kwargs={},
             items=[{"size": 4}],
-            unsaved_meta=[],
+            unsaved_inputs=[],
         )
     )
     writer.close()

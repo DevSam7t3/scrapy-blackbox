@@ -27,14 +27,21 @@ from scrapy_blackbox.store import PageWriter
 
 logger = logging.getLogger(__name__)
 
-# Meta keys that Scrapy sets, or that only affect the download. A callback rarely
-# depends on them, so a page that has only these can be replayed with confidence.
-# Scrapy's other internal keys start with an underscore.
+# Meta keys that Scrapy sets on ordinary requests, or that only affect the
+# download. Any other key may be something that the callback reads.
 DOWNLOAD_META_KEYS = frozenset(
     {
+        "_auth_origin",
+        "_auth_proxy",
+        "_delay_deadline",
+        "_dont_cache",
+        "_download_slot_stamp",
+        "_httpcache_downloading",
+        "_scheme_proxy",
         "allow_offsite",
+        "autothrottle_dont_adjust_delay",
         "bindaddress",
-        "cookiejar",
+        "delay",
         "delayed",
         "depth",
         "dont_cache",
@@ -44,19 +51,25 @@ DOWNLOAD_META_KEYS = frozenset(
         "dont_retry",
         "download_handler",
         "download_latency",
+        "download_maxsize",
         "download_slot",
         "download_timeout",
+        "download_warnsize",
         "handle_httpstatus_all",
         "handle_httpstatus_list",
+        "http_auth_domain",
+        "http_pass",
+        "http_user",
         "is_start_request",
         "max_retry_times",
+        "priority_adjust",
         "proxy",
-        "redirect_reasons",
         "redirect_times",
         "redirect_ttl",
-        "redirect_urls",
+        "referrer_policy",
         "retry_times",
         "skip_dupefilter_once",
+        "verbatim_url",
     }
 )
 
@@ -67,7 +80,7 @@ class _CallbackInput:
 
     callback: str
     cb_kwargs: JsonObject
-    unsaved_meta: list[str]
+    unsaved_inputs: list[str]
 
 
 class RecorderSpiderMiddleware:
@@ -75,9 +88,10 @@ class RecorderSpiderMiddleware:
 
     An error in here is logged and counted, and never reaches the crawl.
 
-    Request headers, cookies and the values in ``meta`` are not saved, because
-    they often hold secrets and nothing removes those yet. URLs, callback
-    arguments, items and page bodies are saved as they are.
+    Headers other than Content-Type, cookies, request bodies and the values in
+    ``meta`` are not saved, because they often hold secrets and nothing removes
+    those yet. URLs, callback arguments, items and page bodies are saved as they
+    are.
     """
 
     def __init__(self, crawler: Crawler) -> None:
@@ -109,8 +123,8 @@ class RecorderSpiderMiddleware:
         if self._unfinished_pages:
             # Another middleware failed, or stopped reading the output early.
             logger.warning(
-                "%d pages were not recorded, because the output of their callback "
-                "was not read to the end",
+                "Pages not recorded, because the output of their callback was not "
+                "read to the end: %d",
                 self._unfinished_pages,
             )
             self._count("pages_skipped", self._unfinished_pages)
@@ -122,7 +136,7 @@ class RecorderSpiderMiddleware:
         try:
             self._inputs[response] = self._describe_input(response)
         except Exception as error:
-            self._skip(response, error)
+            self._skip(response, repr(error))
         else:
             self._unfinished_pages += 1
 
@@ -130,7 +144,7 @@ class RecorderSpiderMiddleware:
         self, response: Response | None, result: AsyncIterator[Any]
     ) -> AsyncIterator[Any]:
         items: list[JsonObject] = []
-        problem: Exception | None = None
+        problem: str | None = None
         async for output in result:
             # Scrapy allows callbacks to yield None, and ignores it.
             is_item = output is not None and not isinstance(output, Request)
@@ -138,19 +152,23 @@ class RecorderSpiderMiddleware:
                 try:
                     items.append(item_to_json(output))
                 except Exception as error:
-                    problem = error
+                    # Keep only the text. The exception refers to this frame, and
+                    # so to the response. Scrapy pauses the crawl when too many
+                    # responses stay in memory.
+                    problem = f"an item cannot be saved: {error!r}"
             yield output
 
         # An errback has no response, or one that never reached a callback.
         callback_input = self._finish(response)
         if response is None or callback_input is None:
             return
+        if problem is not None:
+            self._skip(response, problem)
+            return
         try:
-            if problem is not None:
-                raise problem
             self._save(response, callback_input, items)
         except Exception as error:
-            self._skip(response, error)
+            self._skip(response, repr(error))
         else:
             self._count("pages_recorded")
 
@@ -158,7 +176,7 @@ class RecorderSpiderMiddleware:
         self, response: Response | None, exception: Exception
     ) -> None:
         if response is not None and self._finish(response) is not None:
-            self._skip(response, exception)
+            self._skip(response, f"its callback failed: {exception!r}")
 
     def _describe_input(self, response: Response) -> _CallbackInput:
         request = response.request
@@ -166,7 +184,7 @@ class RecorderSpiderMiddleware:
         return _CallbackInput(
             callback=self._callback_name(request),
             cb_kwargs=arguments_to_json(request.cb_kwargs),
-            unsaved_meta=_spider_meta_keys(request),
+            unsaved_inputs=_unsaved_inputs(request),
         )
 
     def _callback_name(self, request: Request) -> str:
@@ -207,20 +225,22 @@ class RecorderSpiderMiddleware:
                 callback=callback_input.callback,
                 cb_kwargs=callback_input.cb_kwargs,
                 items=items,
-                unsaved_meta=callback_input.unsaved_meta,
+                unsaved_inputs=callback_input.unsaved_inputs,
             )
         )
 
-    def _skip(self, response: Response, reason: Exception) -> None:
-        logger.warning("Not recording %s: %r", response, reason)
+    def _skip(self, response: Response, reason: str) -> None:
+        # Log handlers can keep their arguments, so do not give them the response.
+        logger.warning("Not recording %s: %s", str(response), reason)
         self._count("pages_skipped")
 
     def _count(self, name: str, count: int = 1) -> None:
         self._crawler.stats.inc_value(f"blackbox/{name}", count)
 
 
-def _spider_meta_keys(request: Request) -> list[str]:
-    keys = (str(key) for key in request.meta)
-    return sorted(
-        key for key in keys if key not in DOWNLOAD_META_KEYS and not key.startswith("_")
-    )
+def _unsaved_inputs(request: Request) -> list[str]:
+    """Name what the callback could read, but would not find in a replay."""
+    names = [f"meta[{key!r}]" for key in request.meta if key not in DOWNLOAD_META_KEYS]
+    if request.method != "GET" or request.body:
+        names.append("request method and body")
+    return sorted(names)

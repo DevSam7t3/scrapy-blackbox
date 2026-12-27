@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from collections.abc import AsyncIterator, Iterator
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -171,3 +174,48 @@ def test_none_is_ignored_and_arguments_are_saved_before_they_change(
 
     assert page.cb_kwargs == {"tags": []}
     assert page.items == [{"tags": ["changed"]}]
+
+
+def test_a_page_that_cannot_be_saved_does_not_stay_in_memory(
+    crawl: Crawl, tmp_path: Path
+) -> None:
+    """Scrapy pauses the crawl when too many responses are still in memory."""
+    responses: list[weakref.ref[Response]] = []
+
+    class DateSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            responses.append(weakref.ref(response))
+            yield {"date": date(2026, 12, 27)}
+
+    gc.disable()
+    try:
+        result = crawl(DateSpider, recorder_settings(tmp_path))
+        # The test harness keeps every signal, and with it the response.
+        result.events.clear()
+        alive = [response for response in responses if response() is not None]
+    finally:
+        gc.enable()
+
+    assert len(responses) == 1
+    assert alive == []
+
+
+def test_inputs_that_are_not_saved_are_named(record: Record) -> None:
+    class PostSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request(
+                self.site.url("/product"),
+                method="POST",
+                meta={"cookiejar": 1, "_item": {}, "dont_retry": True},
+            )
+
+        def parse(self, response: Response) -> None:
+            pass
+
+    (page,) = load_pages(record(PostSpider))
+
+    assert page.unsaved_inputs == [
+        "meta['_item']",
+        "meta['cookiejar']",
+        "request method and body",
+    ]

@@ -25,8 +25,8 @@ class RecordedPage:
     callback: str
     cb_kwargs: JsonObject
     items: list[JsonObject]
-    # Names of the meta keys that the spider set. Their values are not saved.
-    unsaved_meta: list[str]
+    # What the callback could read but the recording does not hold. Names only.
+    unsaved_inputs: list[str]
 
 
 def item_to_json(item: Any) -> JsonObject:
@@ -44,9 +44,26 @@ def item_to_json(item: Any) -> JsonObject:
 def arguments_to_json(arguments: Mapping[str, Any]) -> JsonObject:
     """Copy callback arguments, which replay must be able to restore exactly.
 
-    Raises ``TypeError`` or ``ValueError`` if JSON would change a value.
+    Raises ``TypeError`` if JSON would change or refuse a value.
     """
+    for name, value in arguments.items():
+        if not _survives_json(value):
+            raise TypeError(f"JSON cannot restore the argument {name!r} exactly")
     data: JsonObject = json.loads(json.dumps(dict(arguments)))
-    if data != arguments:
-        raise ValueError("JSON would change a value, such as a tuple or integer key")
     return data
+
+
+def _survives_json(value: Any) -> bool:
+    """Whether a value has the same type after a JSON round trip.
+
+    Types are compared exactly, because JSON would turn a subclass such as
+    ``defaultdict`` or ``StrEnum`` into its plain parent.
+    """
+    if type(value) is list:
+        return all(_survives_json(element) for element in value)
+    if type(value) is dict:
+        return all(
+            type(key) is str and _survives_json(element)
+            for key, element in value.items()
+        )
+    return value is None or type(value) in (str, int, float, bool)
