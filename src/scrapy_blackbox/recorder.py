@@ -26,6 +26,7 @@ from scrapy.http.request import NO_CALLBACK
 from scrapy.spidermiddlewares.httperror import HttpError
 from scrapy.utils.asyncio import is_asyncio_available
 from scrapy.utils.project import data_path
+from twisted.internet.defer import Deferred
 from twisted.python.failure import Failure
 
 from scrapy_blackbox.buffer import BodyBuffer
@@ -46,6 +47,7 @@ from scrapy_blackbox.records import (
     current_item,
     current_request,
 )
+from scrapy_blackbox.redact import REDACTED
 from scrapy_blackbox.responses import (
     content_type,
     encoding,
@@ -66,6 +68,9 @@ MAX_INTERNAL_ERRORS = 10
 
 # The longest error message or traceback that is saved.
 MAX_ERROR_LENGTH = 20_000
+
+# Cleaning a longer text would block the crawl.
+MAX_LENGTH_TO_CLEAN = 200_000
 
 LEVELS_WITH_DATA = (RecordLevel.FAILURES, RecordLevel.FULL)
 
@@ -199,8 +204,8 @@ class Recorder:
             for item in record.page.items:
                 item.outcome = item.outcome or ItemOutcome.UNFINISHED
             self._settle(record.page)
-        elif record.state is State.DOWNLOADING and record.t_left is not None:
-            # Another component stopped it without telling anyone.
+        elif record.t_left is not None and not self._sees_failures:
+            # It failed, or the end of the run cancelled it.
             record.error_type = record.error_type or "NoResponse"
             self._close(record, State.FAILED)
         else:
@@ -386,7 +391,7 @@ class Recorder:
             self._download_failed(request, result)
             record = current_request.get()
             finished = original(result, request)
-            if record is not None:
+            if record is not None and isinstance(finished, Deferred):
                 finished.addBoth(partial(_deactivate, record))
             return finished
 
@@ -397,10 +402,10 @@ class Recorder:
         self, record: RequestRecord, request: Request, exception: BaseException
     ) -> None:
         self._note_error(record, exception)
-        is_deliberate = isinstance(exception, (CloseSpider, IgnoreRequest))
-        if is_deliberate and record.http_status is None:
-            # Such as robots.txt. After a response it is a failure, because the
-            # spider expected a page, for example at the end of a redirect loop.
+        # Such as robots.txt. After a response it is a failure, because the spider
+        # expected a page, for example at the end of a redirect loop.
+        is_ignored = isinstance(exception, IgnoreRequest) and not record.http_status
+        if is_ignored or isinstance(exception, CloseSpider):
             self._close(record, State.DROPPED)
             return
         self._close(record, State.FAILED, self._describe_request(request, record))
@@ -921,18 +926,7 @@ class Recorder:
             text = str(error)
         except Exception:
             return "The error has no readable text."
-        return self._clean_long_text(text)[:MAX_ERROR_LENGTH]
-
-    def _clean_long_text(self, text: str) -> str:
-        """Remove secrets from a text that will be cut to the maximum length.
-
-        A cut can split a URL, and then its secrets are not recognised. So a very
-        long text is first cut far away from the final cut.
-        """
-        if len(text) > 10 * MAX_ERROR_LENGTH:
-            half = 5 * MAX_ERROR_LENGTH
-            text = f"{text[:half]} ... {text[-half:]}"
-        return self._redactor.text(text)
+        return self._redactor.text(first_words(text))[:MAX_ERROR_LENGTH]
 
     def _describe_error(self, stage: str, error: BaseException) -> ErrorText:
         """Copy the text of an exception, which must not be kept itself."""
@@ -945,7 +939,7 @@ class Recorder:
             type=type(error).__name__,
             message=self._message_of(error),
             # The end is the most useful part.
-            traceback=self._clean_long_text(lines)[-MAX_ERROR_LENGTH:],
+            traceback=self._redactor.text(last_words(lines))[-MAX_ERROR_LENGTH:],
             t=self._now(),
         )
 
@@ -958,6 +952,26 @@ def _count_in_meta(request: Request, name: str) -> int:
 def _depth_of(request: Request) -> int | None:
     depth = request.meta.get("depth")
     return depth if isinstance(depth, int) else None
+
+
+def first_words(text: str) -> str:
+    """The start of a text that is too long to clean as a whole.
+
+    A cut can split a URL, and then its secrets are not recognised. So the word at
+    the cut is left out.
+    """
+    if len(text) <= MAX_LENGTH_TO_CLEAN:
+        return text
+    words = text[:MAX_LENGTH_TO_CLEAN].rsplit(maxsplit=1)
+    return words[0] if len(words) == 2 else REDACTED
+
+
+def last_words(text: str) -> str:
+    """The end of a text that is too long to clean as a whole."""
+    if len(text) <= MAX_LENGTH_TO_CLEAN:
+        return text
+    words = text[-MAX_LENGTH_TO_CLEAN:].split(maxsplit=1)
+    return words[1] if len(words) == 2 else REDACTED
 
 
 def _deactivate(record: RequestRecord, result: T) -> T:

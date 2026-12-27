@@ -313,6 +313,38 @@ def test_the_text_of_errors_is_cleaned_before_it_is_cut(record: Any) -> None:
     assert all("secret" not in e["message"] + e["traceback"] for e in errors)
 
 
+@pytest.mark.parametrize("separator", [" ", ""])
+@pytest.mark.parametrize("shift", [0, 1000, 2000])
+def test_a_very_long_error_with_many_secrets(
+    record: Any, separator: str, shift: int
+) -> None:
+    class LongErrorSpider(SiteSpider):
+        def parse(self, response: Response) -> None:
+            url = f"https://u:{'SECRET' * 100}@h.example/?token={'SECRET' * 500}"
+            raise ValueError("a" * shift + separator.join([url] * 80))
+
+    (error,) = query(record(LongErrorSpider), ALL.format("errors"))
+
+    assert "SECRETSECRET" not in error["message"] + error["traceback"]
+    assert "[redacted]" in error["message"]
+
+
+def test_requests_that_a_stop_cancels_are_no_failures(record: Any) -> None:
+    class StoppingSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(8):
+                yield Request(self.site.url(f"/slow-{number}"))
+            await asyncio.sleep(0.2)
+            stop = self.crawler.engine.stop_async(mode="fast")
+            self.stopping = asyncio.ensure_future(stop)
+
+    path = record(StoppingSpider)
+    requests = query(path, ALL.format("requests"))
+
+    assert len(requests) == 8
+    assert {row["state"] for row in requests} == {"downloading"}
+
+
 def test_depth_priority_and_options_set_by_spider_middlewares(record: Any) -> None:
     class HideSecond:
         async def process_spider_output(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -34,7 +35,8 @@ class Site:
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """Routes: /redirect, /flaky (503 once, then 200), /missing (404).
+    """Routes: /redirect, /flaky (503 once, then 200), /missing (404),
+    /slow... (waits a second).
 
     Every other path returns the product page.
     """
@@ -45,6 +47,8 @@ class _Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         site = self.server.site
         site.hits[path] += 1
+        if path.startswith("/slow"):
+            time.sleep(1)
         if path == "/redirect":
             self._reply(302, location="/product")
         elif path == "/missing":
