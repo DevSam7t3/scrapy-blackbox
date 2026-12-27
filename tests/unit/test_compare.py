@@ -9,6 +9,8 @@ from scrapy_blackbox.compare import Outcome, compare_items
 FULL = {"name": "Relay", "price": "9.50"}
 NO_PRICE = {"name": "Relay", "price": None}
 NO_NAME = {"name": "", "price": "9.50"}
+UNSAVED = {"image": {"$type": "not saved", "value": "its type is a:B"}}
+LOOKS_UNSAVED = {"text": '"$type": "not saved"'}
 
 
 @pytest.mark.parametrize(
@@ -23,6 +25,9 @@ NO_NAME = {"name": "", "price": "9.50"}
         ([FULL], [], Outcome.BROKEN),
         ([FULL, FULL], [FULL], Outcome.BROKEN),
         ([{"stock": 1}], [{"stock": True}], Outcome.CHANGED),
+        ([{"a": 1, "b": 2}], [{"b": 2, "a": 1}], Outcome.SAME),
+        ([UNSAVED], [UNSAVED], Outcome.UNCERTAIN),
+        ([LOOKS_UNSAVED], [LOOKS_UNSAVED], Outcome.SAME),
         ([NO_PRICE], [FULL], Outcome.FIXED),
         ([], [FULL], Outcome.FIXED),
         ([NO_PRICE], [NO_NAME], Outcome.BROKEN),

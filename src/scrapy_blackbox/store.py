@@ -88,13 +88,27 @@ def load_pages(path: Path) -> list[RecordedPage]:
             connection.row_factory = sqlite3.Row
             rows = connection.execute("SELECT * FROM pages ORDER BY id")
             return [_to_page(row) for row in rows]
-    except (sqlite3.Error, zlib.error, LookupError, TypeError, ValueError) as error:
+    except (
+        sqlite3.Error,
+        zlib.error,
+        LookupError,
+        TypeError,
+        ValueError,
+        RecursionError,
+    ) as error:
         raise RecordingError(f"Cannot read the recording {path}: {error}") from error
 
 
 def _to_page(row: Any) -> RecordedPage:
     if row["response_class"] not in RESPONSE_CLASSES:
         raise ValueError(f"unknown response class {row['response_class']!r}")
+    items = json.loads(row["items_json"])
+    fields = [json.loads(row["cb_kwargs_json"]), json.loads(row["meta_json"])]
+    if not isinstance(items, list) or not all(
+        isinstance(data, dict) for data in [*items, *fields]
+    ):
+        raise ValueError("a page has data in the wrong form")
+    cb_kwargs, meta = fields
     return RecordedPage(
         url=row["url"],
         status=int(row["status"]),
@@ -103,8 +117,8 @@ def _to_page(row: Any) -> RecordedPage:
         encoding=row["encoding"],
         body=zlib.decompress(row["body"]),
         callback=row["callback"],
-        cb_kwargs=json.loads(row["cb_kwargs_json"]),
-        meta=json.loads(row["meta_json"]),
-        items=json.loads(row["items_json"]),
+        cb_kwargs=cb_kwargs,
+        meta=meta,
+        items=items,
         losses=json.loads(row["losses_json"]),
     )

@@ -300,7 +300,7 @@ class _CollectOutput:
         if number is not None and problem is not None:
             self._session.cannot_replay(number, problem)
         elif number is not None:
-            recorded = self._session.pages[number].items
+            recorded = self._encoder.clean(self._session.pages[number].items)
             self._session.add_result(number, compare_items(recorded, items), items)
 
         # An async generator needs a yield, even if it never runs.

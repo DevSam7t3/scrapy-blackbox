@@ -12,11 +12,12 @@ from weakref import WeakKeyDictionary
 
 from scrapy import Request, Spider, signals
 from scrapy.crawler import Crawler
+from scrapy.exceptions import NotConfigured
 from scrapy.http import Response, TextResponse
 from scrapy.utils.project import data_path
 
 from scrapy_blackbox.codec import Encoder, JsonObject
-from scrapy_blackbox.config import BodyMode, Config, RecordLevel
+from scrapy_blackbox.config import BodyMode, Config, RecordLevel, is_enabled
 from scrapy_blackbox.inputs import CallbackInput, InputReader
 from scrapy_blackbox.pages import RecordedPage
 from scrapy_blackbox.policy import META_KEY, Decision, Policy
@@ -39,14 +40,17 @@ class RecorderSpiderMiddleware:
         self._crawler = crawler
         self._config = Config.from_settings(crawler.settings)
         self._policy = Policy(self._config)
-        self._encoder = Encoder(self._config.redactor())
-        self._input_reader = InputReader(self._config.redactor())
+        self._redactor = self._config.redactor()
+        self._encoder = Encoder(self._redactor)
+        self._input_reader = InputReader(self._redactor)
         self._writer: PageWriter | None = None
         self._inputs: WeakKeyDictionary[Response, CallbackInput] = WeakKeyDictionary()
         self._unfinished_pages = 0
 
     @classmethod
     def from_crawler(cls, crawler: Crawler) -> Self:
+        if not is_enabled(crawler.settings):
+            raise NotConfigured
         middleware = cls(crawler)
         crawler.signals.connect(middleware.spider_opened, signals.spider_opened)
         crawler.signals.connect(middleware.spider_closed, signals.spider_closed)
@@ -163,7 +167,7 @@ class RecorderSpiderMiddleware:
                 url=callback_input.url,
                 status=response.status,
                 response_class=response_class_name(response),
-                content_type=content_type(response),
+                content_type=self._redactor.url(content_type(response)),
                 encoding=encoding(response),
                 body=response.body,
                 callback=callback_input.callback,
@@ -176,7 +180,8 @@ class RecorderSpiderMiddleware:
 
     def _skip(self, response: Response, reason: str) -> None:
         # Log handlers can keep their arguments, so do not give them the response.
-        logger.warning("Not recording %s: %s", str(response), reason)
+        page = self._redactor.url(response.url)
+        logger.warning("Not recording %s: %s", page, self._redactor.text(reason))
         self._count("pages_skipped")
 
     def _count(self, name: str, count: int = 1) -> None:

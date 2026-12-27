@@ -35,9 +35,13 @@ Recordings contain page bodies and items, which can include personal data. Do no
 share recordings or commit them to Git.
 
 Secrets are removed from URLs, `meta` and callback arguments by name, such as
-`token` or `password`. A secret with another name is saved, unless you add the
-name to `BLACKBOX_REDACT_PARAMS` or `BLACKBOX_REDACT_META`. Page bodies are saved
-as they are.
+`token`, `password` or `Authorization`. A secret with another name is saved,
+unless you add the name to `BLACKBOX_REDACT_PARAMS`, `BLACKBOX_REDACT_HEADERS` or
+`BLACKBOX_REDACT_META`.
+
+Only URLs are cleaned inside items, so an item field named `token` is saved. Page
+bodies are saved as they are, and so is a secret inside other text, such as
+`{"token": "..."}` in a string.
 
 Cookies, request headers and request bodies are not saved, and `Content-Type` is
 the only response header that is. A callback that reads anything else can give

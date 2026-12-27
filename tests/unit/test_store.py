@@ -53,7 +53,15 @@ def test_loading_a_missing_file_does_not_create_it(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "damage",
-    ["body = x'00'", "body = 'text'", "status = 'x'", "response_class = 'os.system'"],
+    [
+        "body = x'00'",
+        "body = 'text'",
+        "status = 'x'",
+        "response_class = 'os.system'",
+        "items_json = '5'",
+        "items_json = '[1]'",
+        "meta_json = '[]'",
+    ],
 )
 def test_a_damaged_page_names_the_file(tmp_path: Path, damage: str) -> None:
     path = tmp_path / "run.db"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from concurrent.futures import Future
 from typing import Any, TypeVar, cast
 
@@ -103,7 +103,7 @@ class CrawlThread:
     def crawl(
         self,
         spider: type[Spider],
-        settings: dict[str, Any] | None = None,
+        settings: Mapping[str, Any] | None = None,
         **spider_args: Any,
     ) -> CrawlResult:
         return self.run(_crawl(spider, settings or {}, spider_args))
@@ -114,9 +114,12 @@ class CrawlThread:
 
 
 async def _crawl(
-    spider: type[Spider], settings: dict[str, Any], spider_args: dict[str, Any]
+    spider: type[Spider], settings: Mapping[str, Any], spider_args: dict[str, Any]
 ) -> CrawlResult:
-    runner = AsyncCrawlerRunner(Settings(BASE_SETTINGS | settings))
+    all_settings = Settings(BASE_SETTINGS)
+    # Keeps the priority of each value, if these are Settings.
+    all_settings.update(settings)
+    runner = AsyncCrawlerRunner(all_settings)
     crawler = runner.create_crawler(spider)
     result = CrawlResult()
 

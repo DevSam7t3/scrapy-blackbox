@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Self, TypeVar
 
 from scrapy.settings import BaseSettings
@@ -96,7 +98,7 @@ class Config:
 def is_enabled(settings: BaseSettings) -> bool:
     try:
         return settings.getbool("BLACKBOX_ENABLED")
-    except ValueError:
+    except (TypeError, ValueError):
         value = settings.get("BLACKBOX_ENABLED")
         raise ValueError(
             f"BLACKBOX_ENABLED must be True or False, not {value!r}"
@@ -156,41 +158,53 @@ def _share(settings: BaseSettings, name: str) -> float:
 def _boolean(settings: BaseSettings, name: str) -> bool:
     try:
         return settings.getbool(name)
-    except ValueError:
+    except (TypeError, ValueError):
         raise ValueError("True or False") from None
 
 
 def _names(settings: BaseSettings, name: str) -> tuple[str, ...]:
     value = settings.get(name)
-    if isinstance(value, str):
-        # The command line can only pass text, such as "price,sku".
-        value = [part.strip() for part in value.split(",") if part.strip()]
-    if not is_list_of_names(value):
-        raise ValueError("a list of names")
-    return tuple(value)
+    try:
+        if isinstance(value, str) and value.lstrip().startswith("["):
+            value = json.loads(value)
+        elif isinstance(value, str):
+            # The command line can only pass text, such as "price,sku".
+            value = [part for part in value.split(",") if part.strip()]
+        return clean_names(value)
+    except (TypeError, ValueError):
+        raise ValueError("a list of names") from None
 
 
 def _names_by_class(settings: BaseSettings, name: str) -> dict[str, tuple[str, ...]]:
     try:
         value = settings.getdict(name)
+        return {
+            clean_names([item_class])[0]: clean_names(fields)
+            for item_class, fields in value.items()
+        }
     except (TypeError, ValueError):
-        value = {"": None}
-    if not all(isinstance(key, str) and is_list_of_names(value[key]) for key in value):
-        raise ValueError('a dict such as {"ProductItem": ["price"]}')
-    return {key: tuple(names) for key, names in value.items()}
+        raise ValueError('a dict such as {"ProductItem": ["price"]}') from None
 
 
 def _folder(settings: BaseSettings, name: str) -> str:
-    value = str(settings.get(name)).strip()
-    if not value:
+    value = settings.get(name)
+    if not isinstance(value, (str, Path)) or not str(value).strip():
         raise ValueError("the path of a folder")
-    return value
+    return str(Path(value).expanduser())
 
 
-def is_list_of_names(value: Any) -> bool:
-    return isinstance(value, (list, tuple, set, frozenset)) and all(
-        isinstance(name, str) and name for name in value
-    )
+def clean_names(value: Any) -> tuple[str, ...]:
+    """Check a list of names, and remove the spaces around them.
+
+    Raises ``TypeError`` or ``ValueError`` for anything else. A misspelled list,
+    such as the text '["token"]', must not silently protect nothing.
+    """
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        raise TypeError
+    names = tuple(name.strip() if isinstance(name, str) else "" for name in value)
+    if any(not name or set(name) & set("[]{}\"'") for name in names):
+        raise ValueError
+    return names
 
 
 _PARSERS: dict[str, Parser] = {

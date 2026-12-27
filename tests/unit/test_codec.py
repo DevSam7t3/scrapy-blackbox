@@ -5,18 +5,22 @@ import math
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
 from enum import Enum, StrEnum
+from time import perf_counter
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import attrs
+import pydantic
 import pytest
 import scrapy
+from scrapy.http import Headers
 
 from scrapy_blackbox.codec import (
-    MAX_FIELD_BYTES,
+    MAX_FIELD_SIZE,
+    VALUE_COST,
     Encoder,
     NotSaved,
     decode,
@@ -51,6 +55,38 @@ class FrozenItem:
 class AttrsItem:
     name: str
     _private: int = 0
+
+
+class PydanticItem(pydantic.BaseModel):
+    name: str
+    price: Decimal = Decimal(0)
+
+
+class PrivatePydanticItem(pydantic.BaseModel):
+    name: str
+    _cache: str = pydantic.PrivateAttr("full")
+
+
+class ItemWithConstructor(scrapy.Item):
+    url = scrapy.Field()
+
+    def __init__(self, url: str | None = None) -> None:
+        super().__init__()
+        self["url"] = url
+
+
+@dataclass
+class ItemWithSlug:
+    title: str
+
+    def __post_init__(self) -> None:
+        self.slug = self.title.lower()
+
+
+@dataclass
+class LinkedItem:
+    name: str
+    related: list[LinkedItem] = field(default_factory=list)
 
 
 class Color(StrEnum):
@@ -95,6 +131,8 @@ def restore(value: Any) -> Any:
         ScrapyItem(name="Relay", offers=[ScrapyItem(name="inner")]),
         DataclassItem("Relay", [DataclassItem("inner"), Decimal(1)]),
         AttrsItem("Relay", 5),
+        PydanticItem(name="Relay", price=Decimal("9.50")),
+        ItemWithConstructor("https://a.example/"),
         # Its constructor changes the name, so it must not run again.
         FrozenItem("Relay"),
     ],
@@ -129,6 +167,17 @@ def test_a_value_that_is_simplified_is_reported(value: Any, expected: Any) -> No
     assert "field" in encoder.fields({"field": value}).losses
 
 
+class BrokenZone(tzinfo):
+    def utcoffset(self, moment: datetime | None) -> timedelta:
+        raise RuntimeError
+
+    def dst(self, moment: datetime | None) -> None:
+        return None
+
+    def tzname(self, moment: datetime | None) -> None:
+        return None
+
+
 def recursive_list() -> list[Any]:
     value: list[Any] = []
     value.append(value)
@@ -148,10 +197,24 @@ def deep_list(depth: int) -> list[Any]:
         (object(), "its type is builtins:object"),
         (deep_list(21), "nested too deeply"),
         (recursive_list(), "contains itself"),
-        ("a" * MAX_FIELD_BYTES, "too large"),
-        (list(range(MAX_FIELD_BYTES)), "too large"),
+        ("ü" * (MAX_FIELD_SIZE + 1), "too large"),
+        (b"a" * (MAX_FIELD_SIZE + 1), "too large"),
+        (list(range(MAX_FIELD_SIZE)), "too large"),
+        (["a" * 1000] * 300, "too large"),
+        (10**5000, "the number is too long"),
+        (datetime(2026, 1, 1, tzinfo=BrokenZone()), "raised RuntimeError"),
     ],
-    ids=["unknown type", "deep", "recursive", "long text", "long list"],
+    ids=[
+        "unknown type",
+        "deep",
+        "recursive",
+        "long text",
+        "long bytes",
+        "long list",
+        "many texts",
+        "long number",
+        "failing type",
+    ],
 )
 def test_a_value_that_cannot_be_saved_is_marked(value: Any, reason: str) -> None:
     encoded = encoder.fields({"field": value, "other": 1})
@@ -177,18 +240,105 @@ def test_a_field_name_that_is_not_text_is_reported() -> None:
     encoded = encoder.fields({5: "a"})
 
     assert encoded.data == {"5": "a"}
-    assert encoded.losses == {"5": "name saved as text"}
+    assert encoded.losses == {"5": "the name was changed"}
 
 
 def test_an_unsaved_value_becomes_a_placeholder() -> None:
     assert isinstance(restore(object()), NotSaved)
 
 
-def test_large_values_that_differ_stay_different() -> None:
-    first = encoder.fields({"field": "a" * MAX_FIELD_BYTES}).data
-    second = encoder.fields({"field": "b" * MAX_FIELD_BYTES}).data
+def test_a_text_of_the_largest_size_is_saved() -> None:
+    text = "ü" * (MAX_FIELD_SIZE - VALUE_COST)
+
+    assert restore(text) == text
+
+
+def test_long_texts_that_differ_stay_different() -> None:
+    first = encoder.fields({"field": "a" * (MAX_FIELD_SIZE + 1)}).data
+    second = encoder.fields({"field": "b" * (MAX_FIELD_SIZE + 1)}).data
 
     assert first != second
+
+
+def test_items_that_refer_to_each_other_do_not_take_forever() -> None:
+    items = [LinkedItem(str(number)) for number in range(30)]
+    for item in items:
+        item.related = list(items)
+
+    started_at = perf_counter()
+    encoded = encoder.item(items[0])
+
+    assert perf_counter() - started_at < 2
+    assert encoded["related"]["$type"] == "not saved"
+
+
+def test_attributes_that_are_not_fields_are_reported() -> None:
+    items = {"slug": ItemWithSlug("Relay"), "private": PrivatePydanticItem(name="a")}
+
+    losses = encoder.fields(items).losses
+
+    assert set(losses) == {"slug", "private"}
+    assert "attributes that are not fields" in losses["slug"]
+
+
+def test_field_names_that_become_equal_are_both_saved() -> None:
+    encoded = encoder.fields({1: "a", "1": "b", "/?token=x": 1, "/?token=y": 2})
+
+    assert encoded.data == {
+        "1": "a",
+        "1 (another)": "b",
+        "/?token=[redacted]": 1,
+        "/?token=[redacted] (another)": 2,
+    }
+
+
+def test_equal_sets_have_the_same_encoding() -> None:
+    # The two sets are iterated in a different order.
+    first, second = {"a": {8, 0}}, {"a": {0, 8}}
+
+    assert json.dumps(encoder.fields(first).data) == json.dumps(
+        encoder.fields(second).data
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"headers": {"X-Api-Key": "s3cr3t", "X-Sid": "s3cr3t"}},
+        {"headers": Headers({"Authorization": "s3cr3t", "X-Sid": "s3cr3t"})},
+        {"headers": [("Authorization", "s3cr3t"), (b"set-cookie", b"s3cr3t")]},
+        {b"token": "s3cr3t"},
+        {"user[password]": "s3cr3t"},
+        {"proxy": "u:s3cr3t@proxy.example:80"},
+        {"proxies": {"http": b"//u:s3cr3t@proxy.example"}},
+        {"raw": b"/?token=s3cr3t"},
+    ],
+    ids=repr,
+)
+def test_no_form_of_a_secret_is_saved(value: Any) -> None:
+    redactor = Redactor(headers=["X-Sid"])
+    encoded = Encoder(redactor).fields({"field": value}, redactor.secret_keys())
+
+    # Decode it, because base64 would hide a secret from a text search.
+    assert "s3cr3t" not in repr(decode_fields(encoded.data))
+    assert "s3cr3t" not in json.dumps(encoded.data)
+    assert encoded.losses
+
+
+@pytest.mark.parametrize("value", [None, "", b""])
+def test_an_empty_secret_is_kept(value: Any) -> None:
+    encoded = encoder.fields({"token": value}, Redactor().secret_keys())
+
+    assert decode_fields(encoded.data) == {"token": value}
+    assert encoded.losses == {}
+
+
+def test_encoded_data_can_be_cleaned_again() -> None:
+    data = encoder.fields({"a": ["/?sid=s3cr3t", 5, {"/?sid=s3cr3t": None}]}).data
+
+    cleaned = Encoder(Redactor(params=["sid"])).clean(data)
+
+    assert cleaned == {"a": ["/?sid=[redacted]", 5, {"/?sid=[redacted]": None}]}
 
 
 def test_a_local_item_class_is_saved_as_a_dict() -> None:
@@ -217,7 +367,7 @@ def test_secrets_are_removed_at_every_depth() -> None:
     }
 
     encoded = encoder.fields(
-        {"a": value, "token": "s3cr3t", "fine": 1}, Redactor().meta_keys(["session"])
+        {"a": value, "token": "s3cr3t", "fine": 1}, Redactor().secret_keys(["session"])
     )
 
     assert "s3cr3t" not in json.dumps(encoded.data)
@@ -231,6 +381,7 @@ def test_secrets_are_removed_at_every_depth() -> None:
         {"$type": "pickle", "value": ""},
         {"$type": "item", "class": "os:system", "value": {}},
         {"$type": "item", "class": "antigravity:Item", "value": {}},
+        {"$type": "item", "class": "concurrent.futures:Future", "value": {}},
         {"$type": "item", "class": "builtins:dict", "value": {}},
         {"$type": "date", "value": "soon"},
     ],

@@ -102,6 +102,24 @@ def test_good_options_survive_a_bad_one_and_only_one_warning_is_logged(
     assert len(caplog.records) == 1
 
 
+def test_one_name_to_hide_can_be_given_without_a_list() -> None:
+    assert Policy(CONFIG).decide({"redact": "login"}).redact == ("login",)
+
+
+def test_nothing_is_saved_when_it_is_unclear_what_to_hide(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    policy = Policy(CONFIG)
+
+    with caplog.at_level(logging.WARNING):
+        policy.decide({"typo": 1})
+        decision = policy.decide({"redact": 5, "record": "full"})
+
+    assert decision.record is RecordLevel.NONE
+    # It is logged even though another mistake was logged before.
+    assert "are not recorded" in caplog.records[-1].getMessage()
+
+
 def test_required_fields_come_from_metadata_first() -> None:
     config = Config(required_fields={"ProductItem": ("price",), "*": ("name",)})
     policy = Policy(config)
@@ -121,6 +139,7 @@ def test_required_fields_come_from_metadata_first() -> None:
         ("text/html; charset=utf-8", True, None),
         ("Application/JSON", True, None),
         ("application/ld+json", True, None),
+        ("TEXT/HTML", True, None),
         ("application/xhtml+xml", True, None),
         ("image/png", False, "wrong_type"),
         ("application/pdf", False, "wrong_type"),

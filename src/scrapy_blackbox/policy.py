@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from typing import Any
 
-from scrapy_blackbox.config import BodyMode, Config, RecordLevel, is_list_of_names
+from scrapy_blackbox.config import BodyMode, Config, RecordLevel, clean_names
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,7 @@ class Policy:
         self._config = config
         self._defaults = Decision(config.record, config.body, config.sample)
         self._has_warned = False
+        self._has_warned_about_redact = False
 
     def decide(self, meta_value: Any = None) -> Decision:
         """The decision for a request, given its ``blackbox`` meta value."""
@@ -89,7 +90,19 @@ class Policy:
                 valid[name] = _OPTION_PARSERS[name](value)
             except (TypeError, ValueError):
                 self._warn(f"{value!r} is not allowed for {name!r}")
+                if name == "redact":
+                    return self._refuse()
         return valid
+
+    def _refuse(self) -> dict[str, Any]:
+        """Save nothing, because it is not known what must be hidden."""
+        if not self._has_warned_about_redact:
+            self._has_warned_about_redact = True
+            logger.error(
+                'Requests with a "redact" value that is not a list of names are not '
+                "recorded, because they could hold a secret."
+            )
+        return {"record": RecordLevel.NONE}
 
     def _warn(self, problem: str) -> None:
         # Once per crawl, because the same mistake is often in every request.
@@ -115,10 +128,8 @@ def _text(value: Any) -> str:
     return value
 
 
-def _names(value: Any) -> tuple[str, ...]:
-    if not is_list_of_names(value):
-        raise TypeError
-    return tuple(value)
+def _names_to_hide(value: Any) -> tuple[str, ...]:
+    return clean_names([value] if isinstance(value, str) else value)
 
 
 _OPTION_PARSERS: dict[Any, Callable[[Any], Any]] = {
@@ -126,8 +137,8 @@ _OPTION_PARSERS: dict[Any, Callable[[Any], Any]] = {
     "body": BodyMode,
     "sample": _share,
     "key": _text,
-    "tags": _names,
+    "tags": clean_names,
     "note": _text,
-    "required": _names,
-    "redact": _names,
+    "required": clean_names,
+    "redact": _names_to_hide,
 }

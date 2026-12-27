@@ -1,15 +1,24 @@
-"""Removes secrets before anything is saved."""
+"""Removes secrets before anything is saved.
+
+A secret is recognised by its name, such as the parameter ``token`` or the header
+``Cookie``. Names are compared without case, and ``-`` equals ``_``.
+"""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from urllib.parse import quote, unquote
+from functools import cache
+from typing import Any
+from urllib.parse import unquote
 
 REDACTED = "[redacted]"
 
+# Brackets are not allowed in this part of a URL.
+REDACTED_CREDENTIALS = "redacted"
+
 SECRET_HEADERS = frozenset(
-    {"authorization", "cookie", "proxy-authorization", "set-cookie", "x-api-key"}
+    {"authorization", "cookie", "proxy_authorization", "set_cookie", "x_api_key"}
 )
 
 SECRET_PARAMS = frozenset(
@@ -26,33 +35,11 @@ SECRET_PARAMS = frozenset(
 )
 
 # "key" is left out, because spiders often use it for harmless values.
-SECRET_META_KEYS = (SECRET_PARAMS - {"key"}) | {
-    "authorization",
-    "cookie",
-    "cookies",
-    "http_pass",
-    "http_user",
-}
+SECRET_META_KEYS = (SECRET_PARAMS - {"key"}) | {"cookies", "http_pass", "http_user"}
 
-# How many levels of URLs inside the parameters of other URLs are checked.
-MAX_NESTED_URLS = 5
-
-
-class _Patterns:
-    """Finds credentials and parameters, up to a character that ends a URL."""
-
-    def __init__(self, end_of_url: str) -> None:
-        self.credentials = re.compile(rf"://[^/?#{end_of_url}]*@")
-        self.parameter = re.compile(
-            rf"(?P<separator>[?&;#])(?P<name>[^=?&;#{end_of_url}]{{1,200}})="
-            rf"(?P<value>[^&#{end_of_url}]*)"
-        )
-
-
-# A string that is a URL ends where the string ends. In other text, a URL also
-# ends at a space, a quote or an angle bracket.
-_WHOLE_URL = _Patterns("")
-_IN_TEXT = _Patterns(r"\s\"'<>")
+# A URL inside a parameter of another URL is percent-encoded once more. Nothing
+# ordinary is encoded this many times.
+MAX_ENCODING_LEVEL = 10
 
 
 class Redactor:
@@ -64,69 +51,164 @@ class Redactor:
         params: Iterable[str] = (),
         meta_keys: Iterable[str] = (),
     ) -> None:
-        self._headers = SECRET_HEADERS | _lowercase(headers)
-        self._params = SECRET_PARAMS | _lowercase(params)
-        self._meta_keys = SECRET_META_KEYS | _lowercase(meta_keys)
+        self._headers = SECRET_HEADERS | _normalize_all(headers)
+        self._params = SECRET_PARAMS | _normalize_all(params)
+        extra_params = self._params - SECRET_PARAMS
+        # Spiders also keep headers and parameters in meta.
+        self._meta_keys = (
+            SECRET_META_KEYS | self._headers | extra_params | _normalize_all(meta_keys)
+        )
 
     def url(self, url: str) -> str:
         """Remove credentials and the values of secret parameters."""
-        return self._clean(url, _WHOLE_URL)
+        return self._clean(url, is_url=True)
 
     def text(self, text: str) -> str:
         """Do the same for every absolute or relative URL inside a text."""
-        return self._clean(text, _IN_TEXT)
+        return self._clean(text, is_url=False)
 
     def form(self, form: str) -> str:
         """Clean a form body, which looks like a query without its "?"."""
         return self.url(f"?{form}")[1:]
 
+    def proxy(self, proxy: str) -> str:
+        """Clean the address of a proxy, which can lack a scheme."""
+        if "://" in proxy or "@" not in proxy:
+            return self.url(proxy)
+        slashes = "//" if proxy.startswith("//") else ""
+        return f"{slashes}{REDACTED_CREDENTIALS}@{proxy.rpartition('@')[2]}"
+
     def headers(self, headers: Mapping[str, list[str]]) -> dict[str, list[str]]:
         return {
             name: [REDACTED] * len(values)
-            if name.lower() in self._headers
+            if normalize_name(name) in self._headers
             else [self.text(value) for value in values]
             for name, values in headers.items()
         }
 
     def spider_args(self, arguments: Mapping[str, str]) -> dict[str, str]:
         return {
-            name: REDACTED if name.lower() in self._params else self.text(value)
+            name: REDACTED if normalize_name(name) in self._params else self.text(value)
             for name, value in arguments.items()
         }
 
-    def meta_keys(self, extra: Iterable[str] = ()) -> frozenset[str]:
-        """The keys of meta and cb_kwargs, in lower case, whose values are secret."""
-        return self._meta_keys | _lowercase(extra)
+    def secret_keys(self, extra: Iterable[str] = ()) -> frozenset[str]:
+        """The normalized names of secret values in meta and cb_kwargs."""
+        return self._meta_keys | _normalize_all(extra)
 
-    def _clean(self, text: str, patterns: _Patterns, depth: int = 0) -> str:
-        def clean_parameter(match: re.Match[str]) -> str:
-            separator, name, value = match.group("separator", "name", "value")
-            if unquote(name).strip().lower() in self._params:
-                value = REDACTED if value else value
-            elif depth < MAX_NESTED_URLS:
-                value = self._clean_value(value, patterns, depth + 1)
-            elif "=" in unquote(value) or "%" in unquote(value):
-                # Too deep to check, so assume the worst.
-                value = REDACTED
-            return f"{separator}{name}={value}"
+    def _clean(self, text: str, is_url: bool) -> str:
+        highest_level = _encoding_level(text)
+        if highest_level > MAX_ENCODING_LEVEL:
+            return REDACTED
+        # A text that starts like a URL can have a secret with a space or quote.
+        is_mostly_url = is_url or _START_OF_URL.match(text) is not None
+        for level in range(highest_level + 1):
+            text = _credentials(level, is_url).sub(
+                rf"\g<start>{REDACTED_CREDENTIALS}\g<at>", text
+            )
+            text = self._clean_parameters(text, *_parameters(level, is_mostly_url))
+        return text
 
-        if "://" in text:
-            text = patterns.credentials.sub("://", text)
-        return patterns.parameter.sub(clean_parameter, text)
+    def _clean_parameters(
+        self, text: str, start: re.Pattern[str], end: re.Pattern[str]
+    ) -> str:
+        parts: list[str] = []
+        copied = 0
+        match = start.search(text)
+        while match:
+            value_start = value_end = match.end()
+            if normalize_name(match["name"]) in self._params:
+                found = end.search(text, value_start)
+                value_end = found.start() if found else len(text)
+            if value_end > value_start:
+                parts += [text[copied:value_start], REDACTED]
+                copied = value_end
+            # Values of other parameters are searched too. They can hold a URL.
+            match = start.search(text, value_end)
+        return "".join([*parts, text[copied:]])
 
-    def _clean_value(self, value: str, patterns: _Patterns, depth: int) -> str:
-        """Clean a parameter value, which can itself be a URL.
 
-        Requests that go through a gateway carry the real URL this way.
-        """
-        value = self._clean(value, patterns, depth)
-        decoded = unquote(value)
-        if decoded == value:
-            return value
-        cleaned = self._clean(decoded, _WHOLE_URL, depth)
-        # Keep the original spelling when there was nothing to remove.
-        return value if cleaned == decoded else quote(cleaned, safe="")
+def normalize_name(name: Any) -> str:
+    """Reduce the spellings of a name to one: ``X-Token``, ``user[x_token]``..."""
+    if isinstance(name, bytes):
+        name = name.decode("latin-1")
+    if not isinstance(name, str):
+        return ""
+    for _ in range(3):
+        name = unquote(name)
+    innermost = [part for part in re.split(r"[\[\]]", name) if part.strip()]
+    return innermost[-1].strip().lower().replace("-", "_") if innermost else ""
 
 
-def _lowercase(names: Iterable[str]) -> frozenset[str]:
-    return frozenset(name.lower() for name in names)
+def _normalize_all(names: Iterable[str]) -> frozenset[str]:
+    return frozenset(map(normalize_name, names))
+
+
+# The patterns below find the parts of a URL without decoding it, so that
+# everything else in the text stays exactly as it was.
+#
+# At level 0 a "?" is written as it is. In a URL that is a parameter of another
+# URL, at level 1, it is "%3F", and one level deeper it is "%253F". The value of
+# a parameter ends at an "&" of its own level or of a lower one. An "&" of a
+# higher level is a character of the value itself.
+
+_START_OF_URL = re.compile(r"\s*(?:[a-z][a-z0-9+.\-]{0,20}:(?:\\*/){2}|[?/&#])", re.I)
+
+_ENCODED_PERCENT = re.compile(r"%((?:25)*)")
+
+
+def _encoding_level(text: str) -> int:
+    if "%" not in text:
+        return 0
+    return max(len(match) // 2 + 1 for match in _ENCODED_PERCENT.findall(text))
+
+
+def _at_level(raw: str, codes: str, level: int) -> str:
+    """Match a character at exactly this level. ``codes`` are its hex codes."""
+    return f"(?:{raw})" if level == 0 else f"(?:%(?:25){{{level - 1}}}(?:{codes}))"
+
+
+def _up_to_level(raw: str, codes: str, level: int) -> str:
+    if level == 0:
+        return f"(?:{raw})"
+    return f"(?:{raw}|%(?:25){{0,{level - 1}}}(?:{codes}))"
+
+
+@cache
+def _parameters(level: int, is_url: bool) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """Patterns for "?name=" and for the end of the value."""
+    # JSON inside a page often writes "&" as "\u0026".
+    separators = r"[?&;#]|\\+u00(?:3f|26|3b|23)"
+    separator_codes = "3F|26|3B|23"
+    equals = r"(?:=|%(?:25)*3D|\\+u003d)"
+    end = _up_to_level(r"[&#]|\\+u00(?:26|23)", "26|23", level)
+    not_in_name = f"{_up_to_level(separators, separator_codes, level)}|{equals}"
+    if not is_url:
+        end = rf"(?:{end}|[\s\"'<>])"
+        not_in_name = rf"{not_in_name}|[\s\"'<>]"
+    start = (
+        f"{_at_level(separators, separator_codes, level)}"
+        f"(?P<name>(?:(?!{not_in_name}).){{1,200}}){equals}"
+    )
+    return re.compile(start, re.I | re.S), re.compile(end, re.I)
+
+
+@cache
+def _credentials(level: int, is_url: bool) -> re.Pattern[str]:
+    """A pattern for "://user:password@"."""
+    colon = r"(?::|%(?:25)*3A)"
+    slashes = _at_level(r"\\*/", "2F", level) + "{2}"
+    end = _up_to_level(r"[/?#]", "2F|3F|23", level)
+    at = _up_to_level("@", "40", level)
+    if is_url:
+        credentials = f"(?:(?!{end}).)*"
+    else:
+        # In a text, "https://a.example,joe@b.example" holds no credentials, and
+        # neither does "https://a.example:80,joe@b.example".
+        user = rf"(?:(?!{end}|{at}|{colon}|[\s\"'<>|,;]).)*"
+        port = r"\d{1,5}(?:[\s\"'<>|,;]|$)"
+        password = rf"(?!{port})(?:(?!{end}|[\s\"<>]).)*"
+        credentials = f"{user}(?:{colon}{password})?"
+    return re.compile(
+        f"(?P<start>{colon}{slashes}){credentials}(?P<at>{at})", re.I | re.S
+    )

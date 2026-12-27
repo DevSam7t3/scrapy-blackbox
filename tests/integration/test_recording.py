@@ -12,9 +12,10 @@ from typing import Any
 import pytest
 from scrapy import Request, Spider
 from scrapy.http import Response
-from scrapy.settings import Settings
+from scrapy.settings import BaseSettings, Settings
 
 from scrapy_blackbox import Addon
+from scrapy_blackbox.middleware import RecorderSpiderMiddleware
 from scrapy_blackbox.store import PageWriter, load_pages
 from tests.conftest import Crawl
 from tests.crawling import SiteSpider
@@ -38,7 +39,8 @@ def test_no_secret_reaches_the_file(
                     "password": secrets[5],
                     "login": secrets[6],
                     "nested": [{"api_key": secrets[7]}],
-                    "blackbox": {"redact": ["login"], "note": secrets[8]},
+                    "headers": {"X-Api-Key": secrets[8]},
+                    "blackbox": {"redact": ["login"]},
                 },
                 cb_kwargs={"access_token": secrets[9]},
             )
@@ -237,7 +239,7 @@ def test_losses_name_what_a_replay_cannot_restore(record: Record) -> None:
     (page,) = load_pages(record(LossySpider))
 
     assert page.losses == [
-        "meta['object']: not saved, because its type is builtins:object",
+        "meta['object']: not saved: its type is builtins:object",
         "cb_kwargs['password']: redacted",
         "url: redacted",
         "request method and body: not saved",
@@ -315,6 +317,43 @@ def test_a_spider_can_enable_and_configure_the_recorder(
 
     (path,) = recordings(tmp_path)
     assert path.is_relative_to(tmp_path / "from-spider")
+
+
+def test_the_command_line_wins_over_the_spider_and_the_project(
+    crawl: Crawl, tmp_path: Path
+) -> None:
+    class ConfiguredSpider(ProductSpider):
+        custom_settings = {"BLACKBOX_RECORD": "full"}  # noqa: RUF012
+
+    project = recorder_settings(tmp_path) | {"BLACKBOX_RECORD": "none"}
+    command_line = BaseSettings(project)
+    command_line.set("BLACKBOX_RECORD", "none", priority="cmdline")
+
+    from_project = crawl(ConfiguredSpider, project)
+    from_command_line = crawl(ConfiguredSpider, command_line)
+
+    assert from_project.stats["blackbox/pages_recorded"] == 1
+    assert from_command_line.stats["blackbox/pages_not_selected"] == 1
+
+
+def test_a_recorder_that_is_listed_by_hand_follows_the_master_switch(
+    crawl: Crawl, tmp_path: Path
+) -> None:
+    settings = {
+        "SPIDER_MIDDLEWARES": {RecorderSpiderMiddleware: 1100},
+        "BLACKBOX_DIR": str(tmp_path),
+    }
+
+    assert crawl(ProductSpider, settings).items()
+    assert recordings(tmp_path) == []
+
+
+def test_unknown_settings_are_logged_when_the_spider_starts(
+    crawl: Crawl, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    crawl(ProductSpider, recorder_settings(tmp_path) | {"BLACKBOX_TYPO": 1})
+
+    assert "Unknown setting BLACKBOX_TYPO" in caplog.text
 
 
 def test_a_disabled_addon_changes_no_settings() -> None:

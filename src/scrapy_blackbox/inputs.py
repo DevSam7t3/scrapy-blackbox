@@ -8,7 +8,6 @@ from scrapy import Request, Spider
 from scrapy.http import Response
 
 from scrapy_blackbox.codec import Encoder, JsonObject
-from scrapy_blackbox.policy import META_KEY
 from scrapy_blackbox.redact import Redactor
 
 # Scrapy's own bookkeeping, which would confuse a later crawl. Not saved.
@@ -23,7 +22,6 @@ INTERNAL_META_KEYS = frozenset(
         "_scheme_proxy",
         "body_file",
         "cached_response",
-        META_KEY,
     }
 )
 
@@ -93,7 +91,7 @@ class InputReader:
         """
         request = response.request
         assert request is not None
-        hidden = self._redactor.meta_keys(secret_keys)
+        hidden = self._redactor.secret_keys(secret_keys)
         saved_meta = {
             key: value
             for key, value in request.meta.items()

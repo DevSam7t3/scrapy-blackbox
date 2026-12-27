@@ -316,6 +316,34 @@ def test_items_with_a_secret_in_a_url_are_the_same(
     assert result.outcome is Outcome.SAME
 
 
+def test_a_value_that_cannot_be_saved_is_never_called_the_same(
+    record: Record, replay_offline: Replay
+) -> None:
+    numbers = iter(range(10))
+
+    class ComplexSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"value": complex(next(numbers), 1)}
+
+    (result,) = replay_offline(ComplexSpider, record(ComplexSpider))
+
+    assert result.outcome is Outcome.UNCERTAIN
+
+
+def test_redaction_settings_can_change_before_a_replay(
+    record: Record, replay_offline: Replay
+) -> None:
+    class UrlSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"next": "/?sid=5"}
+
+    settings = {"BLACKBOX_REDACT_PARAMS": ["sid"]}
+    (result,) = replay_offline(UrlSpider, record(UrlSpider), settings)
+
+    assert result.outcome is Outcome.SAME
+    assert result.items == [{"next": "/?sid=[redacted]"}]
+
+
 def test_a_caught_inline_request_still_cannot_be_replayed(
     record: Record, replay_offline: Replay
 ) -> None:

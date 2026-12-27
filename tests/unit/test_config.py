@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -81,6 +82,12 @@ def test_every_setting_can_be_given_as_text_on_the_command_line() -> None:
         ("BLACKBOX_IGNORE_FIELDS", 5, "a list of names"),
         ("BLACKBOX_EMPTY_IS_FAILURE", "maybe", "True or False"),
         ("BLACKBOX_DIR", " ", "the path of a folder"),
+        ("BLACKBOX_DIR", b"x", "the path of a folder"),
+        ("BLACKBOX_EMPTY_IS_FAILURE", [], "True or False"),
+        ("BLACKBOX_MAX_RUN_MB", 0, "1 or more"),
+        # These look like a list, and would otherwise protect nothing.
+        ("BLACKBOX_REDACT_META", "['login']", "a list of names"),
+        ("BLACKBOX_REDACT_META", ['"login"'], "a list of names"),
     ],
 )
 def test_an_invalid_value_names_the_setting_and_what_is_allowed(
@@ -93,13 +100,34 @@ def test_an_invalid_value_names_the_setting_and_what_is_allowed(
     assert repr(value) in str(error.value)
 
 
-def test_an_invalid_master_switch_is_named() -> None:
+@pytest.mark.parametrize("value", ["maybe", []])
+def test_an_invalid_master_switch_is_named(value: Any) -> None:
     with pytest.raises(ValueError, match="BLACKBOX_ENABLED must be True or False"):
-        is_enabled(Settings({"BLACKBOX_ENABLED": "maybe"}))
+        is_enabled(Settings({"BLACKBOX_ENABLED": value}))
+
+
+@pytest.mark.parametrize(
+    "value", ['["login", "sid"]', " login ,sid", ["login ", "sid"]]
+)
+def test_a_list_can_be_written_in_several_ways(value: Any) -> None:
+    config = Config.from_settings(Settings({"BLACKBOX_REDACT_META": value}))
+
+    assert config.redact_meta == ("login", "sid")
+
+
+def test_the_folder_can_be_in_the_home_folder() -> None:
+    config = Config.from_settings(Settings({"BLACKBOX_DIR": "~/recordings"}))
+
+    assert config.dir == str(Path.home() / "recordings")
 
 
 def test_unknown_settings_are_named(caplog: pytest.LogCaptureFixture) -> None:
-    settings = {"BLACKBOX_RULES": [], "BLACKBOX_RECORD": "full", "OTHER": 1}
+    settings = {
+        "BLACKBOX_RULES": [],
+        "BLACKBOX_RECORD": "full",
+        "BLACKBOX_REPLAY": True,
+        "OTHER": 1,
+    }
 
     with caplog.at_level(logging.WARNING):
         warn_about_unknown_settings(Settings(settings))

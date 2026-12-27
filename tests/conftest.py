@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any, Protocol
 
 import pytest
@@ -12,7 +12,7 @@ from tests.server import Site, running_site
 
 class Crawl(Protocol):
     def __call__(
-        self, spider: type[Spider], settings: dict[str, Any] | None = None
+        self, spider: type[Spider], settings: Mapping[str, Any] | None = None
     ) -> CrawlResult: ...
 
 
@@ -34,7 +34,7 @@ def crawl(crawl_thread: CrawlThread, site: Site) -> Crawl:
     """Crawl the local site with the given spider and settings."""
 
     def run(
-        spider: type[Spider], settings: dict[str, Any] | None = None
+        spider: type[Spider], settings: Mapping[str, Any] | None = None
     ) -> CrawlResult:
         return crawl_thread.crawl(spider, settings, site=site)
 

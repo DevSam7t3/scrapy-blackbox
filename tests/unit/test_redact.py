@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import time
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import pytest
 
-from scrapy_blackbox.redact import SECRET_PARAMS, Redactor
+from scrapy_blackbox.redact import SECRET_PARAMS, Redactor, normalize_name
 
 SECRET = "s3cr3t"
 redactor = Redactor()
@@ -42,37 +42,96 @@ def test_a_url_without_secrets_does_not_change(url: str) -> None:
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
-        (f"http://user:{SECRET}@proxy.example:80", "http://proxy.example:80"),
-        (f"socks5://user:{SECRET}@proxy.example", "socks5://proxy.example"),
-        (f"http://user:{SECRET}@{SECRET}@proxy.example", "http://proxy.example"),
+        (f"http://user:{SECRET}@proxy.example:80", "http://redacted@proxy.example:80"),
+        (f"socks5://user:{SECRET}@proxy.example", "socks5://redacted@proxy.example"),
+        (f"http://u:{SECRET}@{SECRET}@a.example", "http://redacted@a.example"),
+        (f"https://u:pa'{SECRET}@a.example/", "https://redacted@a.example/"),
+        (f"https://{SECRET}@a.example/", "https://redacted@a.example/"),
         (
             f"http://a.example/?api%5Fkey={SECRET}",
             "http://a.example/?api%5Fkey=[redacted]",
         ),
         (
-            f"http://a.example/?token={SECRET}'{SECRET} {SECRET}",
+            f"http://a.example/?token={SECRET}'{SECRET}",
             "http://a.example/?token=[redacted]",
         ),
         (f"/relative?token={SECRET}", "/relative?token=[redacted]"),
+        (
+            f"/?user[password]={SECRET}&token[]={SECRET}",
+            "/?user[password]=[redacted]&token[]=[redacted]",
+        ),
+        (f"/?user%5Bpassword%5D={SECRET}", "/?user%5Bpassword%5D=[redacted]"),
+        (f"/?api-key={SECRET}", "/?api-key=[redacted]"),
+        (f"/?token=a%26{SECRET}&b=1", "/?token=[redacted]&b=1"),
     ],
 )
 def test_credentials_and_unusual_urls(url: str, expected: str) -> None:
     assert redactor.url(url) == expected
+    assert redactor.text(url) == expected
 
 
-@pytest.mark.parametrize("depth", range(8))
-def test_a_url_inside_a_gateway_url_is_cleaned(depth: int) -> None:
-    url = f"https://shop.example/p?id=7&token={SECRET}"
+@pytest.mark.parametrize("depth", range(9))
+@pytest.mark.parametrize("gateway", ["?render=1&url={}&end=1", "fetch/{}?end=1"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        f"https://shop.example/p?q=a+b&token={SECRET}&bytes=%FF",
+        f"https://user:{SECRET}@shop.example/p",
+    ],
+)
+def test_a_url_inside_a_gateway_url_is_cleaned(
+    target: str, gateway: str, depth: int
+) -> None:
+    def wrap(url: str) -> str:
+        for _ in range(depth):
+            url = "https://gateway.example/" + gateway.format(quote(url, safe=""))
+        return url
+
+    cleaned = redactor.url(wrap(target))
+
+    assert SECRET not in cleaned
+    # Everything else, such as the plus sign and the odd byte, stays the same.
     for _ in range(depth):
-        url = f"https://gateway.example/?render=1&url={quote(url, safe='')}"
+        cleaned = unquote(cleaned, errors="surrogateescape")
+        cleaned = cleaned.partition("gateway.example/")[2]
+        cleaned = cleaned.removeprefix("fetch/").removeprefix("?render=1&url=")
+    assert "q=a+b" in cleaned or "redacted@shop.example/p" in cleaned
 
-    assert SECRET not in redactor.url(url)
+
+def test_a_url_that_is_encoded_too_often_is_removed() -> None:
+    assert redactor.text("%" + "25" * 12 + "3Ftoken=") == "[redacted]"
 
 
-def test_an_unencoded_url_inside_a_url_is_cleaned() -> None:
-    url = f"https://gateway.example/?url=https://shop.example/?token={SECRET}"
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"https%3A%2F%2Fa.example%2F%3Ftoken%3D{SECRET}",
+        f"https://gateway.example/?url=https://shop.example/?token={SECRET}",
+        f"/?a=1\\u0026token={SECRET}",
+        f"https:\\/\\/u:{SECRET}@a.example\\/",
+        f"/?password=my {SECRET}",
+    ],
+)
+def test_a_url_in_another_form_is_cleaned(text: str) -> None:
+    assert SECRET not in redactor.text(text)
 
-    assert SECRET not in redactor.url(url)
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://a.example|joe@b.example",
+        "https://a.example,joe@b.example",
+        "https://a.example:80,joe@b.example",
+        "Shop https://a.example;mail:joe@b.example",
+        "['https://a.example:80','joe@b.example']",
+        "See https://a.example: joe@b.example",
+        "https://a.example/@joe",
+        "50% off; code=A1 & more = better?",
+        "key=value",
+    ],
+)
+def test_ordinary_text_does_not_change(text: str) -> None:
+    assert redactor.text(text) == text
 
 
 def test_urls_inside_a_text_are_cleaned() -> None:
@@ -82,9 +141,49 @@ def test_urls_inside_a_text_are_cleaned() -> None:
     )
 
     assert redactor.text(text) == (
-        'Failed <a href="https://a.example/?key=[redacted]&amp;b=1">, '
+        'Failed <a href="https://redacted@a.example/?key=[redacted]&amp;b=1">, '
         "then '/next?b=1&amp;token=[redacted]' at 10:30"
     )
+
+
+@pytest.mark.parametrize(
+    "proxy", ["u:{}@a.example:80", "//u:{}@a.example:80", "http://u:{}@a.example:80"]
+)
+def test_the_password_of_a_proxy_is_removed(proxy: str) -> None:
+    cleaned = redactor.proxy(proxy.format(SECRET))
+
+    assert SECRET not in cleaned
+    assert cleaned.endswith("redacted@a.example:80")
+
+
+@pytest.mark.parametrize("proxy", ["a.example:80", "http://a.example:80", ""])
+def test_a_proxy_without_a_password_does_not_change(proxy: str) -> None:
+    assert redactor.proxy(proxy) == proxy
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Authorization",
+        "Cookie",
+        "Proxy-Authorization",
+        "Set-Cookie",
+        "X-Api-Key",
+        "cookies",
+        "http_pass",
+        "http_user",
+        "password",
+        "token",
+    ],
+)
+def test_secret_names_in_meta(name: str) -> None:
+    assert normalize_name(name) in redactor.secret_keys()
+    assert normalize_name(name.encode()) in redactor.secret_keys()
+
+
+def test_harmless_names_in_meta() -> None:
+    assert normalize_name("key") not in redactor.secret_keys()
+    assert normalize_name(5) not in redactor.secret_keys()
 
 
 def test_forms_headers_and_spider_arguments() -> None:
@@ -118,7 +217,7 @@ def test_extra_names_add_to_the_defaults() -> None:
         "x-sid": ["[redacted]"],
         "Cookie": ["[redacted]"],
     }
-    assert {"login", "extra", "token"} <= custom.meta_keys(["Extra"])
+    assert {"login", "extra", "token", "sid", "x_sid"} <= custom.secret_keys(["Extra"])
 
 
 @pytest.mark.parametrize(
