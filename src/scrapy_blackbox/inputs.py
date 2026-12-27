@@ -8,6 +8,7 @@ from scrapy import Request, Spider
 from scrapy.http import Response
 
 from scrapy_blackbox.codec import Encoder, JsonObject
+from scrapy_blackbox.policy import META_KEY
 from scrapy_blackbox.redact import Redactor
 
 # Scrapy's own bookkeeping, which would confuse a later crawl. Not saved.
@@ -32,6 +33,7 @@ DOWNLOAD_META_KEYS = frozenset(
         "allow_offsite",
         "autothrottle_dont_adjust_delay",
         "bindaddress",
+        META_KEY,
         "delay",
         "delayed",
         "depth",

@@ -41,6 +41,8 @@ SECRET_META_KEYS = (SECRET_PARAMS - {"key"}) | {"cookies", "http_pass", "http_us
 # ordinary is encoded this many times.
 MAX_ENCODING_LEVEL = 10
 
+MAX_NAME_LENGTH = 200
+
 
 class Redactor:
     """Knows the names of secrets. Extra names add to the defaults."""
@@ -81,14 +83,14 @@ class Redactor:
     def headers(self, headers: Mapping[str, list[str]]) -> dict[str, list[str]]:
         return {
             name: [REDACTED] * len(values)
-            if normalize_name(name) in self._headers
+            if is_secret_name(name, self._headers)
             else [self.text(value) for value in values]
             for name, values in headers.items()
         }
 
     def spider_args(self, arguments: Mapping[str, str]) -> dict[str, str]:
         return {
-            name: REDACTED if normalize_name(name) in self._params else self.text(value)
+            name: REDACTED if is_secret_name(name, self._params) else self.text(value)
             for name, value in arguments.items()
         }
 
@@ -97,16 +99,18 @@ class Redactor:
         return self._meta_keys | _normalize_all(extra)
 
     def _clean(self, text: str, is_url: bool) -> str:
+        if not _HINT_OF_SECRET.search(text):
+            return text
         highest_level = _encoding_level(text)
         if highest_level > MAX_ENCODING_LEVEL:
             return REDACTED
-        # A text that starts like a URL can have a secret with a space or quote.
-        is_mostly_url = is_url or _START_OF_URL.match(text) is not None
+        # If the whole text is one URL, a quote does not end it.
+        is_one_url = is_url or _ONE_URL.fullmatch(text) is not None
         for level in range(highest_level + 1):
             text = _credentials(level, is_url).sub(
                 rf"\g<start>{REDACTED_CREDENTIALS}\g<at>", text
             )
-            text = self._clean_parameters(text, *_parameters(level, is_mostly_url))
+            text = self._clean_parameters(text, *_parameters(level, is_one_url))
         return text
 
     def _clean_parameters(
@@ -117,7 +121,7 @@ class Redactor:
         match = start.search(text)
         while match:
             value_start = value_end = match.end()
-            if normalize_name(match["name"]) in self._params:
+            if is_secret_name(match["name"], self._params):
                 found = end.search(text, value_start)
                 value_end = found.start() if found else len(text)
             if value_end > value_start:
@@ -128,16 +132,23 @@ class Redactor:
         return "".join([*parts, text[copied:]])
 
 
-def normalize_name(name: Any) -> str:
-    """Reduce the spellings of a name to one: ``X-Token``, ``user[x_token]``..."""
+def is_secret_name(name: Any, secret_names: frozenset[str]) -> bool:
+    """Whether a name, or a part of one such as ``user[password]``, is secret."""
     if isinstance(name, bytes):
         name = name.decode("latin-1")
-    if not isinstance(name, str):
-        return ""
-    for _ in range(3):
-        name = unquote(name)
-    innermost = [part for part in re.split(r"[\[\]]", name) if part.strip()]
-    return innermost[-1].strip().lower().replace("-", "_") if innermost else ""
+    if not isinstance(name, str) or len(name) > MAX_NAME_LENGTH:
+        return False
+    decoded = unquote(name)
+    while decoded != name:
+        name, decoded = decoded, unquote(decoded)
+    return any(
+        normalize_name(part) in secret_names for part in re.split(r"[\[\]]", name)
+    )
+
+
+def normalize_name(name: str) -> str:
+    """Reduce the spellings of a name to one. In a URL, a "+" means a space."""
+    return name.replace("+", " ").strip().lower().replace("-", "_")
 
 
 def _normalize_all(names: Iterable[str]) -> frozenset[str]:
@@ -152,7 +163,9 @@ def _normalize_all(names: Iterable[str]) -> frozenset[str]:
 # a parameter ends at an "&" of its own level or of a lower one. An "&" of a
 # higher level is a character of the value itself.
 
-_START_OF_URL = re.compile(r"\s*(?:[a-z][a-z0-9+.\-]{0,20}:(?:\\*/){2}|[?/&#])", re.I)
+_HINT_OF_SECRET = re.compile(r"[?&;#@%]|\\u00")
+
+_ONE_URL = re.compile(r"(?:[a-z][a-z0-9+.\-]{0,20}:(?:\\*/){2}|[?/])\S*", re.I)
 
 _ENCODED_PERCENT = re.compile(r"%((?:25)*)")
 
@@ -178,17 +191,19 @@ def _up_to_level(raw: str, codes: str, level: int) -> str:
 def _parameters(level: int, is_url: bool) -> tuple[re.Pattern[str], re.Pattern[str]]:
     """Patterns for "?name=" and for the end of the value."""
     # JSON inside a page often writes "&" as "\u0026".
-    separators = r"[?&;#]|\\+u00(?:3f|26|3b|23)"
+    separators = r"[?&;#]|\\u00(?:3f|26|3b|23)"
     separator_codes = "3F|26|3B|23"
-    equals = r"(?:=|%(?:25)*3D|\\+u003d)"
-    end = _up_to_level(r"[&#]|\\+u00(?:26|23)", "26|23", level)
+    equals = r"(?:=|%(?:25)*3D|\\u003d)"
+    end = _up_to_level(r"[&#]|\\u00(?:26|23)", "26|23", level)
     not_in_name = f"{_up_to_level(separators, separator_codes, level)}|{equals}"
     if not is_url:
-        end = rf"(?:{end}|[\s\"'<>])"
+        # An apostrophe can be part of a value. It only ends one if the next
+        # character shows that it is a closing quote.
+        end = rf"(?:{end}|[\s\"<>]|'(?=[\s\"<>,;)\]}}]|$))"
         not_in_name = rf"{not_in_name}|[\s\"'<>]"
     start = (
         f"{_at_level(separators, separator_codes, level)}"
-        f"(?P<name>(?:(?!{not_in_name}).){{1,200}}){equals}"
+        f"(?P<name>(?:(?!{not_in_name}).){{1,{MAX_NAME_LENGTH}}}){equals}"
     )
     return re.compile(start, re.I | re.S), re.compile(end, re.I)
 
@@ -199,16 +214,19 @@ def _credentials(level: int, is_url: bool) -> re.Pattern[str]:
     colon = r"(?::|%(?:25)*3A)"
     slashes = _at_level(r"\\*/", "2F", level) + "{2}"
     end = _up_to_level(r"[/?#]", "2F|3F|23", level)
-    at = _up_to_level("@", "40", level)
+    # Python's quote() keeps "/" but encodes "@", so the levels can differ.
+    at = r"(?:@|%(?:25)*40)"
     if is_url:
         credentials = f"(?:(?!{end}).)*"
     else:
         # In a text, "https://a.example,joe@b.example" holds no credentials, and
         # neither does "https://a.example:80,joe@b.example".
-        user = rf"(?:(?!{end}|{at}|{colon}|[\s\"'<>|,;]).)*"
-        port = r"\d{1,5}(?:[\s\"'<>|,;]|$)"
-        password = rf"(?!{port})(?:(?!{end}|[\s\"<>]).)*"
-        credentials = f"{user}(?:{colon}{password})?"
+        host = r"(?:localhost|[\w\-]+(?:\.[\w\-]+)+)"
+        not_a_host = rf"(?!{host}(?:{colon}\d{{1,5}})?(?:[\s\"'<>|,;]|$))"
+        user = rf"(?:(?!{end}|{at}|{colon}|[\s\"<>]).)*"
+        password = rf"(?:(?!{end}|[\s\"<>]).)*"
+        only_user = rf"(?:(?!{end}|{at}|{colon}|[\s\"'<>|,;]).)*"
+        credentials = f"{not_a_host}(?:{user}{colon}{password}|{only_user})"
     return re.compile(
         f"(?P<start>{colon}{slashes}){credentials}(?P<at>{at})", re.I | re.S
     )

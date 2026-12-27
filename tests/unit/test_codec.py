@@ -8,8 +8,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
 from enum import Enum, StrEnum
+from functools import cached_property
 from time import perf_counter
-from typing import Any
+from typing import Any, Generic, TypeVar
 from zoneinfo import ZoneInfo
 
 import attrs
@@ -28,6 +29,8 @@ from scrapy_blackbox.codec import (
     is_empty,
 )
 from scrapy_blackbox.redact import Redactor
+
+T = TypeVar("T")
 
 encoder = Encoder(Redactor())
 
@@ -87,6 +90,35 @@ class ItemWithSlug:
 class LinkedItem:
     name: str
     related: list[LinkedItem] = field(default_factory=list)
+
+
+@dataclass
+class ItemWithCache:
+    name: str
+
+    @cached_property
+    def upper(self) -> str:
+        return self.name.upper()
+
+
+@dataclass
+class GenericItem(Generic[T]):
+    value: T
+
+
+class Hidden:
+    __slots__ = ("__hidden",)
+
+    def hide(self) -> None:
+        self.__hidden = "state"
+
+
+@dataclass
+class SlotItem(Hidden):
+    name: str
+
+    def __post_init__(self) -> None:
+        self.hide()
 
 
 class Color(StrEnum):
@@ -201,6 +233,7 @@ def deep_list(depth: int) -> list[Any]:
         (b"a" * (MAX_FIELD_SIZE + 1), "too large"),
         (list(range(MAX_FIELD_SIZE)), "too large"),
         (["a" * 1000] * 300, "too large"),
+        ([Decimal("1" * 100_000)] * 3, "too large"),
         (10**5000, "the number is too long"),
         (datetime(2026, 1, 1, tzinfo=BrokenZone()), "raised RuntimeError"),
     ],
@@ -212,6 +245,7 @@ def deep_list(depth: int) -> list[Any]:
         "long bytes",
         "long list",
         "many texts",
+        "long decimals",
         "long number",
         "failing type",
     ],
@@ -311,6 +345,9 @@ def test_equal_sets_have_the_same_encoding() -> None:
         {"user[password]": "s3cr3t"},
         {"proxy": "u:s3cr3t@proxy.example:80"},
         {"proxies": {"http": b"//u:s3cr3t@proxy.example"}},
+        {"http_proxy": "u:s3cr3t@proxy.example"},
+        {"headers": [["Authorization", "s3cr3t"]]},
+        ("token", "s3cr3t"),
         {"raw": b"/?token=s3cr3t"},
     ],
     ids=repr,
@@ -323,6 +360,55 @@ def test_no_form_of_a_secret_is_saved(value: Any) -> None:
     assert "s3cr3t" not in repr(decode_fields(encoded.data))
     assert "s3cr3t" not in json.dumps(encoded.data)
     assert encoded.losses
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ["token", "ring"],
+        {"token", "ring"},
+        # Only the proxy itself is treated as an address with credentials.
+        {"proxy": "a.example:80", "contact": "joe@a.example"},
+    ],
+    ids=repr,
+)
+def test_ordinary_values_are_not_mistaken_for_secrets(value: Any) -> None:
+    encoded = encoder.fields({"field": value}, Redactor().secret_keys())
+
+    assert decode_fields(encoded.data) == {"field": value}
+    assert encoded.losses == {}
+
+
+def test_a_long_text_can_be_decoded() -> None:
+    assert isinstance(restore("a" * (MAX_FIELD_SIZE + 1)), NotSaved)
+
+
+def test_pydantic_items_remember_which_fields_were_set() -> None:
+    restored = restore(PydanticItem(name="Relay"))
+
+    assert restored.model_dump(exclude_unset=True) == {"name": "Relay"}
+
+
+def test_values_that_python_calculates_again_are_not_reported() -> None:
+    item = ItemWithCache("Relay")
+    assert item.upper == "RELAY"
+
+    assert encoder.fields({"field": item}).losses == {}
+    assert encoder.fields({"field": GenericItem[int](1)}).losses == {}
+
+
+def test_a_private_slot_is_reported() -> None:
+    assert "field" in encoder.fields({"field": SlotItem("Relay")}).losses
+
+
+def test_a_field_name_that_cannot_be_read_does_not_lose_the_others() -> None:
+    class BrokenName:
+        def __str__(self) -> str:
+            raise RuntimeError
+
+    encoded = encoder.fields({BrokenName(): 1, "price": 2})
+
+    assert encoded.data == {"unreadable name": 1, "price": 2}
 
 
 @pytest.mark.parametrize("value", [None, "", b""])

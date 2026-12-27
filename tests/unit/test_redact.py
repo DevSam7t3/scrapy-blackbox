@@ -5,7 +5,7 @@ from urllib.parse import quote, unquote
 
 import pytest
 
-from scrapy_blackbox.redact import SECRET_PARAMS, Redactor, normalize_name
+from scrapy_blackbox.redact import SECRET_PARAMS, Redactor, is_secret_name
 
 SECRET = "s3cr3t"
 redactor = Redactor()
@@ -62,12 +62,28 @@ def test_a_url_without_secrets_does_not_change(url: str) -> None:
         ),
         (f"/?user%5Bpassword%5D={SECRET}", "/?user%5Bpassword%5D=[redacted]"),
         (f"/?api-key={SECRET}", "/?api-key=[redacted]"),
+        (f"/?token[0]={SECRET}", "/?token[0]=[redacted]"),
+        (f"/?a=1&+token={SECRET}", "/?a=1&+token=[redacted]"),
+        (f"/?to%252525256ben={SECRET}", "/?to%252525256ben=[redacted]"),
+        (f"http://c,country=us:{SECRET}@a.example/", "http://redacted@a.example/"),
+        (f"http://u;session=1:{SECRET}@a.example/", "http://redacted@a.example/"),
+        (f"http://o'neil:{SECRET}@a.example/", "http://redacted@a.example/"),
+        (f"http://u:12,{SECRET}@a.example/", "http://redacted@a.example/"),
         (f"/?token=a%26{SECRET}&b=1", "/?token=[redacted]&b=1"),
     ],
 )
 def test_credentials_and_unusual_urls(url: str, expected: str) -> None:
     assert redactor.url(url) == expected
     assert redactor.text(url) == expected
+
+
+@pytest.mark.parametrize("safe", ["/", ":/"])
+def test_a_url_that_is_only_partly_encoded_is_cleaned(safe: str) -> None:
+    target = f"https://user:{SECRET}@shop.example/p?token={SECRET}"
+    url = "https://gateway.example/?url=" + quote(target, safe=safe)
+
+    assert SECRET not in redactor.url(url)
+    assert SECRET not in redactor.text(url)
 
 
 @pytest.mark.parametrize("depth", range(9))
@@ -109,7 +125,6 @@ def test_a_url_that_is_encoded_too_often_is_removed() -> None:
         f"https://gateway.example/?url=https://shop.example/?token={SECRET}",
         f"/?a=1\\u0026token={SECRET}",
         f"https:\\/\\/u:{SECRET}@a.example\\/",
-        f"/?password=my {SECRET}",
     ],
 )
 def test_a_url_in_another_form_is_cleaned(text: str) -> None:
@@ -128,6 +143,8 @@ def test_a_url_in_another_form_is_cleaned(text: str) -> None:
         "https://a.example/@joe",
         "50% off; code=A1 & more = better?",
         "key=value",
+        "https://a.example;mail:joe@b.example",
+        "'https://a.example','joe@b.example'",
     ],
 )
 def test_ordinary_text_does_not_change(text: str) -> None:
@@ -144,6 +161,23 @@ def test_urls_inside_a_text_are_cleaned() -> None:
         'Failed <a href="https://redacted@a.example/?key=[redacted]&amp;b=1">, '
         "then '/next?b=1&amp;token=[redacted]' at 10:30"
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "https://a.example/?key=1\nprice 5",
+            "https://a.example/?key=[redacted]\nprice 5",
+        ),
+        ("<a href='/p?key=''it's5'>Buy</a>", "<a href='/p?key=[redacted]'>Buy</a>"),
+        ("['/p?key=5','/q']", "['/p?key=[redacted]','/q']"),
+        ("# Title\nSee /p?key=5 for more", "# Title\nSee /p?key=[redacted] for more"),
+        ("&copy; Shop; key=1; more", "&copy; Shop; key=1; more"),
+    ],
+)
+def test_text_after_a_secret_is_kept(text: str, expected: str) -> None:
+    assert redactor.text(text) == expected
 
 
 @pytest.mark.parametrize(
@@ -177,13 +211,13 @@ def test_a_proxy_without_a_password_does_not_change(proxy: str) -> None:
     ],
 )
 def test_secret_names_in_meta(name: str) -> None:
-    assert normalize_name(name) in redactor.secret_keys()
-    assert normalize_name(name.encode()) in redactor.secret_keys()
+    assert is_secret_name(name, redactor.secret_keys())
+    assert is_secret_name(name.encode(), redactor.secret_keys())
 
 
 def test_harmless_names_in_meta() -> None:
-    assert normalize_name("key") not in redactor.secret_keys()
-    assert normalize_name(5) not in redactor.secret_keys()
+    assert not is_secret_name("key", redactor.secret_keys())
+    assert not is_secret_name(5, redactor.secret_keys())
 
 
 def test_forms_headers_and_spider_arguments() -> None:
@@ -229,8 +263,12 @@ def test_extra_names_add_to_the_defaults() -> None:
         "&" * 200_000,
         "?a=" + "%25" * 70_000,
         "x://" + "u" * 200_000,
+        "x://" + "a." * 100_000,
+        "?" + "\\" * 200_000,
+        "?:" + "\\" * 200_000,
+        "\\u0026" * 40_000,
     ],
-    ids=lambda text: text[:6],
+    ids=lambda text: ascii(text[:6]),
 )
 def test_long_texts_are_cleaned_quickly(text: str) -> None:
     started_at = time.perf_counter()

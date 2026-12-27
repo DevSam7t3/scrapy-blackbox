@@ -223,13 +223,35 @@ def test_a_page_that_cannot_be_saved_does_not_stay_in_memory(
     assert alive == []
 
 
+def test_scrapy_internals_and_download_options_are_no_loss(record: Record) -> None:
+    class OptionsSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request(
+                self.site.url("/product"),
+                meta={
+                    "_auth_proxy": "u:secret@proxy.example",
+                    "cached_response": object(),
+                    "referrer_policy": object(),
+                    "blackbox": {"redact": ("login", "session")},
+                },
+            )
+
+        def parse(self, response: Response) -> None:
+            pass
+
+    (page,) = load_pages(record(OptionsSpider))
+
+    assert page.losses == []
+    assert not {"_auth_proxy", "cached_response"} & page.meta.keys()
+
+
 def test_losses_name_what_a_replay_cannot_restore(record: Record) -> None:
     class LossySpider(SiteSpider):
         async def start(self) -> AsyncIterator[Any]:
             yield Request(
                 self.site.url("/product?token=secret"),
-                method="POST",
-                meta={"proxy": None, "day": date(2026, 12, 27), "object": object()},
+                body="form=1",
+                meta={"day": date(2026, 12, 27), "object": object()},
                 cb_kwargs={"password": "secret"},
             )
 

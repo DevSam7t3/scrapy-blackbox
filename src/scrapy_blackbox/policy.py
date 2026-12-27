@@ -8,7 +8,13 @@ from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from typing import Any
 
-from scrapy_blackbox.config import BodyMode, Config, RecordLevel, clean_names
+from scrapy_blackbox.config import (
+    BodyMode,
+    Config,
+    RecordLevel,
+    clean_names,
+    clean_names_to_hide,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +135,7 @@ def _text(value: Any) -> str:
 
 
 def _names_to_hide(value: Any) -> tuple[str, ...]:
-    return clean_names([value] if isinstance(value, str) else value)
+    return clean_names_to_hide([value] if isinstance(value, str) else value)
 
 
 _OPTION_PARSERS: dict[Any, Callable[[Any], Any]] = {

@@ -8,19 +8,21 @@ imports a module and never calls the constructor of an item class.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from base64 import b64decode, b64encode
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, is_dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from functools import cached_property
 from hashlib import sha256
 from typing import Any
 
 from itemadapter import ItemAdapter
 from scrapy.item import Item
 
-from scrapy_blackbox.redact import REDACTED, Redactor, normalize_name
+from scrapy_blackbox.redact import REDACTED, Redactor, is_secret_name
 
 JsonObject = dict[str, Any]
 
@@ -69,7 +71,7 @@ class Encoder:
         for original_name, value in fields.items():
             encoding = _Encoding(self._redactor, secret_keys)
             encoded = encoding.encode_whole_field(original_name, value)
-            name = self._redactor.text(str(original_name))
+            name = encoding.name_text(original_name)
             if name != original_name:
                 encoding.losses.append("the name was changed")
             while name in data:
@@ -114,6 +116,12 @@ class _Encoding:
         self._is_in_proxy = False
         self.losses: list[str] = []
 
+    def name_text(self, name: Any) -> str:
+        try:
+            return self._redactor.text(str(name))
+        except Exception:
+            return "unreadable name"
+
     def main_loss(self) -> str:
         """The first value that was not saved, or else the first loss."""
         not_saved = (loss for loss in self.losses if loss.startswith(NOT_SAVED))
@@ -130,11 +138,12 @@ class _Encoding:
             return self._lost(f"reading it raised {type(error).__name__}")
 
     def _named_value(self, name: Any, value: Any, parents: tuple[int, ...]) -> Any:
-        normalized_name = normalize_name(name)
-        if normalized_name in self._secret_keys:
+        if is_secret_name(name, self._secret_keys):
             return self._secret(value)
         was_in_proxy = self._is_in_proxy
-        self._is_in_proxy = was_in_proxy or normalized_name in ("proxy", "proxies")
+        # Such as "proxy", "http_proxy" or "proxies".
+        is_proxy = type(name) is str and re.search("prox(y|ies)", name, re.I)
+        self._is_in_proxy = was_in_proxy or bool(is_proxy)
         encoded = self._encode(value, parents)
         self._is_in_proxy = was_in_proxy
         return encoded
@@ -202,7 +211,9 @@ class _Encoding:
         zone = getattr(value, "tzinfo", None)
         if zone is not None and type(zone) is not timezone:
             self.losses.append("time zone saved as an offset")
-        return _tag(type(value).__name__, _TO_TEXT[type(value)](value))
+        content = _TO_TEXT[type(value)](value)
+        self._spend(len(content))
+        return _tag(type(value).__name__, content)
 
     def _container(self, value: Any, parents: tuple[int, ...]) -> Any:
         if type(value) is dict:
@@ -210,7 +221,7 @@ class _Encoding:
         if type(value) is list:
             return self._elements(value, parents)
         if type(value) is tuple:
-            return _tag("tuple", self._elements(value, parents))
+            return _tag("tuple", self._pair_or_elements(value, parents))
         if type(value) in (set, frozenset):
             # Sets have no order, so give equal sets the same encoding.
             elements = sorted(self._elements(value, parents), key=json.dumps)
@@ -226,11 +237,26 @@ class _Encoding:
         return self._lost(f"its type is {_class_path(type(value))}")
 
     def _elements(self, values: Iterable[Any], parents: tuple[int, ...]) -> list[Any]:
-        values = list(values)
-        if len(values) == 2 and normalize_name(values[0]) in self._secret_keys:
-            # A header or parameter written as a pair.
+        return [
+            self._pair_or_elements(element, (*parents, id(element)))
+            if type(element) is list
+            and len(element) == 2
+            and is_secret_name(element[0], self._secret_keys)
+            else self._encode(element, parents)
+            for element in values
+        ]
+
+    def _pair_or_elements(
+        self, values: list[Any] | tuple[Any, ...], parents: tuple[int, ...]
+    ) -> list[Any]:
+        """Encode a sequence that can be a header or parameter: (name, value).
+
+        A list counts as a pair only inside another sequence, because a list of
+        two ordinary words is common.
+        """
+        if len(values) == 2 and is_secret_name(values[0], self._secret_keys):
             return [self._encode(values[0], parents), self._secret(values[1])]
-        return [self._encode(element, parents) for element in values]
+        return self._elements(values, parents)
 
     def _dict(self, value: dict[Any, Any], parents: tuple[int, ...]) -> Any:
         pairs = [
@@ -255,7 +281,10 @@ class _Encoding:
             return fields
         if _has_other_state(item, fields.keys()):
             self.losses.append(f"{path} has attributes that are not fields")
-        return _tag("item", fields) | {"class": path}
+        encoded = _tag("item", fields) | {"class": path}
+        if "__pydantic_fields__" in type(item).__dict__:
+            encoded["set"] = sorted(item.__pydantic_fields_set__)
+        return encoded
 
     def _lost(self, reason: str) -> JsonObject:
         self.losses.append(f"{NOT_SAVED}: {reason}")
@@ -279,7 +308,9 @@ def decode(data: Any) -> Any:
         return decode_fields(data)
     tag, value = data[TYPE], data.get(VALUE)
     if tag == "item":
-        return _build_item(str(data["class"]), decode_fields(data[VALUE]))
+        return _build_item(
+            str(data["class"]), decode_fields(data[VALUE]), data.get("set", ())
+        )
     if tag in _FROM_VALUE:
         return _FROM_VALUE[tag](value)
     raise ValueError(f"unknown type tag {tag!r}")
@@ -373,19 +404,42 @@ def _has_other_state(item: Any, field_names: Iterable[str]) -> bool:
     names = set(getattr(item, "__dict__", {}))
     for ancestor in type(item).__mro__:
         slots = ancestor.__dict__.get("__slots__", ())
-        slots = (slots,) if isinstance(slots, str) else slots
-        names |= {slot for slot in slots if hasattr(item, slot)}
+        for slot in (slots,) if isinstance(slots, str) else slots:
+            is_private = slot.startswith("__") and not slot.endswith("__")
+            prefix = f"_{ancestor.__name__.lstrip('_')}" if is_private else ""
+            if hasattr(item, prefix + slot):
+                names.add(prefix + slot)
+        # Python calculates these again when they are needed.
+        names -= {
+            name
+            for name, attribute in ancestor.__dict__.items()
+            if isinstance(attribute, cached_property)
+        }
     # pydantic keeps private attributes and extra fields here, if there are any.
     names -= {
         name
         for name in ("__pydantic_extra__", "__pydantic_private__")
         if not getattr(item, name, None)
     }
-    known = {"_values", "__dict__", "__weakref__", "__pydantic_fields_set__"}
-    return bool(names - set(field_names) - known)
+    return bool(names - set(field_names) - _BOOKKEEPING_ATTRIBUTES)
 
 
-def _build_item(path: str, fields: dict[str, Any]) -> Any:
+# Attributes that Python and the item libraries manage by themselves.
+_BOOKKEEPING_ATTRIBUTES = frozenset(
+    {
+        "__dict__",
+        "__orig_class__",
+        "__pydantic_fields_set__",
+        "__weakref__",
+        "_attrs_cached_hash",
+        "_values",
+    }
+)
+
+
+def _build_item(
+    path: str, fields: dict[str, Any], names_set: Iterable[str] = ()
+) -> Any:
     """Build an item without calling its constructor.
 
     The values already went through the constructor when the spider made the
@@ -401,7 +455,7 @@ def _build_item(path: str, fields: dict[str, Any]) -> Any:
             Item.__setitem__(item, name, value)
         return item
     if "__pydantic_fields__" in item_class.__dict__:
-        object.__setattr__(item, "__pydantic_fields_set__", set(fields))
+        object.__setattr__(item, "__pydantic_fields_set__", set(names_set))
         object.__setattr__(item, "__pydantic_extra__", None)
         object.__setattr__(item, "__pydantic_private__", None)
     for name, value in fields.items():

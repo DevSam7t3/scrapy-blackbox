@@ -162,6 +162,10 @@ def _boolean(settings: BaseSettings, name: str) -> bool:
         raise ValueError("True or False") from None
 
 
+def _names_to_hide(settings: BaseSettings, name: str) -> tuple[str, ...]:
+    return clean_names_to_hide(_names(settings, name))
+
+
 def _names(settings: BaseSettings, name: str) -> tuple[str, ...]:
     value = settings.get(name)
     try:
@@ -196,14 +200,24 @@ def _folder(settings: BaseSettings, name: str) -> str:
 def clean_names(value: Any) -> tuple[str, ...]:
     """Check a list of names, and remove the spaces around them.
 
-    Raises ``TypeError`` or ``ValueError`` for anything else. A misspelled list,
-    such as the text '["token"]', must not silently protect nothing.
+    Raises ``TypeError`` or ``ValueError`` for anything else.
     """
     if not isinstance(value, (list, tuple, set, frozenset)):
         raise TypeError
     names = tuple(name.strip() if isinstance(name, str) else "" for name in value)
-    if any(not name or set(name) & set("[]{}\"'") for name in names):
+    if not all(names):
         raise ValueError
+    return names
+
+
+def clean_names_to_hide(value: Any) -> tuple[str, ...]:
+    """Also refuse a badly written list, such as the text "['token']".
+
+    It would otherwise be taken for one odd name, and protect nothing.
+    """
+    names = clean_names(value)
+    if any(set(name) & set("[]{}\"'") for name in names):
+        raise ValueError("a list of names")
     return names
 
 
@@ -221,7 +235,7 @@ _PARSERS: dict[str, Parser] = {
     "max_run_mb": _whole_number(1),
     "buffer_mb": _whole_number(1),
     "content_types": _names,
-    "redact_headers": _names,
-    "redact_params": _names,
-    "redact_meta": _names,
+    "redact_headers": _names_to_hide,
+    "redact_params": _names_to_hide,
+    "redact_meta": _names_to_hide,
 }
