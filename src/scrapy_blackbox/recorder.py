@@ -7,10 +7,10 @@ import json
 import logging
 import traceback
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial, wraps
 from inspect import signature
-from pathlib import Path
 from threading import Thread
 from time import monotonic
 from typing import Any, ParamSpec, Self, TypeVar
@@ -25,14 +25,19 @@ from scrapy.exceptions import CloseSpider, IgnoreRequest, NotConfigured
 from scrapy.http import BodyFileResponse, Response, TextResponse
 from scrapy.http.request import NO_CALLBACK
 from scrapy.spidermiddlewares.httperror import HttpError
+from scrapy.spiders import CrawlSpider
 from scrapy.utils.asyncio import is_asyncio_available
-from scrapy.utils.project import data_path
 from twisted.internet.defer import Deferred
 from twisted.python.failure import Failure
 
 from scrapy_blackbox.buffer import BodyBuffer
 from scrapy_blackbox.codec import Encoder
-from scrapy_blackbox.config import Config, RecordLevel, is_enabled
+from scrapy_blackbox.config import (
+    Config,
+    RecordLevel,
+    is_enabled,
+    recordings_folder,
+)
 from scrapy_blackbox.fields import FieldStats, is_empty_value
 from scrapy_blackbox.inputs import InputReader, callback_name
 from scrapy_blackbox.journal import Journal
@@ -176,7 +181,7 @@ class Recorder:
         now = datetime.now(UTC)
         run_id = f"{now:%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
         try:
-            folder = Path(data_path(self._config.dir)) / folder_name(spider.name)
+            folder = recordings_folder(self._config) / folder_name(spider.name)
             path = folder / f"{run_id}.db"
             self._writer = RunWriter(path, self._buffer_size)
             self._journal = Journal(self._writer, self._redactor, self._count)
@@ -532,7 +537,7 @@ class Recorder:
             decision=self._policy.decide(request.meta.get(META_KEY)),
             url=self._redactor.url(request.url),
             method=request.method,
-            callback=callback_name(request.callback),
+            callback=self._callback_name(request),
             errback=None if errback is None else callback_name(errback),
             kind=kind,
             attempt=attempt,
@@ -582,6 +587,17 @@ class Recorder:
         if requests is None:
             return request.callback is NO_CALLBACK
         return request in requests
+
+    def _callback_name(self, request: Request) -> str:
+        """The function of the spider that will parse the response."""
+        spider = self._crawler.spider
+        rule: Any = request.meta.get("rule")
+        if isinstance(spider, CrawlSpider) and request.callback == spider._callback:
+            # Scrapy uses one callback for all rules, and calls theirs from it.
+            with suppress(IndexError, TypeError):
+                own: Any = spider._rules[rule].callback
+                return callback_name(own) if own else "_callback"
+        return callback_name(request.callback)
 
     def _parent_of(
         self, request: Request, candidate: RequestRecord | None

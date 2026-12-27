@@ -12,6 +12,7 @@ from scrapy_blackbox.config import (
     Config,
     RecordLevel,
     is_enabled,
+    recordings_folder,
     warn_about_unknown_settings,
 )
 
@@ -119,6 +120,23 @@ def test_the_folder_can_be_in_the_home_folder() -> None:
     config = Config.from_settings(Settings({"BLACKBOX_DIR": "~/recordings"}))
 
     assert config.dir == str(Path.home() / "recordings")
+
+
+def test_several_spiders_can_start_at_once_in_a_new_project(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+
+    def data_path(path: str) -> str:
+        calls.append(path)
+        if len(calls) == 1:
+            # What Scrapy raises if another process creates .scrapy meanwhile.
+            raise FileExistsError
+        return str(tmp_path / path)
+
+    monkeypatch.setattr("scrapy_blackbox.config.data_path", data_path)
+
+    assert recordings_folder(Config()) == tmp_path / "blackbox"
 
 
 def test_unknown_settings_are_named(caplog: pytest.LogCaptureFixture) -> None:

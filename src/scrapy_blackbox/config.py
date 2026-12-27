@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Self, TypeVar
 
 from scrapy.settings import BaseSettings
+from scrapy.utils.project import data_path
 
 from scrapy_blackbox.redact import Redactor
 
@@ -93,6 +94,16 @@ class Config:
 
     def redactor(self) -> Redactor:
         return Redactor(self.redact_headers, self.redact_params, self.redact_meta)
+
+
+def recordings_folder(config: Config) -> Path:
+    """The folder that holds one folder for each spider."""
+    try:
+        return Path(data_path(config.dir))
+    except FileExistsError:
+        # Several spiders started at once in a new project, and another one was
+        # faster to create the .scrapy folder. Scrapy does not expect that.
+        return Path(data_path(config.dir))
 
 
 def is_enabled(settings: BaseSettings) -> bool:

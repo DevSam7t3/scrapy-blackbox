@@ -5,6 +5,17 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Names that end with a secret word, such as `session_token`, are now hidden in
+  `meta`, callback arguments and headers.
+
+### Fixed
+
+- No recording was made if several spiders started at once in a project that had no
+  `.scrapy` folder yet.
+- The callbacks of the rules of a `CrawlSpider` are recorded with their own names.
+
 ## [0.1.0a1] - 2026-12-27
 
 The first alpha. Replay is not available yet.
