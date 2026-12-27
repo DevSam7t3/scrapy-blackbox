@@ -5,6 +5,17 @@ from __future__ import annotations
 from typing import Any
 
 from scrapy import Request
+from scrapy.exceptions import (
+    CannotResolveHostError,
+    DecompressionError,
+    DownloadCancelledError,
+    DownloadConnectionRefusedError,
+    DownloadFailedError,
+    DownloadTimeoutError,
+    IgnoreRequest,
+    ResponseDataLossError,
+    UnsupportedURLSchemeError,
+)
 from scrapy.http import (
     Headers,
     HtmlResponse,
@@ -14,7 +25,7 @@ from scrapy.http import (
     XmlResponse,
 )
 
-from scrapy_blackbox.pages import RecordedPage
+from scrapy_blackbox.pages import InlineAnswer, SavedResponse
 
 # A recording names one of these classes. It never names an import path, because
 # a file from someone else must not choose which code is loaded.
@@ -26,6 +37,23 @@ RESPONSE_CLASSES: dict[str, type[Response]] = {
         JsonResponse,
         TextResponse,
         Response,
+    )
+}
+
+
+# The errors of a download that Scrapy itself raises, also by name only.
+DOWNLOAD_ERRORS: dict[str, type[Exception]] = {
+    error.__name__: error
+    for error in (
+        CannotResolveHostError,
+        DecompressionError,
+        DownloadCancelledError,
+        DownloadConnectionRefusedError,
+        DownloadFailedError,
+        DownloadTimeoutError,
+        IgnoreRequest,
+        ResponseDataLossError,
+        UnsupportedURLSchemeError,
     )
 }
 
@@ -54,7 +82,7 @@ def encoding(response: Response) -> str | None:
     return response.encoding if isinstance(response, TextResponse) else None
 
 
-def build_response(page: RecordedPage, request: Request) -> Response:
+def build_response(page: SavedResponse, request: Request) -> Response:
     options: dict[str, Any] = {"encoding": page.encoding} if page.encoding else {}
     headers = {
         name: [value.encode("latin-1") for value in values]
@@ -68,3 +96,8 @@ def build_response(page: RecordedPage, request: Request) -> Response:
         request=request,
         **options,
     )
+
+
+def build_error(answer: InlineAnswer) -> Exception:
+    """The error that a callback got in place of a response."""
+    return DOWNLOAD_ERRORS[answer.error_type or ""](answer.error_text or "")

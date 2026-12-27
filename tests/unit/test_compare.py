@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from scrapy_blackbox.compare import Outcome, compare_items
+from scrapy_blackbox.replay.compare import Outcome, compare_items
 
 FULL = {"name": "Relay", "price": "9.50"}
 NO_PRICE = {"name": "Relay", "price": None}

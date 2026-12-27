@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -71,6 +71,15 @@ DOWNLOAD_META_KEYS = frozenset(
 )
 
 
+BODY_LOSS = "request body: not saved"
+# The second one is in recordings that were made by 0.1.0a2 or earlier.
+BODY_LOSSES = frozenset({BODY_LOSS, "request method and body: not saved"})
+
+
+def loss_of_argument(name: str, reason: str) -> str:
+    return f"cb_kwargs[{name!r}]: {reason}"
+
+
 @dataclass(frozen=True, slots=True)
 class CallbackInput:
     callback: str
@@ -90,24 +99,40 @@ class InputReader:
         self._encoder = Encoder(redactor)
 
     def read(
-        self, response: Response, spider: Spider, secret_keys: tuple[str, ...] = ()
+        self,
+        response: Response,
+        spider: Spider,
+        own_kwargs: frozenset[str],
+        secret_keys: tuple[str, ...] = (),
     ) -> CallbackInput:
-        """Describe the input. ``secret_keys`` are hidden besides the usual ones."""
+        """Describe the input. ``secret_keys`` are hidden besides the usual ones.
+
+        ``own_kwargs`` are the arguments that the spider passed itself.
+        """
         request = response.request
         assert request is not None
-        meta, cb_kwargs = self._encode(request, secret_keys)
+        made_by_others = {
+            name
+            for name, value in request.cb_kwargs.items()
+            if name not in own_kwargs and type(value).__module__ != "builtins"
+        }
+        meta, cb_kwargs = self._encode(request, secret_keys, made_by_others)
         losses = [
             f"meta[{key!r}]: {reason}"
             for key, reason in meta.losses.items()
             if key not in DOWNLOAD_META_KEYS
         ]
         losses += [
-            f"cb_kwargs[{key!r}]: {reason}" for key, reason in cb_kwargs.losses.items()
+            loss_of_argument(key, reason) for key, reason in cb_kwargs.losses.items()
+        ]
+        losses += [
+            loss_of_argument(name, "made by a middleware")
+            for name in sorted(made_by_others)
         ]
         if self._redactor.url(response.url) != response.url:
             losses.append("url: redacted")
-        if request.method != "GET" or request.body:
-            losses.append("request method and body: not saved")
+        if request.body:
+            losses.append(BODY_LOSS)
         callback = callback_name(request.callback)
         problem = None
         if getattr(spider, callback, None) != (request.callback or spider._parse):
@@ -125,23 +150,39 @@ class InputReader:
         }
 
     def _encode(
-        self, request: Request, secret_keys: tuple[str, ...]
+        self,
+        request: Request,
+        secret_keys: tuple[str, ...],
+        made_by_others: Collection[str] = (),
     ) -> tuple[EncodedFields, EncodedFields]:
+        """Encode meta and cb_kwargs.
+
+        Objects such as the page objects of scrapy-poet are left out, because a
+        replay has to make them again with the current code.
+        """
         hidden = self._redactor.secret_keys(secret_keys)
         meta = {
             key: value
             for key, value in request.meta.items()
             if key not in INTERNAL_META_KEYS
         }
+        cb_kwargs = {
+            name: value
+            for name, value in request.cb_kwargs.items()
+            if name not in made_by_others
+        }
         return (
             self._encoder.fields(meta, hidden),
-            self._encoder.fields(request.cb_kwargs, hidden),
+            self._encoder.fields(cb_kwargs, hidden),
         )
+
+
+# Scrapy calls this method if a request has no callback. It calls parse(), unless
+# a class such as CrawlSpider overrides it.
+DEFAULT_CALLBACK = "_parse"
 
 
 def callback_name(callback: Callable[..., Any] | None) -> str:
     if callback is None:
-        # Scrapy calls this method, which calls parse() unless a class such as
-        # CrawlSpider overrides it.
-        return "_parse"
+        return DEFAULT_CALLBACK
     return str(getattr(callback, "__name__", type(callback).__name__))

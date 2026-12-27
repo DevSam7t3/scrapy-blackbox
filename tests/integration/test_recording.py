@@ -115,7 +115,7 @@ def test_losses_name_what_a_replay_cannot_restore(record: Record) -> None:
         "meta['object']: not saved: its type is builtins:object",
         "cb_kwargs['password']: redacted",
         "url: redacted",
-        "request method and body: not saved",
+        "request body: not saved",
     ]
 
 
