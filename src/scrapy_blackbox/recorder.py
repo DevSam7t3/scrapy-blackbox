@@ -222,6 +222,12 @@ class Recorder:
             for item in record.page.items:
                 item.outcome = item.outcome or ItemOutcome.UNFINISHED
             self._settle(record.page)
+        elif record.has_started and record.t_reached is None:
+            # Such as a middleware that returned a new request without a parent.
+            record.error_text = (
+                "A downloader middleware probably used something else in its place"
+            )
+            self._close(record, record.state)
         elif record.t_left is not None and not self._sees_failures:
             # It failed, or the end of the run cancelled it.
             record.error_type = record.error_type or "NoResponse"

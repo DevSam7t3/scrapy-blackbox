@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 import json
-from argparse import ArgumentParser
 from pathlib import Path
 from typing import Any
 
 import pytest
 from scrapy.exceptions import UsageError
-from scrapy.settings import Settings
 
-from scrapy_blackbox.commands import BlackboxCommand
 from scrapy_blackbox.store.runs import RunInUseError
+from tests.commands import execute
 from tests.unit.test_runs import write_run
 
 FINISHED: dict[str, Any] = {
@@ -36,22 +34,6 @@ def folder(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def execute(
-    folder: Path,
-    *arguments: str,
-    command_line: dict[str, Any] | None = None,
-    **project: Any,
-) -> int:
-    command = BlackboxCommand()
-    command.settings = Settings({"BLACKBOX_DIR": str(folder)} | project)
-    command.settings.setdict(command_line or {}, priority="cmdline")
-    parser = ArgumentParser(conflict_handler="resolve")
-    command.add_options(parser)
-    options, names = parser.parse_known_args(arguments)
-    command.run(names, options)
-    return command.exitcode
-
-
 def files(folder: Path) -> list[str]:
     paths = (path.relative_to(folder) for path in folder.rglob("*.db"))
     return sorted(str(path.with_suffix("")) for path in paths)
@@ -71,6 +53,18 @@ def test_runs_prints_a_table(folder: Path, capsys: pytest.CaptureFixture[str]) -
     assert lines[1].endswith("size limit reached")
     assert lines[3].endswith("protected")
     assert "0:01:05" in lines[1]
+
+
+def test_text_in_a_recording_cannot_control_the_terminal(
+    folder: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_run(folder / "shop/6.db", **FINISHED | {"finish_reason": "a\x1b]0;b\x07\nc"})
+
+    execute(folder, "runs", "shop")
+
+    output = capsys.readouterr().out
+    assert "\x1b" not in output
+    assert len(output.splitlines()) == 6
 
 
 def test_runs_prints_json(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -145,7 +139,7 @@ def test_clean_reports_what_it_cannot_delete(
     def fail(run: Any) -> None:
         raise RunInUseError("somebody reads it")
 
-    monkeypatch.setattr("scrapy_blackbox.commands.delete_run", fail)
+    monkeypatch.setattr("scrapy_blackbox.commands.clean.delete_run", fail)
 
     assert execute(folder, "clean", "news", "--all", "--yes", "--json") == 2
     (row,) = json.loads(capsys.readouterr().out)
@@ -164,10 +158,12 @@ def test_nothing_found_is_an_error(
     assert execute(tmp_path, *arguments) == 2
     assert "No recordings" in capsys.readouterr().out
     assert execute(tmp_path, *arguments, "--json") == 2
-    assert json.loads(capsys.readouterr().out) == []
+    assert "No recordings" in json.loads(capsys.readouterr().out)["error"]
 
 
-@pytest.mark.parametrize("arguments", [[], ["unknown"], ["runs", "a", "b"]])
+@pytest.mark.parametrize(
+    "arguments", [[], ["unknown"], ["runs", "a", "b"], ["why"], ["show", "a", "b", "c"]]
+)
 def test_wrong_usage(folder: Path, arguments: list[str]) -> None:
     with pytest.raises(UsageError):
         execute(folder, *arguments)
