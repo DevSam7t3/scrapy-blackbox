@@ -61,10 +61,14 @@ def find_request(context: Context, arguments: list[str]) -> Iterator[Found]:
             yield Found(recording, run, request, earlier_runs)
             return
         spellings = _spellings(urls[0], _redactor(context, run))
-        rows = recording.find(spellings)
+        rows, is_same_page = recording.find(spellings)
         if not rows:
             raise _never_seen(run, earlier_runs, spellings)
         request, notes = _choose(recording, rows)
+        if not is_same_page:
+            notes.append(
+                "No request has exactly this URL. This one differs in its query."
+            )
         yield Found(recording, run, request, earlier_runs, notes)
 
 
@@ -102,20 +106,25 @@ def _redactor(context: Context, run: Run) -> Redactor:
 
 def _choose(recording: Recording, rows: list[Row]) -> tuple[Row, list[str]]:
     """The one request that tells what happened, and a note about the others."""
-    last = {row["id"]: row for row in map(recording.last_attempt, rows)}
-    requests = list(last.values())
-    downloaded = [row for row in requests if row["state"] not in STOPPED_EARLY]
-    if len(downloaded) > 1:
-        raise _several_matches(downloaded)
-    chosen = downloaded[0] if downloaded else requests[0]
-    others = len(requests) - 1
+    # For each URL the requests that it led to. Retries lead to the same one.
+    by_url: dict[str, dict[str, Row]] = {}
+    for row in rows:
+        last = recording.last_attempt(row)
+        url = row["key"] or row["url"].partition("#")[0]
+        by_url.setdefault(url, {})[last["id"]] = last
+    chosen: list[Row] = []
+    for requests in by_url.values():
+        downloaded = [r for r in requests.values() if r["state"] not in STOPPED_EARLY]
+        # Many pages can link to the same one. All but the first link are dropped.
+        chosen += downloaded or list(requests.values())[:1]
+    if len(chosen) > 1:
+        raise _several_matches(chosen)
+    others = sum(map(len, by_url.values())) - 1
     if not others:
-        return chosen, []
-    if downloaded:
-        note = "were not downloaded, because of this one or other rules"
-    else:
-        note = "were not downloaded either"
-    return chosen, [f"{others} more requests for this page {note}."]
+        return chosen[0], []
+    word = "request" if others == 1 else "requests"
+    note = f"{others} more {word} for this page never got to the download."
+    return chosen[0], [note]
 
 
 def _several_matches(requests: list[Row]) -> CommandError:
@@ -138,7 +147,8 @@ def _never_seen(
     for earlier in earlier_runs[:MAX_EARLIER_RUNS]:
         try:
             with open_recording(earlier.path) as connection:
-                if Recording(connection).find(spellings):
+                _, is_same_page = Recording(connection).find(spellings)
+                if is_same_page:
                     notes.append(f"An earlier run has it: --run {earlier.id}")
                     break
         except RecordingError:

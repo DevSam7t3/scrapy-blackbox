@@ -8,6 +8,7 @@ from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
+from scrapy_blackbox.codec import TYPE
 from scrapy_blackbox.commands.common import FAILURE_FOUND, FINE, Context
 from scrapy_blackbox.commands.find import find_in_earlier_runs, find_request
 from scrapy_blackbox.commands.text import (
@@ -165,6 +166,9 @@ def _item_text(row: Row) -> str:
     if row["data_json"] is None:
         lines.append("  Its values were not saved at this level.")
     data = json.loads(row["data_json"] or "{}")
+    if TYPE in data:
+        # The callback yielded something that is not an item.
+        return one_line(f"{lines[0]} {value_text(data)}")
     final = json.loads(row["final_json"] or "{}") or data
     for name in {**data, **final}:
         before, after = value_text(data.get(name)), value_text(final.get(name))

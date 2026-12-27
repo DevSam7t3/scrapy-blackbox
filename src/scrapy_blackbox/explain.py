@@ -89,8 +89,7 @@ def explain(
         summary = f"the answer was {status}. Request {last['id']} continued it"
     elif page is None:
         answer, summary = _explain_request(recording, run, request, errors, notes)
-    elif is_awaited or attempts[0]["kind"] == Kind.OTHER:
-        # No callback ran for this page.
+    elif is_awaited or _is_without_callback(attempts[0], page):
         answer = Answer.WORKED
         summary = f"downloaded, with status {page['status']}"
     else:
@@ -112,6 +111,13 @@ def explain(
         errors=errors,
         notes=notes,
     )
+
+
+def _is_without_callback(first_attempt: Row, page: Row) -> bool:
+    """Whether a component downloaded a page for itself, such as robots.txt."""
+    is_other = first_attempt["kind"] == Kind.OTHER
+    # A spider can also schedule such a request by itself, with a callback.
+    return is_other and page["callback_ms"] is None and page["reasons_json"] == "[]"
 
 
 def gaps(run: Run) -> list[str]:
@@ -286,7 +292,7 @@ def _describe_lost(items: list[Row]) -> str | None:
     total = len(items) - made
     if total == 1:
         return "the item was removed by a spider middleware"
-    replaced = f", and made {made} others" if made else ""
+    replaced = f", and made {made} new" if made else ""
     return f"a spider middleware removed {removed} of {total} items{replaced}"
 
 

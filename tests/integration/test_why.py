@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from scrapy import Request, Spider
+from scrapy import Request, Spider, signals
 from scrapy.exceptions import DropItem, IgnoreRequest
 from scrapy.http import Response
 
@@ -441,7 +441,7 @@ def test_a_replacement_without_a_parent_is_unknown(ask: Ask) -> None:
     answer = ask(ProductSpider, "/product", **settings)
 
     assert answer["answer"] == "unknown"
-    assert "A downloader middleware took it" in answer["summary"]
+    assert "A downloader middleware probably used" in answer["summary"]
 
 
 class InlineSpider(SiteSpider):
@@ -488,7 +488,7 @@ def test_a_middleware_that_replaces_one_item_and_removes_another(ask: Ask) -> No
     answer = ask(TwoItemsSpider, "/product", SPIDER_MIDDLEWARES={ReplaceFirst: 500})
 
     assert answer["answer"] == "item_lost"
-    expected = "a spider middleware removed 2 of 2 items, and made 1 others"
+    expected = "a spider middleware removed 2 of 2 items, and made 1 new"
     assert answer["summary"] == expected
 
 
@@ -593,6 +593,155 @@ def test_a_url_can_be_written_in_several_ways(
         assert answer["request"]["url"].endswith(found)
 
 
+def test_another_page_is_never_shown_without_a_note(ask: Ask) -> None:
+    class ItemSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request(self.site.url("/item?id=1"))
+            yield Request(self.site.url("/item?id=2"), meta={"ignore": True})
+            yield Request(self.site.url("/items?id=3"))
+            yield Request(self.site.url("/only?id=1"))
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"a": 1}
+
+    settings = {"DOWNLOADER_MIDDLEWARES": {Ignore: 1}}
+    only = ask(ItemSpider, "/only?id=999", **settings)
+    several = ask(ItemSpider, "/item?id=999")
+
+    assert only["request"]["url"].endswith("/only?id=1")
+    assert "No request has exactly this URL" in only["notes"][0]
+    # The one that was not downloaded is another page, so it is listed as well.
+    assert [m["url"].rpartition("/")[2] for m in several["matches"]] == [
+        "item?id=1",
+        "item?id=2",
+    ]
+
+
+class LateSpider(SiteSpider):
+    """Schedules a request by itself when it has nothing else to do."""
+
+    is_late = False
+    first: Request | None = None
+
+    @classmethod
+    def from_crawler(cls, crawler: Any, *args: Any, **kwargs: Any) -> Any:
+        spider = super().from_crawler(crawler, *args, **kwargs)
+        crawler.signals.connect(spider.add_request, signals.spider_idle)
+        return spider
+
+    def parse(self, response: Response) -> Iterator[Any]:
+        self.first = response.request
+        yield {"a": 1}
+
+    def add_request(self) -> None:
+        if not self.is_late:
+            self.is_late = True
+            assert self.first is not None
+            late = self.first.replace(url=self.site.url("/late"), callback=self.crash)
+            self.crawler.engine.crawl(late)
+
+    def crash(self, response: Response) -> None:
+        raise ValueError("late crash")
+
+
+def test_a_request_that_the_spider_scheduled_by_itself(ask: Ask) -> None:
+    answer = ask(LateSpider, "/late")
+
+    assert answer["answer"] == "callback_error"
+    assert answer["summary"] == "crash raised ValueError: late crash"
+    # The first page has a result of its own.
+    assert ask(LateSpider, "/product")["request"]["url"].endswith("/product")
+
+
+def test_a_download_of_a_component(ask: Ask) -> None:
+    answer = ask(ProductSpider, "/robots.txt", ROBOTSTXT_OBEY=True)
+
+    assert answer["summary"] == "downloaded, with status 200"
+
+
+def test_a_request_that_a_spider_middleware_replaced(ask: Ask) -> None:
+    class AddLanguage:
+        async def process_spider_output(
+            self, response: Response, result: AsyncIterator[Any]
+        ) -> AsyncIterator[Any]:
+            async for output in result:
+                if isinstance(output, Request):
+                    output = output.replace(url=f"{output.url}?lang=en")
+                yield output
+
+    class LinkSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"a": 1}
+            if response.url.endswith("/product"):
+                yield Request(self.site.url("/next"))
+
+    answer = ask(LinkSpider, "/next", SPIDER_MIDDLEWARES={AddLanguage: 500})
+
+    assert answer["answer"] == "worked"
+    assert answer["request"]["url"].endswith("/next?lang=en")
+
+
+def test_a_middleware_that_only_adds_an_item(ask: Ask) -> None:
+    class AddItem:
+        async def process_spider_output(
+            self, response: Response, result: AsyncIterator[Any]
+        ) -> AsyncIterator[Any]:
+            async for output in result:
+                yield output
+            yield {"added": True}
+
+    answer = ask(ProductSpider, "/product", SPIDER_MIDDLEWARES={AddItem: 500})
+
+    assert answer["answer"] == "worked"
+    assert len(answer["items"]) == 2
+
+
+def test_an_errback_that_fails_after_an_error_of_a_middleware(ask: Ask) -> None:
+    class RejectInput:
+        def process_spider_input(self, response: Response) -> None:
+            raise ValueError("rejected")
+
+    class ErrbackSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request(self.site.url("/product"), errback=self.on_error)
+
+        def on_error(self, failure: Any) -> None:
+            raise KeyError("a bug")
+
+    answer = ask(ErrbackSpider, "/product", SPIDER_MIDDLEWARES={RejectInput: 500})
+
+    assert answer["summary"] == "on_error raised KeyError: 'a bug'"
+
+
+def test_a_callback_that_was_still_running_at_the_end(ask: Ask, tmp_path: Path) -> None:
+    ask(ProductSpider, "/product")
+    (path,) = recordings(tmp_path)
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE items SET outcome = 'unfinished'")
+    waiting = ask(ProductSpider, "/product")
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE pages SET is_finished = 0")
+    running = ask(ProductSpider, "/product")
+
+    assert waiting["answer"] == running["answer"] == "unfinished"
+    assert "still in the pipelines" in waiting["summary"]
+    assert "parse did not finish" in running["summary"]
+
+
+def test_an_output_that_is_not_an_item(
+    crawl: Crawl, site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class TextSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield "text"
+
+    crawl(TextSpider, recorder_settings(tmp_path))
+    execute(tmp_path, "why", "site", site.url("/product"))
+
+    expected = "Item 1 (str): scraped (not saved: it is not an item, but builtins:str)"
+    assert expected in capsys.readouterr().out
+
+
 def test_links_that_were_never_downloaded_do_not_hide_the_page(ask: Ask) -> None:
     class FooterSpider(SiteSpider):
         allowed_domains = ("127.0.0.1",)
@@ -607,9 +756,9 @@ def test_links_that_were_never_downloaded_do_not_hide_the_page(ask: Ask) -> None
     footer = ask(FooterSpider, "http://elsewhere.example/")
 
     assert page["answer"] == "worked"
-    assert "more requests for this page were not downloaded" in page["notes"][0]
+    assert "requests for this page never got to the download" in page["notes"][0]
     assert footer["answer"] == "offsite"
-    assert "were not downloaded either" in footer["notes"][0]
+    assert "never got to the download" in footer["notes"][0]
 
 
 def test_many_matches_are_listed_as_data_too(ask: Ask) -> None:

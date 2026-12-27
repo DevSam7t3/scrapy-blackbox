@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from base64 import b64decode
 from datetime import timedelta
 from typing import Any
 
@@ -89,6 +90,8 @@ def _without_tags(data: Any) -> Any:
         return {name: _without_tags(value) for name, value in data.items()}
     if data[TYPE] in (NOT_SAVED, "hash"):
         return f"({data[TYPE]}: {data[VALUE]})"
+    if data[TYPE] == "bytes":
+        return f"({len(b64decode(data[VALUE]))} bytes)"
     return _without_tags(data[VALUE])
 
 

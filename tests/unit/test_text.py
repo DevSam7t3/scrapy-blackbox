@@ -78,6 +78,7 @@ def test_columns_are_aligned() -> None:
         (date(2026, 12, 27), "2026-12-27"),
         (("ü", 1), '["ü", 1]'),
         ({"a": Decimal(1)}, '{"a": "1"}'),
+        (b"abc", "(3 bytes)"),
         (object(), "(not saved: its type is builtins:object)"),
         ("a" * 101, "a" * 100 + "..."),
     ],

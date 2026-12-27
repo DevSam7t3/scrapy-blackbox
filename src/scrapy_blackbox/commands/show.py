@@ -55,8 +55,8 @@ def show(context: Context, arguments: list[str]) -> int:
         if compressed is None:
             state = BodyState(page["body_state"])
             is_lost = state is BodyState.SAVED
-            what = "is missing in this recording" if is_lost else BODY_TEXTS[state]
-            raise CommandError(f"The body: {what}")
+            what = "missing in this recording" if is_lost else BODY_TEXTS[state]
+            raise CommandError(f"The body is {what}")
         body = zlib.decompress(compressed)
         text = decode_body(body, page["encoding"])
     is_html = page["response_class"] == "HtmlResponse"

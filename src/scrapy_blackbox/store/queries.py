@@ -23,25 +23,26 @@ class Recording:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
 
-    def find(self, spellings: list[str]) -> list[Row]:
+    def find(self, spellings: list[str]) -> tuple[list[Row], bool]:
         """The requests that fit a URL best, the first one first.
 
         ``spellings`` are several ways to write the same URL. A key comes first,
         then the exact URL, then the URL without its fragment, and then also
-        without its query.
+        without its query. Only then the second value is False, because these can
+        be other pages.
         """
         for condition in ("key = :url", "url = :url"):
             for url in spellings:
                 if rows := self._find(condition, url):
-                    return rows
+                    return rows, True
         without_fragment = [url.partition("#")[0] for url in spellings]
         for url in without_fragment:
             if rows := self._find(SAME_WITHOUT_FRAGMENT, url):
-                return rows
+                return rows, True
         for url in without_fragment:
             if rows := self._find(SAME_WITHOUT_QUERY, url.partition("?")[0]):
-                return rows
-        return []
+                return rows, False
+        return [], False
 
     def request(self, request_id: str | None) -> Row | None:
         return self._row("SELECT * FROM requests WHERE id = :id", id=request_id)

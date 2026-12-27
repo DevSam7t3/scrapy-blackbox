@@ -225,7 +225,7 @@ class Recorder:
         elif record.has_started and record.t_reached is None:
             # Such as a middleware that returned a new request without a parent.
             record.error_text = (
-                "A downloader middleware took it, and used something else in its place"
+                "A downloader middleware probably used something else in its place"
             )
             self._close(record, record.state)
         elif record.t_left is not None and not self._sees_failures:
