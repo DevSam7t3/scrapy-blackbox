@@ -4,8 +4,8 @@ A flight recorder for [Scrapy](https://scrapy.org) spiders. It will record what
 happened in a crawl, so you can replay your parsing code offline and find out
 why an item is missing.
 
-> **Status: early development.** There is nothing to install yet. The project
-> currently contains only the tests that check how Scrapy behaves.
+> **Status: early development.** There is no release yet. A first, thin
+> version can record pages and replay their callbacks, but it has no commands.
 
 ## Why
 

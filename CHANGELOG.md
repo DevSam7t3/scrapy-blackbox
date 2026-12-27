@@ -8,3 +8,4 @@ and [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Tests for the Scrapy behaviour the design depends on.
+- A thin first version of recording pages and replaying their callbacks offline.
