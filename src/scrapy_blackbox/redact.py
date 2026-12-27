@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from functools import cache
+from functools import cache, lru_cache
 from typing import Any
 from urllib.parse import unquote
 
@@ -157,16 +157,22 @@ class Redactor:
 
 def is_secret_name(name: Any, secret_names: frozenset[str]) -> bool:
     """Whether a name, or a part of one such as ``user[password]``, is secret."""
+    if not secret_names:
+        return False
     if isinstance(name, bytes):
         name = name.decode("latin-1")
     if not isinstance(name, str) or len(name) > MAX_NAME_LENGTH:
         return False
+    return not secret_names.isdisjoint(_parts_of_name(name))
+
+
+# The same few names come back for every request and item.
+@lru_cache(maxsize=10_000)
+def _parts_of_name(name: str) -> frozenset[str]:
     decoded = unquote(name)
     while decoded != name:
         name, decoded = decoded, unquote(decoded)
-    return any(
-        normalize_name(part) in secret_names for part in re.split(r"[\[\]]", name)
-    )
+    return frozenset(map(normalize_name, re.split(r"[\[\]]", name)))
 
 
 def normalize_name(name: str) -> str:

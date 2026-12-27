@@ -20,6 +20,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.entry-points."scrapy.commands"]
+blackbox = "scrapy_blackbox.commands:BlackboxCommand"
+
 [project.urls]
 Source = "https://github.com/DevSam7t3/scrapy-blackbox"
 Issues = "https://github.com/DevSam7t3/scrapy-blackbox/issues"

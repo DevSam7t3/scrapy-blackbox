@@ -48,7 +48,7 @@ class Journal:
             {
                 "id": record.row_id,
                 "parent_id": record.parent_id,
-                "root_id": record.root_id,
+                "root_id": record.root_id or record.row_id,
                 "url": record.url,
                 "key": decision.key and self._redactor.url(decision.key),
                 "fingerprint": record.fingerprint,

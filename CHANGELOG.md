@@ -14,4 +14,9 @@ and [Semantic Versioning](https://semver.org/).
 - A recording holds every request with its parent, attempts and times, every page
   with the reasons why it failed, and every item with its result. The levels
   `none`, `failures`, `events` and `full` choose how much of that is saved.
+- `scrapy blackbox runs` lists the recordings, and `scrapy blackbox clean` deletes
+  old ones.
+- A recording that becomes too large saves less and less, and failures the
+  longest. Old runs are deleted when a new one starts, but the last run with good
+  pages of each callback is kept.
 - `meta`, dates, decimals, tuples and item objects are saved and restored.

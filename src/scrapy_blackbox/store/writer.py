@@ -17,6 +17,7 @@ from threading import Lock, Thread
 from time import monotonic
 from typing import Any
 
+from scrapy_blackbox.store.runs import SECONDS_BETWEEN_SIGNS_OF_LIFE
 from scrapy_blackbox.store.schema import TABLES, create_script, insert_statement
 
 logger = logging.getLogger(__name__)
@@ -63,12 +64,15 @@ class RunWriter:
     def __init__(self, path: Path, max_queued_bytes: int) -> None:
         self.path = path
         self.lost_rows = 0
+        # The size of the file after the last commit.
+        self.saved_bytes = 0
         self._max_queued_bytes = max_queued_bytes
         self._queue: SimpleQueue[_Entry | None] = SimpleQueue()
         self._queued_bytes = 0
         self._lock = Lock()
         self._has_failed = False
         self._rows_in_batch = 0
+        self._last_sign_of_life = monotonic()
         # Which bodies are in the file already.
         self._saved_bodies: set[bytes] = set()
 
@@ -154,6 +158,8 @@ class RunWriter:
             self._write_batch(batch)
             self._connection.execute("COMMIT")
             self._rows_in_batch = 0
+            self.saved_bytes = self._size()
+            self._show_sign_of_life()
             with self._lock:
                 self._queued_bytes -= sum(entry.size for entry in batch)
 
@@ -164,7 +170,7 @@ class RunWriter:
         # A batch leaves the queue when it is written, so a large one would soon
         # fill the queue.
         max_size = self._max_queued_bytes // 8
-        entry = self._queue.get()
+        entry = self._wait_for_entry()
         commit_at = monotonic() + SECONDS_PER_COMMIT
         while entry is not None:
             batch.append(entry)
@@ -176,6 +182,24 @@ class RunWriter:
             except Empty:
                 return batch, True
         return batch, False
+
+    def _wait_for_entry(self) -> _Entry | None:
+        while True:
+            try:
+                return self._queue.get(timeout=SECONDS_BETWEEN_SIGNS_OF_LIFE)
+            except Empty:
+                self._show_sign_of_life()
+
+    def _show_sign_of_life(self) -> None:
+        """Tell other processes that this run is active, so nobody deletes it."""
+        if monotonic() - self._last_sign_of_life >= SECONDS_BETWEEN_SIGNS_OF_LIFE:
+            os.utime(self.path)
+            self._last_sign_of_life = monotonic()
+
+    def _size(self) -> int:
+        (pages,) = self._connection.execute("PRAGMA page_count").fetchone()
+        (page_size,) = self._connection.execute("PRAGMA page_size").fetchone()
+        return int(pages * page_size)
 
     def _write_batch(self, batch: list[_Entry]) -> None:
         self._save_bodies(batch)

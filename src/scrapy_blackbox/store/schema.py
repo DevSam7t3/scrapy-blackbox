@@ -25,6 +25,10 @@ TABLES: dict[str, dict[str, str]] = {
         "spider_args_json": "TEXT",
         "git_commit": "TEXT",
         "stats_json": "TEXT",
+        # Callbacks with a good page whose body is saved.
+        "good_callbacks_json": "TEXT",
+        # How far the size limit was reached. See LimitStep.
+        "limit_step": "INTEGER",
         "pid": "INTEGER",
         "hostname": "TEXT",
     },

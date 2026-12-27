@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-import re
 import traceback
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial, wraps
 from inspect import signature
 from pathlib import Path
+from threading import Thread
 from time import monotonic
 from typing import Any, ParamSpec, Self, TypeVar
 from uuid import uuid4
@@ -35,8 +36,9 @@ from scrapy_blackbox.config import Config, RecordLevel, is_enabled
 from scrapy_blackbox.fields import FieldStats, is_empty_value
 from scrapy_blackbox.inputs import InputReader, callback_name
 from scrapy_blackbox.journal import Journal
+from scrapy_blackbox.limits import DESCRIPTIONS, LimitStep, limit_step
 from scrapy_blackbox.outcomes import BodyState, ItemOutcome, Kind, Reason, State
-from scrapy_blackbox.policy import META_KEY, Policy
+from scrapy_blackbox.policy import META_KEY, Decision, Policy
 from scrapy_blackbox.records import (
     MIDDLEWARE_STAGE,
     ErrorText,
@@ -56,6 +58,7 @@ from scrapy_blackbox.responses import (
 )
 from scrapy_blackbox.run_info import describe_run
 from scrapy_blackbox.selection import Selector, failure_reasons, initial_body_state
+from scrapy_blackbox.store.runs import clean_folder, folder_name
 from scrapy_blackbox.store.writer import RunWriter
 
 logger = logging.getLogger(__name__)
@@ -68,6 +71,9 @@ MAX_INTERNAL_ERRORS = 10
 
 # The longest error message or traceback that is saved.
 MAX_ERROR_LENGTH = 20_000
+
+# How long the end of a run waits until old runs are deleted.
+SECONDS_FOR_CLEANING = 5
 
 # Cleaning a longer text would block the crawl.
 MAX_LENGTH_TO_CLEAN = 200_000
@@ -118,7 +124,10 @@ class Recorder:
         self._internal_errors = 0
         self._writer: RunWriter | None = None
         self._journal: Journal
+        self._cleaner: Thread | None = None
         self._run: dict[str, Any] = {}
+        self._limit_step = LimitStep.NOTHING
+        self._good_callbacks: set[str] = set()
         self._started_at = monotonic()
         self._offsite: OffsiteMiddleware | None = None
         self._sees_failures = False
@@ -163,10 +172,9 @@ class Recorder:
         self._started_at = monotonic()
         now = datetime.now(UTC)
         run_id = f"{now:%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
-        # The name of a spider can hold any character, also a "/".
-        folder = re.sub(r"[^\w\-]+", "_", spider.name)
         try:
-            path = Path(data_path(self._config.dir)) / folder / f"{run_id}.db"
+            folder = Path(data_path(self._config.dir)) / folder_name(spider.name)
+            path = folder / f"{run_id}.db"
             self._writer = RunWriter(path, self._buffer_size)
             self._journal = Journal(self._writer, self._redactor, self._count)
             self._run = {"run_id": run_id, "started_at": now.isoformat()}
@@ -178,20 +186,24 @@ class Recorder:
             return
         self.is_on = True
         self._connect_to_engine()
+        # In a thread, because this can read and delete large files.
+        self._cleaner = Thread(
+            target=clean_folder, args=(folder, self._config.keep_runs), daemon=True
+        )
+        self._cleaner.start()
 
     async def spider_closed(self, reason: str) -> None:
         if self._writer is None:
             return
         for record in list(self._open.values()):
             self._finish_record(record)
-        self._save_field_stats()
         self._save_end_of_run(reason)
         self.is_on = False
         # In a thread, because other spiders can run in the same event loop.
         if is_asyncio_available():
-            is_complete = await asyncio.to_thread(self._writer.close)
+            is_complete = await asyncio.to_thread(self._close_files, self._writer)
         else:
-            is_complete = self._writer.close()
+            is_complete = self._close_files(self._writer)
         if self._writer.lost_rows:
             self._count("rows_lost", self._writer.lost_rows)
         if is_complete:
@@ -200,7 +212,10 @@ class Recorder:
     @guarded
     def _finish_record(self, record: RequestRecord) -> None:
         """Save a request that was still in progress when the run ended."""
-        if record.page is not None:
+        if record.is_saved and not record.has_started:
+            # It still waits in the queue, as its row says already.
+            self._forget(record)
+        elif record.page is not None:
             for item in record.page.items:
                 item.outcome = item.outcome or ItemOutcome.UNFINISHED
             self._settle(record.page)
@@ -211,21 +226,67 @@ class Recorder:
         else:
             self._close(record, record.state)
 
-    @guarded
-    def _save_field_stats(self) -> None:
-        for row in self._field_stats.rows():
-            self._journal.save_field_stats(row)
+    def _close_files(self, writer: RunWriter) -> bool:
+        if self._cleaner is not None:
+            self._cleaner.join(SECONDS_FOR_CLEANING)
+        return writer.close()
 
     def _save_end_of_run(self, reason: str) -> None:
         try:
+            for row in self._field_stats.rows():
+                self._journal.save_field_stats(row)
             self._run |= {
                 "finished_at": datetime.now(UTC).isoformat(),
                 "finish_reason": reason,
                 "stats": self._crawler.stats.get_stats(),
+                "good_callbacks_json": json.dumps(sorted(self._good_callbacks)),
+                "limit_step": self._limit_step,
             }
             self._journal.save_run(self._run)
         except Exception:
             self.note_internal_error()
+
+    # The size limit
+
+    def _check_limit(self) -> None:
+        """Save less from now on if the file has become too large."""
+        if self._writer is None:
+            return
+        max_size = self._config.max_run_mb * 1024 * 1024
+        step = limit_step(self._writer.saved_bytes, max_size)
+        if step <= self._limit_step:
+            return
+        self._limit_step = step
+        logger.warning(
+            "The recording has %d MB. BLACKBOX_MAX_RUN_MB is %d, so it no longer "
+            "saves %s.",
+            self._writer.saved_bytes // 1024**2,
+            self._config.max_run_mb,
+            DESCRIPTIONS[step],
+        )
+        if step is LimitStep.EVERYTHING:
+            self._turn_off()
+
+    def _level(self, decision: Decision) -> RecordLevel:
+        """The level of a request, which the size limit can lower."""
+        if decision.record is RecordLevel.NONE:
+            return RecordLevel.NONE
+        if self._limit_step >= LimitStep.GOOD_REQUESTS:
+            return RecordLevel.FAILURES
+        return decision.record
+
+    def _limit_drops_body(self, page: Page) -> bool:
+        if page.body_state is not BodyState.SAVED:
+            return False
+        is_good = not page.reasons
+        last_step = LimitStep.GOOD_BODIES if is_good else LimitStep.ALL_BODIES
+        return self._limit_step >= last_step
+
+    def _turn_off(self) -> None:
+        self.is_on = False
+        self._count("requests_abandoned", len(self._open))
+        self._open.clear()
+        self._bodies.clear()
 
     def note_internal_error(self) -> None:
         """Log an error of the recorder. Call this from an except block."""
@@ -234,10 +295,7 @@ class Recorder:
         logger.exception("The recorder failed. The crawl is not affected.")
         if self._internal_errors < MAX_INTERNAL_ERRORS:
             return
-        self.is_on = False
-        self._count("requests_abandoned", len(self._open))
-        self._open.clear()
-        self._bodies.clear()
+        self._turn_off()
         logger.error(
             "The recorder failed %d times and is now off for the rest of the run.",
             self._internal_errors,
@@ -290,16 +348,18 @@ class Recorder:
             self._close(record, State.OFFSITE)
             return
         record.state = State.SCHEDULED
-        if record.decision.record is RecordLevel.NONE:
-            return
-        record.fingerprint = self._fingerprint(request)
-        if record.decision.record is not RecordLevel.FAILURES:
+        self._check_limit()
+        if self._level(record.decision) in (RecordLevel.EVENTS, RecordLevel.FULL):
             # Saved now as well, in case the process is killed.
+            record.fingerprint = self._fingerprint(request)
             self._journal.save_request(record)
+            # Not kept, because many requests can wait in the queue.
+            record.fingerprint = None
 
     @guarded
     def request_dropped(self, request: Request) -> None:
         if record := self._open.get(request.id):
+            record.fingerprint = self._fingerprint(request)
             self._close(record, State.DROPPED)
 
     @guarded
@@ -313,8 +373,9 @@ class Recorder:
             # process.
             kind = Kind.START if request.parent_id is None else Kind.CALLBACK
             record = self._register(request, None, kind)
-            record.fingerprint = self._fingerprint(request)
         record.has_started = True
+        if record.is_scheduled and record.decision.record is not RecordLevel.NONE:
+            record.fingerprint = self._fingerprint(request)
         # A request that another component makes now belongs to nobody.
         current_request.set(None)
 
@@ -434,14 +495,17 @@ class Recorder:
         same = parent if parent is not None and parent.id == request.id else None
         same = self._open.get(request.id, same)
         repeat = 0 if same is None else same.repeat + 1
-        row_id = f"{request.id}-{repeat}" if repeat else str(request.id)
-        parent_id = None if request.parent_id is None else str(request.parent_id)
+        if parent is not None:
+            parent_id: str | None = parent.id_for_children()
+            root_id = parent.root_id or parent_id
+        else:
+            parent_id = None if request.parent_id is None else str(request.parent_id)
+            root_id = None
         errback = request.errback
         record = RequestRecord(
             id=request.id,
-            row_id=row_id,
-            parent_id=parent_id if parent is None else parent.row_id,
-            root_id=row_id if parent is None else parent.root_id,
+            parent_id=parent_id,
+            root_id=root_id,
             parent=parent,
             decision=self._policy.decide(request.meta.get(META_KEY)),
             url=self._redactor.url(request.url),
@@ -529,7 +593,7 @@ class Recorder:
         """
         self._forget(record)
         record.state = state
-        level = record.decision.record
+        level = self._level(record.decision)
         is_failure = is_final and state is State.FAILED
         if level is RecordLevel.NONE:
             self._count("requests_not_selected")
@@ -760,12 +824,17 @@ class Recorder:
         page.reasons = failure_reasons(page, self._config.empty_is_failure)
         is_good = page.is_finished and page.has_started and not page.reasons
         is_example = is_good and self._selector.is_among_first(page)
-        level = self._selector.level(page, is_example)
+        self._check_limit()
+        level = self._level(page.request.decision)
+        level = self._selector.level(page, level, is_example)
         keeps_body = self._selector.keeps_body(page, is_example)
+        if keeps_body and self._limit_drops_body(page):
+            self._bodies.release(page)
+            page.body_state = BodyState.CAP_REACHED
         self._save_settled(page, level, keeps_body)
         for inline_page in page.inline_pages:
             # A request with a level of its own keeps it.
-            own = inline_page.request.decision.record
+            own = self._level(inline_page.request.decision)
             inline_level = level if own is RecordLevel.FAILURES else own
             self._save_settled(inline_page, inline_level, keeps_body)
         page.inline_pages.clear()
@@ -789,11 +858,16 @@ class Recorder:
             return
         self._journal.save_page(page, level, self._now())
         self._journal.save_parents(record)
+        is_good = page.has_started and page.is_finished and not page.reasons
+        if is_good and page.input and page.body_state is BodyState.SAVED:
+            self._good_callbacks.add(record.callback)
 
     # Items
 
     @guarded
     def item_yielded(self, record: RequestRecord | None, item: Any) -> None:
+        if _is_ignored(record):
+            return
         page = None if record is None else record.page
         position = 0 if page is None else page.n_items
         item_record = self._create_item(record, item, position)
@@ -804,6 +878,8 @@ class Recorder:
     @guarded
     def item_passed(self, record: RequestRecord | None, item: Any) -> None:
         """An item got through the spider middlewares."""
+        if _is_ignored(record):
+            return
         item_record = self._items_to_engine.take(item)
         if item_record is None:
             # Another middleware made it, so only its page is known.
@@ -813,6 +889,9 @@ class Recorder:
     @guarded
     def item_enters_pipelines(self, item: Any) -> None:
         item_record = self._items_to_pipelines.take(item)
+        if item_record is None and _is_ignored(current_request.get()):
+            current_item.set(None)
+            return
         if item_record is None:
             # It comes from start(), which has no page.
             item_record = self._create_item(None, item, None)
@@ -906,8 +985,8 @@ class Recorder:
 
     def _level_of(self, item: ItemRecord) -> RecordLevel:
         if item.request is None:
-            return self._config.record
-        return item.request.decision.record
+            return self._level(self._policy.decide())
+        return self._level(item.request.decision)
 
     # Helpers
 
@@ -952,6 +1031,11 @@ def _count_in_meta(request: Request, name: str) -> int:
 def _depth_of(request: Request) -> int | None:
     depth = request.meta.get("depth")
     return depth if isinstance(depth, int) else None
+
+
+def _is_ignored(record: RequestRecord | None) -> bool:
+    """Whether the items of a request do not matter."""
+    return record is not None and record.decision.record is RecordLevel.NONE
 
 
 def first_words(text: str) -> str:

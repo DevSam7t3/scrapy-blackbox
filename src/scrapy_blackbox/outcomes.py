@@ -61,4 +61,5 @@ class BodyState(StrEnum):
     TOO_LARGE = "too_large"
     WRONG_TYPE = "wrong_type"
     BUFFER_FULL = "buffer_full"
+    CAP_REACHED = "cap_reached"
     OFF = "off"

@@ -5,7 +5,8 @@ happened in a crawl, so you can replay your parsing code offline and find out
 why an item is missing.
 
 > **Status: early development.** There is no release yet. A first, thin
-> version can record pages and replay their callbacks, but it has no commands.
+> version can record crawls, and replay them from Python code. There is no command
+> for that yet.
 
 ## Why
 
@@ -53,6 +54,26 @@ that reads anything that was not saved can give another result in a replay.
 
 Replay runs methods of your spider that the recording names, so only replay
 recordings that you trust.
+
+## Disk space
+
+Each run gets one file in `.scrapy/blackbox/<spider>/`. `BLACKBOX_MAX_RUN_MB`
+(500) limits its size: first the bodies of good pages are no longer saved, then
+good requests, and failures the longest.
+
+When a run starts, older runs of the same spider are deleted, except for the
+newest `BLACKBOX_KEEP_RUNS` (10). The last run with good pages of each callback
+is protected, so that there is always an example from before a site changed.
+
+```sh
+scrapy blackbox runs [spider]         # list the recordings
+scrapy blackbox clean [spider]        # show what can be deleted
+scrapy blackbox clean [spider] --yes  # delete it
+```
+
+`clean --all --yes` also deletes protected runs. No command deletes an active
+run. If a spider sets `BLACKBOX_DIR` in its `custom_settings`, tell the commands
+with `--dir`.
 
 ## Limits
 
