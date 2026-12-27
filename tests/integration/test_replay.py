@@ -362,7 +362,7 @@ class FtpSpider(Spider):
 
 settings = Settings({"TWISTED_REACTOR_ENABLED": False})
 (result,) = asyncio.run(replay(FtpSpider, Path(sys.argv[1]), settings))
-print(result.outcome)
+print(result.outcome, result.error)
 """
 
 
@@ -387,9 +387,12 @@ def test_nothing_is_downloaded_without_a_reactor(tmp_path: Path, scheme: str) ->
         )
     )
     writer.close()
+    # A file, because Scrapy reads the source code of callbacks.
+    script = tmp_path / "replay_without_reactor.py"
+    script.write_text(REPLAY_WITHOUT_REACTOR)
 
     process = subprocess.run(
-        [sys.executable, "-c", REPLAY_WITHOUT_REACTOR, str(path)],
+        [sys.executable, str(script), str(path)],
         env=os.environ | {"PYTHONPATH": "src"},
         capture_output=True,
         text=True,
@@ -397,4 +400,4 @@ def test_nothing_is_downloaded_without_a_reactor(tmp_path: Path, scheme: str) ->
         check=False,
     )
 
-    assert process.stdout.strip() == "same", process.stderr
+    assert process.stdout.strip() == "same None", process.stderr
