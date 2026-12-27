@@ -17,8 +17,24 @@ REDACTED = "[redacted]"
 # Brackets are not allowed in this part of a URL.
 REDACTED_CREDENTIALS = "redacted"
 
+# Stands for every name that ends with a secret word, such as "session_token" or
+# "dbPassword". URLs do not use it, because sites have many harmless names there.
+ENDS_WITH_SECRET_WORD = "*secret"
+
+SECRET_LAST_WORDS = frozenset({"passwd", "password", "pwd", "secret", "token"})
+
+# A token that only names the next page is not a secret.
+PAGING_WORDS = frozenset({"continuation", "cursor", "next", "page"})
+
 SECRET_HEADERS = frozenset(
-    {"authorization", "cookie", "proxy_authorization", "set_cookie", "x_api_key"}
+    {
+        ENDS_WITH_SECRET_WORD,
+        "authorization",
+        "cookie",
+        "proxy_authorization",
+        "set_cookie",
+        "x_api_key",
+    }
 )
 
 SECRET_PARAMS = frozenset(
@@ -26,9 +42,14 @@ SECRET_PARAMS = frozenset(
         "access_token",
         "api_key",
         "apikey",
+        "auth_token",
+        "client_secret",
+        "id_token",
         "key",
         "password",
+        "refresh_token",
         "secret",
+        "session_token",
         "signature",
         "token",
     }
@@ -111,10 +132,8 @@ class Redactor:
         }
 
     def _is_secret_argument(self, name: str) -> bool:
-        # Arguments have longer names, such as "db_password" or "dbPassword".
-        spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
-        words = normalize_name(spaced).split("_")
-        is_secret = not SECRET_WORDS.isdisjoint(words)
+        # Arguments are for one spider, so any secret word is reason enough.
+        is_secret = not SECRET_WORDS.isdisjoint(_words_of_name(name))
         return is_secret or is_secret_name(name, self._params)
 
     def secret_keys(self, extra: Iterable[str] = ()) -> frozenset[str]:
@@ -172,7 +191,21 @@ def _parts_of_name(name: str) -> frozenset[str]:
     decoded = unquote(name)
     while decoded != name:
         name, decoded = decoded, unquote(decoded)
-    return frozenset(map(normalize_name, re.split(r"[\[\]]", name)))
+    parts = {normalize_name(part) for part in re.split(r"[\[\]]", name)}
+    if any(map(_ends_with_secret_word, re.split(r"[\[\]]", name))):
+        parts.add(ENDS_WITH_SECRET_WORD)
+    return frozenset(parts)
+
+
+def _ends_with_secret_word(name: str) -> bool:
+    words = _words_of_name(name)
+    return words[-1] in SECRET_LAST_WORDS and PAGING_WORDS.isdisjoint(words)
+
+
+def _words_of_name(name: str) -> list[str]:
+    """Split a name such as "db_password" or "dbPassword"."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+    return normalize_name(spaced).split("_")
 
 
 def normalize_name(name: str) -> str:

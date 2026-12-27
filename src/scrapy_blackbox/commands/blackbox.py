@@ -11,7 +11,6 @@ from pathlib import Path
 
 from scrapy.commands import ScrapyCommand
 from scrapy.exceptions import UsageError
-from scrapy.utils.project import data_path
 
 from scrapy_blackbox.commands.clean import clean
 from scrapy_blackbox.commands.common import (
@@ -23,7 +22,7 @@ from scrapy_blackbox.commands.runs import runs
 from scrapy_blackbox.commands.show import show
 from scrapy_blackbox.commands.text import json_text, printable
 from scrapy_blackbox.commands.why import why
-from scrapy_blackbox.config import Config
+from scrapy_blackbox.config import Config, recordings_folder
 from scrapy_blackbox.store.reader import RecordingError
 
 Subcommand = Callable[[Context, list[str]], int]
@@ -90,7 +89,7 @@ class BlackboxCommand(ScrapyCommand):
             config = Config.from_settings(self.settings)
         except ValueError as error:
             raise UsageError(str(error), print_help=False) from error
-        folder = Path(opts.dir or data_path(config.dir))
+        folder = Path(opts.dir) if opts.dir else recordings_folder(config)
         context = Context(self.settings, config, opts, folder)
         if isinstance(sys.stdout, TextIOWrapper):
             # Not every terminal can show every character.

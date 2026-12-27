@@ -15,6 +15,8 @@ from scrapy import Request, Spider
 from scrapy.crawler import Crawler
 from scrapy.exceptions import CloseSpider, IgnoreRequest
 from scrapy.http import HtmlResponse, Response
+from scrapy.linkextractors import LinkExtractor
+from scrapy.spiders import CrawlSpider, Rule
 
 from scrapy_blackbox.recorder import MAX_ERROR_LENGTH, Recorder
 from scrapy_blackbox.records import MAX_PARENTS
@@ -435,6 +437,43 @@ def test_a_very_long_chain_is_cut_and_marked(record: Any) -> None:
     assert MAX_PARENTS < len(numbers) <= 2 * MAX_PARENTS + 1
     assert numbers == list(range(numbers[0], length + 1))
     assert [names([r])[0] for r in requests if r["is_chain_cut"]] == [str(numbers[0])]
+
+
+def test_the_rules_of_a_crawl_spider_have_their_own_callbacks(record: Any) -> None:
+    class RulesSpider(CrawlSpider):
+        name = "rules"
+        site: Site
+        rules = (
+            Rule(LinkExtractor(allow="/named"), callback="parse_named"),
+            Rule(LinkExtractor(allow="/followed")),
+        )
+
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request(self.site.url("/product"))
+
+        def parse_named(self, response: Response) -> Iterator[Any]:
+            yield {"a": 1}
+
+    page = '<a href="/named">a</a><a href="/followed">b</a>'
+
+    def serve(request: Request) -> Response:
+        return HtmlResponse(request.url, body=page, encoding="utf-8", request=request)
+
+    path = record(RulesSpider, **offline(serve))
+    callbacks = {
+        names([row])[0]: row["callback"] for row in query(path, ALL.format("requests"))
+    }
+    (counts,) = query(path, ALL.format("field_stats"))
+
+    assert callbacks == {
+        "product": "_parse",
+        "named": "parse_named",
+        "followed": "_callback",
+    }
+    assert counts["callback"] == "parse_named"
+    # A replay needs the one that Scrapy calls.
+    inputs = [row["input_callback"] for row in query(path, ALL.format("pages"))]
+    assert sorted(set(inputs)) == ["_callback", "_parse"]
 
 
 def test_close_spider_is_not_a_failure(record: Any) -> None:

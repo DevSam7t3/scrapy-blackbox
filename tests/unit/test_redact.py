@@ -215,6 +215,27 @@ def test_secret_names_in_meta(name: str) -> None:
     assert is_secret_name(name.encode(), redactor.secret_keys())
 
 
+@pytest.mark.parametrize(
+    "name", ["session_token", "X-Auth-Token", "dbPassword", "client[app_secret]"]
+)
+def test_names_that_end_with_a_secret_word(name: str) -> None:
+    assert is_secret_name(name, redactor.secret_keys())
+    assert redactor.headers({name: [SECRET]}) == {name: ["[redacted]"]}
+
+
+@pytest.mark.parametrize(
+    "name", ["next_page_token", "tokens", "token_count", "password_field", "secretary"]
+)
+def test_similar_names_that_are_not_secret(name: str) -> None:
+    assert not is_secret_name(name, redactor.secret_keys())
+
+
+def test_only_known_names_are_secret_in_a_url() -> None:
+    url = f"/?session_token={SECRET}&csrf_token=5"
+
+    assert redactor.url(url) == "/?session_token=[redacted]&csrf_token=5"
+
+
 def test_harmless_names_in_meta() -> None:
     assert not is_secret_name("key", redactor.secret_keys())
     assert not is_secret_name(5, redactor.secret_keys())

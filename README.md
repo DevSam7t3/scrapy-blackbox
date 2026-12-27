@@ -79,7 +79,7 @@ tracebacks, which can include personal data. It also names your computer, the Gi
 commit and the arguments given with `-a`.
 
 Secrets are removed by name before anything is saved, such as `token`, `password`,
-`api_key`, `Cookie` or `Authorization` in URLs, headers, `meta` and callback
+`api_key`, `session_token`, `Cookie` or `Authorization` in URLs, headers, `meta` and callback
 arguments, and the logins of proxies. That has limits:
 
 - A secret with another name **is saved**, unless you add the name to
