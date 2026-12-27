@@ -77,9 +77,14 @@ with `--dir`.
 
 ## Limits
 
-The recorder remembers every request that waits in the queue, about 700 bytes
-for each, also with `JOBDIR`. A queue of a million requests needs about 700 MB
+The recorder remembers every request that waits in the queue, about 500 bytes
+for each, also with `JOBDIR`. A queue of a million requests needs about 500 MB
 more.
+
+Recording costs 1 to 4 ms of processor time for each page, depending on the level
+and the number of items. If the site answers in 250 ms, a crawl takes up to about
+5% longer. It matters more if pages arrive faster than the spider can parse them.
+`python -m tests.benchmarks.overhead` measures it.
 
 ## Contributing
 
