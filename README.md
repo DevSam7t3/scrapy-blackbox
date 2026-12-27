@@ -31,8 +31,13 @@ to it, and let you rerun your callback on it without touching the network.
 
 ## Privacy
 
-Recordings will contain page bodies, which can include personal or private
-data. Do not commit recordings to Git.
+Recordings contain page bodies, items, URLs and callback arguments as they are.
+These can include personal data, and secrets such as an API key in a URL.
+Request headers, cookies and the values in `meta` are not saved. Do not share
+recordings or commit them to Git.
+
+Replay runs methods of your spider that the recording names, so only replay
+recordings that you trust.
 
 ## Contributing
 

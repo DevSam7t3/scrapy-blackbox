@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -14,6 +15,8 @@ class Outcome(StrEnum):
     CHANGED = "changed"
     FIXED = "fixed"
     BROKEN = "broken"
+    # The page differs, but it used data that the recording does not hold.
+    UNCERTAIN = "uncertain"
     CANNOT_REPLAY = "cannot replay"
 
 
@@ -29,15 +32,11 @@ class Comparison:
 def compare_items(recorded: list[JsonObject], replayed: list[JsonObject]) -> Comparison:
     """Compare items by position.
 
-    Losing a value counts more than gaining one, so a page with both is broken.
+    Losing an item or a value counts more than gaining one, so a page with both
+    is broken.
     """
-    if recorded == replayed:
+    if _as_text(recorded) == _as_text(replayed):
         return Comparison(Outcome.SAME)
-    if not replayed:
-        return Comparison(Outcome.BROKEN)
-    if not recorded:
-        return Comparison(Outcome.FIXED)
-
     emptied: set[str] = set()
     filled: set[str] = set()
     # The number of items can differ. Only items present in both are compared.
@@ -50,13 +49,18 @@ def compare_items(recorded: list[JsonObject], replayed: list[JsonObject]) -> Com
             elif was_empty and not now_empty:
                 filled.add(name)
 
-    if emptied:
+    if emptied or len(replayed) < len(recorded):
         outcome = Outcome.BROKEN
-    elif filled:
+    elif filled or not recorded:
         outcome = Outcome.FIXED
     else:
         outcome = Outcome.CHANGED
     return Comparison(outcome, sorted(emptied), sorted(filled))
+
+
+def _as_text(items: list[JsonObject]) -> str:
+    """Tell apart values that Python calls equal, such as True, 1 and 1.0."""
+    return json.dumps(items, sort_keys=True)
 
 
 def is_empty(value: Any) -> bool:

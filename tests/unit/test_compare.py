@@ -21,6 +21,8 @@ NO_NAME = {"name": "", "price": "9.50"}
         ([FULL], [NO_PRICE], Outcome.BROKEN),
         ([FULL], [{"name": "Relay"}], Outcome.BROKEN),
         ([FULL], [], Outcome.BROKEN),
+        ([FULL, FULL], [FULL], Outcome.BROKEN),
+        ([{"stock": 1}], [{"stock": True}], Outcome.CHANGED),
         ([NO_PRICE], [FULL], Outcome.FIXED),
         ([], [FULL], Outcome.FIXED),
         ([NO_PRICE], [NO_NAME], Outcome.BROKEN),

@@ -18,27 +18,35 @@ class RecordedPage:
 
     url: str
     status: int
+    response_class: str
     content_type: str
     encoding: str | None
     body: bytes
     callback: str
     cb_kwargs: JsonObject
     items: list[JsonObject]
+    # Names of the meta keys that the spider set. Their values are not saved.
+    unsaved_meta: list[str]
 
 
 def item_to_json(item: Any) -> JsonObject:
     """Convert any supported item type to JSON data.
 
+    Tuples become lists and keys become strings. Recorded and replayed items
+    both pass through here, so that is not reported as a difference.
+
     Raises ``TypeError`` or ``ValueError`` if JSON cannot hold a value.
     """
-    return to_json(ItemAdapter(item).asdict())
+    data: JsonObject = json.loads(json.dumps(ItemAdapter(item).asdict()))
+    return data
 
 
-def to_json(data: Mapping[str, Any]) -> JsonObject:
-    """Copy the data, keeping only what JSON can represent.
+def arguments_to_json(arguments: Mapping[str, Any]) -> JsonObject:
+    """Copy callback arguments, which replay must be able to restore exactly.
 
-    Recorded and replayed values both pass through here, so a tuple that JSON
-    turns into a list is not reported as a difference.
+    Raises ``TypeError`` or ``ValueError`` if JSON would change a value.
     """
-    copy: JsonObject = json.loads(json.dumps(dict(data)))
-    return copy
+    data: JsonObject = json.loads(json.dumps(dict(arguments)))
+    if data != arguments:
+        raise ValueError("JSON would change a value, such as a tuple or integer key")
+    return data

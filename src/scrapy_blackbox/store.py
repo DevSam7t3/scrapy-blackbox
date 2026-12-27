@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import zlib
-from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 from scrapy_blackbox.pages import RecordedPage
 
@@ -16,18 +17,30 @@ CREATE TABLE pages (
     id INTEGER PRIMARY KEY,
     url TEXT NOT NULL,
     status INTEGER NOT NULL,
+    response_class TEXT NOT NULL,
     content_type TEXT NOT NULL,
     encoding TEXT,
     body BLOB NOT NULL,
     callback TEXT NOT NULL,
     cb_kwargs_json TEXT NOT NULL,
-    items_json TEXT NOT NULL
+    items_json TEXT NOT NULL,
+    unsaved_meta_json TEXT NOT NULL
 )
 """
 
-COLUMNS = (
-    "url, status, content_type, encoding, body, callback, cb_kwargs_json, items_json"
+INSERT = """
+INSERT INTO pages (
+    url, status, response_class, content_type, encoding, body, callback,
+    cb_kwargs_json, items_json, unsaved_meta_json
+) VALUES (
+    :url, :status, :response_class, :content_type, :encoding, :body, :callback,
+    :cb_kwargs_json, :items_json, :unsaved_meta_json
 )
+"""
+
+
+class RecordingError(Exception):
+    """A recording is missing, damaged, or not a recording."""
 
 
 class PageWriter:
@@ -35,23 +48,28 @@ class PageWriter:
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # No isolation level means that every insert is committed at once.
-        self._connection = sqlite3.connect(path, isolation_level=None)
+        # Recordings can hold private data, so only their owner may read them.
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        # Without an isolation level every insert is committed at once. Without
+        # a timeout, a locked file loses a page instead of pausing the crawl.
+        self._connection = sqlite3.connect(path, isolation_level=None, timeout=0)
         self._connection.execute(SCHEMA)
 
     def add(self, page: RecordedPage) -> None:
         self._connection.execute(
-            f"INSERT INTO pages ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                page.url,
-                page.status,
-                page.content_type,
-                page.encoding,
-                zlib.compress(page.body, level=1),
-                page.callback,
-                json.dumps(page.cb_kwargs),
-                json.dumps(page.items),
-            ),
+            INSERT,
+            {
+                "url": page.url,
+                "status": page.status,
+                "response_class": page.response_class,
+                "content_type": page.content_type,
+                "encoding": page.encoding,
+                "body": zlib.compress(page.body, level=1),
+                "callback": page.callback,
+                "cb_kwargs_json": json.dumps(page.cb_kwargs),
+                "items_json": json.dumps(page.items),
+                "unsaved_meta_json": json.dumps(page.unsaved_meta),
+            },
         )
 
     def close(self) -> None:
@@ -60,22 +78,27 @@ class PageWriter:
 
 def load_pages(path: Path) -> list[RecordedPage]:
     """Load every page of a recording, in the order they were saved."""
-    return list(_read_pages(path))
-
-
-def _read_pages(path: Path) -> Iterator[RecordedPage]:
     # Read-only mode also stops SQLite from creating a file that is missing.
     uri = f"{path.absolute().as_uri()}?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as connection:
-        for row in connection.execute(f"SELECT {COLUMNS} FROM pages ORDER BY id"):
-            url, status, content_type, encoding, body, callback, kwargs, items = row
-            yield RecordedPage(
-                url=url,
-                status=status,
-                content_type=content_type,
-                encoding=encoding,
-                body=zlib.decompress(body),
-                callback=callback,
-                cb_kwargs=json.loads(kwargs),
-                items=json.loads(items),
-            )
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute("SELECT * FROM pages ORDER BY id")
+            return [_to_page(row) for row in rows]
+    except (sqlite3.Error, zlib.error, LookupError, ValueError) as error:
+        raise RecordingError(f"Cannot read the recording {path}: {error}") from error
+
+
+def _to_page(row: Any) -> RecordedPage:
+    return RecordedPage(
+        url=row["url"],
+        status=row["status"],
+        response_class=row["response_class"],
+        content_type=row["content_type"],
+        encoding=row["encoding"],
+        body=zlib.decompress(row["body"]),
+        callback=row["callback"],
+        cb_kwargs=json.loads(row["cb_kwargs_json"]),
+        items=json.loads(row["items_json"]),
+        unsaved_meta=json.loads(row["unsaved_meta_json"]),
+    )
