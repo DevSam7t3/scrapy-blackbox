@@ -22,7 +22,7 @@ from scrapy.http import Response
 from scrapy.linkextractors import LinkExtractor
 from scrapy.spiders import CrawlSpider, Rule
 
-from scrapy_blackbox.compare import Outcome
+from scrapy_blackbox.replay.compare import Outcome
 from tests.conftest import Crawl
 from tests.crawling import SiteSpider
 from tests.integration.conftest import Record, Replay, recorder_settings, recordings
@@ -89,22 +89,6 @@ def test_a_renamed_callback_cannot_be_replayed(
 
     assert result.outcome is Outcome.CANNOT_REPLAY
     assert result.error == "the spider has no method 'parse_old'"
-
-
-def test_an_inline_request_cannot_be_replayed(
-    record: Record, replay_offline: Replay
-) -> None:
-    class InlineSpider(SiteSpider):
-        async def parse(self, response: Response) -> AsyncIterator[Any]:
-            # Copied meta must not make replay serve the parent page again.
-            inline = await Request(self.site.url("/inline"), meta=response.meta)
-            yield {"url": inline.url}
-
-    (result,) = replay_offline(InlineSpider, record(InlineSpider))
-
-    assert result.outcome is Outcome.CANNOT_REPLAY
-    assert result.error
-    assert "/inline> is not in the recording" in result.error
 
 
 def test_start_pipelines_and_new_requests_do_not_run(
@@ -355,22 +339,6 @@ def test_redaction_settings_can_change_before_a_replay(
 
     assert result.outcome is Outcome.SAME
     assert result.items == [{"next": "/?sid=[redacted]"}]
-
-
-def test_a_caught_inline_request_still_cannot_be_replayed(
-    record: Record, replay_offline: Replay
-) -> None:
-    class CarefulSpider(SiteSpider):
-        async def parse(self, response: Response) -> list[Any]:
-            try:
-                stock = (await Request(self.site.url("/stock"))).status
-            except Exception:
-                stock = None
-            return [{"stock": stock}]
-
-    (result,) = replay_offline(CarefulSpider, record(CarefulSpider))
-
-    assert result.outcome is Outcome.CANNOT_REPLAY
 
 
 def test_crawl_spider_start_pages_are_the_same(

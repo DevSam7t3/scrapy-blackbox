@@ -174,6 +174,11 @@ class Redactor:
         return "".join([*parts, text[copied:]])
 
 
+def is_redacted(text: str) -> bool:
+    """Whether a saved text had a secret."""
+    return REDACTED in text or f"{REDACTED_CREDENTIALS}@" in text
+
+
 def is_secret_name(name: Any, secret_names: frozenset[str]) -> bool:
     """Whether a name, or a part of one such as ``user[password]``, is secret."""
     if not secret_names:

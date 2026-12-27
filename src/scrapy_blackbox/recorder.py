@@ -401,8 +401,15 @@ class Recorder:
             kind = Kind.START if request.parent_id is None else Kind.CALLBACK
             record = self._register(request, None, kind)
         record.has_started = True
-        if record.is_scheduled and record.decision.record is not RecordLevel.NONE:
+        record.own_kwargs = frozenset(request.cb_kwargs)
+        is_recorded = record.decision.record is not RecordLevel.NONE
+        if is_recorded and record.is_scheduled:
             record.fingerprint = self._fingerprint(request)
+        elif is_recorded and record.awaited_by is not None:
+            # Helps a replay to find the answer. Scrapy itself does not need it, so
+            # a fingerprinter of the project may not expect such a request.
+            with suppress(Exception):
+                record.fingerprint = self._fingerprint(request)
         # A request that another component makes now belongs to nobody.
         current_request.set(None)
 
@@ -719,7 +726,10 @@ class Recorder:
         decision = page.request.decision
         if decision.record in LEVELS_WITH_DATA:
             page.input = self._input_reader.read(
-                response, self._crawler.spider, decision.redact
+                response,
+                self._crawler.spider,
+                page.request.own_kwargs,
+                decision.redact,
             )
 
     @guarded

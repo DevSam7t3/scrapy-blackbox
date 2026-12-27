@@ -57,6 +57,8 @@ class RequestRecord:
     page: Page | None = None
     # Its callback or errback is running, so it can await inline requests.
     is_active: bool = False
+    # The names of its cb_kwargs, before any downloader middleware added more.
+    own_kwargs: frozenset[str] = frozenset()
     # How often the same request object came by before.
     repeat: int = 0
     shared_id: str | None = None

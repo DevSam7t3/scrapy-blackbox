@@ -5,6 +5,13 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Page objects that scrapy-poet passes to a callback are no longer saved with its
+  arguments. They are made from the saved page.
+- Requests that a callback awaits are saved with their fingerprint. A replay, which
+  is not available yet, needs it.
+
 ## [0.1.0a2] - 2026-12-27
 
 ### Changed

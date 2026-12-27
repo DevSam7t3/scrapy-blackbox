@@ -28,12 +28,18 @@ class Comparison:
     filled_fields: list[str] = field(default_factory=list)
 
 
-def compare_items(recorded: list[JsonObject], replayed: list[JsonObject]) -> Comparison:
-    """Compare items by position.
+def compare_items(
+    recorded: list[JsonObject],
+    replayed: list[JsonObject],
+    ignored_fields: frozenset[str] = frozenset(),
+) -> Comparison:
+    """Compare items by position, without the ignored fields.
 
     Losing an item or a value counts more than gaining one, so a page with both
     is broken.
     """
+    recorded = _without(ignored_fields, recorded)
+    replayed = _without(ignored_fields, replayed)
     recorded_text = _as_text(recorded)
     if recorded_text == _as_text(replayed):
         # Two values that were not saved look the same, but they can differ.
@@ -58,6 +64,13 @@ def compare_items(recorded: list[JsonObject], replayed: list[JsonObject]) -> Com
     else:
         outcome = Outcome.CHANGED
     return Comparison(outcome, sorted(emptied), sorted(filled))
+
+
+def _without(names: frozenset[str], items: list[JsonObject]) -> list[JsonObject]:
+    return [
+        {name: value for name, value in item.items() if name not in names}
+        for item in items
+    ]
 
 
 def _as_text(items: list[JsonObject]) -> str:
