@@ -62,6 +62,8 @@ class RequestRecord:
     # How often the same request object came by before.
     repeat: int = 0
     is_closed: bool = False
+    # The downloader middlewares received it.
+    has_started: bool = False
     # False if a callback awaits it, or a component downloads it by itself.
     is_scheduled: bool = True
     # The record of the same object that was open before this one.

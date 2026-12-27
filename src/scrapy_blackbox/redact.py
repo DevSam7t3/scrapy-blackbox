@@ -39,7 +39,18 @@ SECRET_META_KEYS = (SECRET_PARAMS - {"key"}) | {"cookies", "http_pass", "http_us
 
 # Words that make the name of a spider argument secret.
 SECRET_WORDS = frozenset(
-    {"auth", "credentials", "passwd", "password", "pwd", "secret", "token"}
+    {
+        "auth",
+        "credentials",
+        "key",
+        "pass",
+        "passwd",
+        "password",
+        "pwd",
+        "secret",
+        "session",
+        "token",
+    }
 )
 
 # A URL inside a parameter of another URL is percent-encoded once more. Nothing
@@ -100,8 +111,9 @@ class Redactor:
         }
 
     def _is_secret_argument(self, name: str) -> bool:
-        # Arguments have longer names, such as "db_password".
-        words = normalize_name(name).split("_")
+        # Arguments have longer names, such as "db_password" or "dbPassword".
+        spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+        words = normalize_name(spaced).split("_")
         is_secret = not SECRET_WORDS.isdisjoint(words)
         return is_secret or is_secret_name(name, self._params)
 

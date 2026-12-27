@@ -44,12 +44,21 @@ Only URLs are cleaned inside items, so an item field named `token` is saved. Pag
 bodies are saved as they are, and so is a secret inside other text, such as
 `{"token": "..."}` in a string.
 
+The recorder saves arguments given with `-a`. Arguments passed from a script are
+not saved.
+
 Response headers are saved, except for `Set-Cookie` and similar ones. Request
 bodies are not saved, and request headers only if the download failed. A callback
 that reads anything that was not saved can give another result in a replay.
 
 Replay runs methods of your spider that the recording names, so only replay
 recordings that you trust.
+
+## Limits
+
+The recorder remembers every request that waits in the queue, about 700 bytes
+for each, also with `JOBDIR`. A queue of a million requests needs about 700 MB
+more.
 
 ## Contributing
 

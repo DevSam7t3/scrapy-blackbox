@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, ClassVar
 
 import pytest
 from scrapy import Request, Spider
+from scrapy.crawler import Crawler
 from scrapy.exceptions import CloseSpider, IgnoreRequest
-from scrapy.http import Response
+from scrapy.http import HtmlResponse, Response
 
+from scrapy_blackbox.recorder import MAX_ERROR_LENGTH, Recorder
 from scrapy_blackbox.records import MAX_PARENTS
+from tests import crawling
 from tests.conftest import Crawl
-from tests.crawling import CrawlThread, SiteSpider, run_crawl
+from tests.crawling import CrawlThread, SiteSpider, offline, run_crawl
 from tests.integration.conftest import recorder_settings, recordings
 from tests.integration.spiders import ProductSpider
 from tests.recordings import query
@@ -128,7 +133,7 @@ def test_a_redirect_loop_shows_its_cause(record: Any) -> None:
     failed, inline = query(path, ALL.format("requests"))
     (item,) = query(path, ALL.format("items"))
 
-    assert failed["state"] == "dropped"
+    assert failed["state"] == "failed"
     assert failed["error_type"] == "IgnoreRequest"
     assert "redirections" in failed["error_text"]
     assert (inline["kind"], inline["parent_id"]) == ("inline", failed["id"])
@@ -144,10 +149,168 @@ def test_an_error_of_a_downloader_middleware(record: Any, error: Exception) -> N
     path = record(ProductSpider, DOWNLOADER_MIDDLEWARES={FailingMiddleware: 500})
     (request,) = query(path, ALL.format("requests"))
 
-    is_ignored = isinstance(error, IgnoreRequest)
-    assert request["state"] == ("dropped" if is_ignored else "failed")
+    assert request["state"] == "failed"
     assert request["error_text"] == "no body"
     assert request["errback"] is None
+
+
+class StoresRequests:
+    """Turns requests into dicts, as code that saves them does."""
+
+    errbacks: ClassVar[list[Any]] = []
+
+    @classmethod
+    def from_crawler(cls, crawler: Any) -> Any:
+        middleware = cls()
+        middleware.crawler = crawler  # type: ignore[attr-defined]
+        return middleware
+
+    def process_request(self, request: Request) -> None:
+        self.errbacks.append(request.errback)
+        request.to_dict(spider=self.crawler.spider)  # type: ignore[attr-defined]
+
+    def process_response(self, request: Request, response: Response) -> Response:
+        self.process_request(request)
+        return response
+
+
+class FetchesTokenFirst:
+    async def process_request(self, request: Request) -> None:
+        if "/token" not in request.url:
+            url = f"{request.url}/token"
+            await request.replace(url=url, callback=None, dont_filter=True)
+
+
+@pytest.mark.parametrize("middleware", [StoresRequests, FetchesTokenFirst])
+def test_middlewares_see_the_requests_of_the_spider_unchanged(
+    crawl: Crawl, tmp_path: Path, middleware: type
+) -> None:
+    StoresRequests.errbacks.clear()
+    settings = {"DOWNLOADER_MIDDLEWARES": {middleware: 500}}
+
+    result = crawl(ProductSpider, recorder_settings(tmp_path) | settings)
+
+    assert len(result.items()) == 1
+    assert set(StoresRequests.errbacks) <= {None}
+
+
+@pytest.mark.parametrize("level", ["full", "failures"])
+def test_a_middleware_that_returns_the_same_request_to_retry_it(
+    record: Any, level: str
+) -> None:
+    class RetryTwice:
+        def process_response(
+            self, request: Request, response: Response
+        ) -> Response | Request:
+            request.meta["tries"] = request.meta.get("tries", 0) + 1
+            if request.meta["tries"] == 3:
+                return response
+            request.dont_filter = True
+            return request
+
+    settings = {"DOWNLOADER_MIDDLEWARES": {RetryTwice: 500}, "BLACKBOX_FIRST_N": 0}
+    path = record(ProductSpider, BLACKBOX_RECORD=level, **settings)
+    requests = query(path, ALL.format("requests"))
+
+    if level == "failures":
+        assert requests == []
+        return
+    assert [(r["kind"], r["attempt"], r["state"]) for r in requests] == [
+        ("start", 1, "done"),
+        ("retry", 2, "done"),
+        ("retry", 3, "done"),
+    ]
+    assert [r["parent_id"] for r in requests] == [
+        None,
+        *(r["id"] for r in requests[:2]),
+    ]
+
+
+def without_private_attribute(self: Recorder, request: Request) -> bool:
+    """Run the real method with a downloader that lacks the attribute."""
+    engine = SimpleNamespace(downloader=SimpleNamespace())
+    recorder: Any = SimpleNamespace(_crawler=SimpleNamespace(engine=engine))
+    return ORIGINAL_IS_UNSCHEDULED(recorder, request)
+
+
+ORIGINAL_IS_UNSCHEDULED = Recorder._is_unscheduled
+
+
+def test_a_scrapy_version_without_its_private_parts(
+    record: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing(*args: Any) -> None:
+        raise AttributeError("not in this version")
+
+    monkeypatch.setattr(Recorder, "_watch_failures", missing)
+    monkeypatch.setattr(Crawler, "get_downloader_middleware", missing)
+    monkeypatch.setattr(Recorder, "_is_unscheduled", without_private_attribute)
+
+    class PartlyFailingSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request(self.site.url("/page"))
+            yield Request("http://127.0.0.1:1/", errback=self.on_error)
+
+        async def parse(self, response: Response) -> None:
+            await Request(self.site.url("/inline"))
+
+        def on_error(self, failure: Any) -> None:
+            pass
+
+    path = record(PartlyFailingSpider, RETRY_ENABLED=False)
+    requests = {r["url"]: r for r in query(path, ALL.format("requests"))}
+    kinds = {names([r])[0]: (r["kind"], r["state"]) for r in requests.values()}
+
+    assert kinds == {
+        "page": ("start", "done"),
+        "inline": ("inline", "done"),
+        "": ("start", "failed"),
+    }
+
+
+def test_no_body_is_lost_when_the_writer_can_keep_up(
+    crawl: Crawl, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The recorded signals keep every response, and then Scrapy pauses.
+    monkeypatch.setattr(crawling, "RECORDED_SIGNALS", ())
+    body = b"<p>" + os.urandom(75_000).hex().encode()
+
+    class PacedSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(100):
+                yield Request(self.site.url(f"/{number}"))
+                await asyncio.sleep(0.01)
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"a": 1}
+
+    def serve(request: Request) -> Response:
+        # Different bodies, because equal ones are saved once.
+        return HtmlResponse(request.url, body=body + request.url.encode())
+
+    # The bodies of the whole crawl are four times as large.
+    settings = {"BLACKBOX_BODY": "all", "BLACKBOX_BUFFER_MB": 4} | offline(serve)
+    result = crawl(PacedSpider, recorder_settings(tmp_path) | settings)
+
+    assert result.stats["blackbox/bodies_saved"] == 100
+
+
+def test_the_text_of_errors_is_cleaned_before_it_is_cut(record: Any) -> None:
+    url = "https://user:secret-value@a.example/"
+    lengths = range(MAX_ERROR_LENGTH - 100, MAX_ERROR_LENGTH + 100, 5)
+
+    class LongErrorSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for length in lengths:
+                yield Request(self.site.url(f"/{length}"), cb_kwargs={"n": length})
+
+        def parse(self, response: Response, n: int) -> None:
+            raise ValueError("a" * n + url + "z" * n)
+
+    errors = query(record(LongErrorSpider), ALL.format("errors"))
+
+    assert len(errors) == len(lengths)
+    assert all("secret" not in e["message"] + e["traceback"] for e in errors)
 
 
 def test_depth_priority_and_options_set_by_spider_middlewares(record: Any) -> None:

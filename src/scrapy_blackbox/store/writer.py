@@ -36,7 +36,13 @@ BODIES_PER_STATEMENT = 100
 ROW_COST = 500
 
 # Errors of a single value. Any other error means that the file is unusable.
-DATA_ERRORS = (ValueError, OverflowError, TypeError, sqlite3.InterfaceError)
+DATA_ERRORS = (
+    ValueError,
+    OverflowError,
+    TypeError,
+    sqlite3.DataError,
+    sqlite3.InterfaceError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,19 +148,7 @@ class RunWriter:
     def _write_until_closed(self) -> None:
         is_open = True
         while is_open:
-            entry = self._queue.get()
-            batch: list[_Entry] = []
-            commit_at = monotonic() + SECONDS_PER_COMMIT
-            while entry is not None and len(batch) < ROWS_PER_COMMIT:
-                batch.append(entry)
-                try:
-                    entry = self._queue.get(timeout=max(0, commit_at - monotonic()))
-                except Empty:
-                    break
-            else:
-                if entry is not None:
-                    batch.append(entry)
-            is_open = entry is not None
+            batch, is_open = self._next_batch()
             self._rows_in_batch = len(batch)
             self._connection.execute("BEGIN")
             self._write_batch(batch)
@@ -162,6 +156,26 @@ class RunWriter:
             self._rows_in_batch = 0
             with self._lock:
                 self._queued_bytes -= sum(entry.size for entry in batch)
+
+    def _next_batch(self) -> tuple[list[_Entry], bool]:
+        """Collect rows for a commit, and say whether more can follow."""
+        batch: list[_Entry] = []
+        size = 0
+        # A batch leaves the queue when it is written, so a large one would soon
+        # fill the queue.
+        max_size = self._max_queued_bytes // 8
+        entry = self._queue.get()
+        commit_at = monotonic() + SECONDS_PER_COMMIT
+        while entry is not None:
+            batch.append(entry)
+            size += entry.size
+            if len(batch) >= ROWS_PER_COMMIT or size >= max_size:
+                return batch, True
+            try:
+                entry = self._queue.get(timeout=max(0, commit_at - monotonic()))
+            except Empty:
+                return batch, True
+        return batch, False
 
     def _write_batch(self, batch: list[_Entry]) -> None:
         self._save_bodies(batch)

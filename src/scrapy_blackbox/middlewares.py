@@ -15,7 +15,6 @@ from scrapy.crawler import Crawler
 from scrapy.exceptions import NotConfigured
 from scrapy.http import Response
 
-from scrapy_blackbox.errbacks import restore_errback
 from scrapy_blackbox.recorder import Recorder
 
 
@@ -106,13 +105,9 @@ class RequestObserver(_Observer):
     def process_request(self, request: Request) -> None:
         self._recorder.request_starts(request)
 
-    def process_response(self, request: Request, response: Response) -> Response:
-        restore_errback(request)
-        return response
-
     def process_exception(self, request: Request, exception: Exception) -> None:
         # The other middlewares were asked first, and none of them retried it.
-        self._recorder.inline_request_failed(request, exception)
+        self._recorder.request_failed(request, exception)
 
 
 class AttemptObserver(_Observer):

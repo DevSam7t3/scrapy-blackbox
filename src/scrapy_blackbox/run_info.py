@@ -7,7 +7,6 @@ import platform
 import subprocess
 import sys
 from importlib.metadata import PackageNotFoundError, version
-from itertools import pairwise
 from typing import Any
 
 from scrapy import Spider
@@ -62,11 +61,14 @@ def _spider_args(redactor: Redactor) -> dict[str, str]:
     them too, but also everything else that the spider stores there.
     """
     arguments: dict[str, str] = {}
-    for option, value in pairwise([*sys.argv, ""]):
-        text = value if option == "-a" else option[2:]
-        if option.startswith("-a") and "=" in text:
-            name, _, argument = text.partition("=")
-            arguments[name] = argument
+    options = iter(sys.argv)
+    for option in options:
+        if not option.startswith("-a"):
+            continue
+        text = next(options, "") if option == "-a" else option[2:]
+        name, separator, value = text.partition("=")
+        if separator:
+            arguments[name] = value
     return redactor.spider_args(arguments)
 
 

@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
 
-from scrapy import Request
+from scrapy import Request, signals
 from scrapy.http import Response
 
 from tests.conftest import Crawl
@@ -94,3 +94,39 @@ def test_the_downloader_knows_which_requests_were_not_scheduled(crawl: Crawl) ->
     crawl(Spider, {"DOWNLOADER_MIDDLEWARES": {Middleware: 1}})
 
     assert unscheduled == {"product": False, "inline": True}
+
+
+def test_the_engine_passes_every_failure_through_one_method(crawl: Crawl) -> None:
+    """Also an error of process_response, which no other component is told."""
+    seen: list[str] = []
+
+    class FailingMiddleware:
+        def process_response(self, request: Request, response: Response) -> Response:
+            raise ValueError
+
+    class Extension:
+        def __init__(self, crawler: Any) -> None:
+            self.crawler = crawler
+            crawler.signals.connect(self.spider_opened, signals.spider_opened)
+
+        @classmethod
+        def from_crawler(cls, crawler: Any) -> Any:
+            return cls(crawler)
+
+        def spider_opened(self) -> None:
+            scraper = self.crawler.engine.scraper
+            original = scraper.enqueue_scrape
+
+            def enqueue_scrape(result: Any, request: Request) -> Any:
+                seen.append(type(result.value).__name__)
+                return original(result, request)
+
+            scraper.enqueue_scrape = enqueue_scrape
+
+    settings = {
+        "EXTENSIONS": {Extension: 1},
+        "DOWNLOADER_MIDDLEWARES": {FailingMiddleware: 500},
+    }
+    crawl(SiteSpider, settings)
+
+    assert seen == ["ValueError"]

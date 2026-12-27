@@ -8,7 +8,7 @@ import re
 import traceback
 from collections.abc import Callable
 from datetime import UTC, datetime
-from functools import wraps
+from functools import partial, wraps
 from inspect import signature
 from pathlib import Path
 from time import monotonic
@@ -22,6 +22,7 @@ from scrapy.crawler import Crawler
 from scrapy.downloadermiddlewares.offsite import OffsiteMiddleware
 from scrapy.exceptions import CloseSpider, IgnoreRequest, NotConfigured
 from scrapy.http import BodyFileResponse, Response, TextResponse
+from scrapy.http.request import NO_CALLBACK
 from scrapy.spidermiddlewares.httperror import HttpError
 from scrapy.utils.asyncio import is_asyncio_available
 from scrapy.utils.project import data_path
@@ -30,7 +31,6 @@ from twisted.python.failure import Failure
 from scrapy_blackbox.buffer import BodyBuffer
 from scrapy_blackbox.codec import Encoder
 from scrapy_blackbox.config import Config, RecordLevel, is_enabled
-from scrapy_blackbox.errbacks import FollowedErrback, restore_errback
 from scrapy_blackbox.fields import FieldStats, is_empty_value
 from scrapy_blackbox.inputs import InputReader, callback_name
 from scrapy_blackbox.journal import Journal
@@ -64,7 +64,8 @@ T = TypeVar("T")
 # After this many errors of its own, the recorder turns itself off.
 MAX_INTERNAL_ERRORS = 10
 
-MAX_TRACEBACK_LENGTH = 20_000
+# The longest error message or traceback that is saved.
+MAX_ERROR_LENGTH = 20_000
 
 LEVELS_WITH_DATA = (RecordLevel.FAILURES, RecordLevel.FULL)
 
@@ -115,6 +116,7 @@ class Recorder:
         self._run: dict[str, Any] = {}
         self._started_at = monotonic()
         self._offsite: OffsiteMiddleware | None = None
+        self._sees_failures = False
         # The item observer is always there.
         pipelines = crawler.settings.get_component_priority_dict_with_base(
             "ITEM_PIPELINES"
@@ -165,12 +167,12 @@ class Recorder:
             self._run = {"run_id": run_id, "started_at": now.isoformat()}
             self._run |= describe_run(self._crawler, spider, self._redactor)
             self._journal.save_run(self._run)
-            self._offsite = self._crawler.get_downloader_middleware(OffsiteMiddleware)
         except Exception:
             self._count("internal_errors")
             logger.exception("Cannot start a recording. This run is not recorded.")
             return
         self.is_on = True
+        self._connect_to_engine()
 
     async def spider_closed(self, reason: str) -> None:
         if self._writer is None:
@@ -256,19 +258,23 @@ class Recorder:
         if record is not None and record.page is not None:
             record.page.yielded.pop(request.id, None)
 
-    def request_scheduled(self, request: Request) -> None:
-        # A retry is a copy. This must work even if the recorder is off.
-        restore_errback(request)
-        self._request_scheduled(request)
-
     @guarded
-    def _request_scheduled(self, request: Request) -> None:
+    def request_scheduled(self, request: Request) -> None:
         record = self._open.get(request.id)
-        if record is None or record.state is not State.YIELDED:
+        if record is None:
             parent = self._parent_of(request, None)
             kind = Kind.START if request.parent_id is None else Kind.OTHER
             record = self._register(request, parent, kind)
             self._supersede(parent)
+        elif record.has_started:
+            # A downloader middleware returned the same object to try it again.
+            earlier = record
+            record = self._register(request, earlier, Kind.RETRY)
+            record.kind, record.attempt = Kind.RETRY, earlier.attempt + 1
+            self._supersede(earlier)
+        elif record.state is not State.YIELDED:
+            # The spider yielded the same object twice.
+            record = self._register(request, record.parent, record.kind)
         else:
             # Spider middlewares change these after the callback yields.
             record.depth = _depth_of(request)
@@ -294,22 +300,16 @@ class Recorder:
     @guarded
     def request_starts(self, request: Request) -> None:
         """The first downloader middleware received a request."""
-        if self._is_unscheduled(request):
-            if request.id not in self._open:
-                self._register_unscheduled(request)
-        else:
-            if request.id not in self._open:
-                # The scheduler loaded it from an earlier run, or got it from
-                # another process.
-                is_start = request.parent_id is None
-                kind = Kind.START if is_start else Kind.CALLBACK
-                self._register(request, None, kind).fingerprint = self._fingerprint(
-                    request
-                )
-            restore_errback(request)
-            request.errback = FollowedErrback(
-                request, self._errback_starts, self._errback_failed
-            )
+        record = self._open.get(request.id)
+        if record is None and self._is_unscheduled(request):
+            record = self._register_unscheduled(request)
+        elif record is None:
+            # The scheduler loaded it from an earlier run, or got it from another
+            # process.
+            kind = Kind.START if request.parent_id is None else Kind.CALLBACK
+            record = self._register(request, None, kind)
+            record.fingerprint = self._fingerprint(request)
+        record.has_started = True
         # A request that another component makes now belongs to nobody.
         current_request.set(None)
 
@@ -337,33 +337,70 @@ class Recorder:
             self._note_error(record, exception)
 
     @guarded
-    def inline_request_failed(self, request: Request, exception: Exception) -> None:
-        """No middleware could recover from the failure of an inline request."""
+    def request_failed(self, request: Request, exception: Exception) -> None:
+        """No middleware could recover from an error of the download.
+
+        This does not see every error of a scheduled request. See
+        ``_connect_to_engine``.
+        """
         record = self._open.get(request.id)
-        if record is not None and not record.is_scheduled:
+        if record is not None and not (record.is_scheduled and self._sees_failures):
             self._fail(record, request, exception)
 
     @guarded
-    def _errback_starts(self, request: Request, failure: Failure) -> None:
-        """No middleware could recover from a failure. The errback runs next."""
+    def _download_failed(self, request: Request, failure: Failure) -> None:
+        """The engine passes a failure to the spider. The errback runs next."""
         record = self._open.get(request.id)
         current_request.set(record)
         if record is None or failure.value is None:
             return
-        record.is_active = True
+        record.is_active = request.errback is not None
         self._fail(record, request, failure.value)
 
-    @guarded
-    def _errback_failed(self, request: Request) -> None:
-        record = current_request.get()
-        if record is not None and record.id == request.id:
-            record.is_active = False
+    def _connect_to_engine(self) -> None:
+        """Use two parts of Scrapy that are not public.
+
+        The recording is less exact without them, but it still works.
+        """
+        try:
+            self._offsite = self._crawler.get_downloader_middleware(OffsiteMiddleware)
+        except Exception:
+            logger.warning("Offsite requests will not be marked in the recording.")
+        try:
+            self._watch_failures()
+        except Exception:
+            logger.warning("Some failed downloads will have no cause in the recording.")
+
+    def _watch_failures(self) -> None:
+        """Learn about every failed download when the engine does.
+
+        No signal and no middleware is told if a downloader middleware raises an
+        error for a response, and none knows when an errback starts.
+        """
+        scraper = self._crawler.engine.scraper
+        original = scraper.enqueue_scrape
+
+        def enqueue_scrape(result: Response | Failure, request: Request) -> Any:
+            if not isinstance(result, Failure):
+                return original(result, request)
+            self._download_failed(request, result)
+            record = current_request.get()
+            finished = original(result, request)
+            if record is not None:
+                finished.addBoth(partial(_deactivate, record))
+            return finished
+
+        scraper.enqueue_scrape = enqueue_scrape  # type: ignore[method-assign]
+        self._sees_failures = True
 
     def _fail(
         self, record: RequestRecord, request: Request, exception: BaseException
     ) -> None:
         self._note_error(record, exception)
-        if isinstance(exception, IgnoreRequest):
+        is_deliberate = isinstance(exception, (CloseSpider, IgnoreRequest))
+        if is_deliberate and record.http_status is None:
+            # Such as robots.txt. After a response it is a failure, because the
+            # spider expected a page, for example at the end of a redirect loop.
             self._close(record, State.DROPPED)
             return
         self._close(record, State.FAILED, self._describe_request(request, record))
@@ -373,7 +410,7 @@ class Recorder:
 
     def _note_error(self, record: RequestRecord, exception: BaseException) -> None:
         record.error_type = type(exception).__name__
-        record.error_text = self._redactor.text(_text_of(exception))
+        record.error_text = self._message_of(exception)
 
     def _register(
         self,
@@ -419,32 +456,41 @@ class Recorder:
         self._open[request.id] = record
         return record
 
-    def _register_unscheduled(self, request: Request) -> None:
+    def _register_unscheduled(self, request: Request) -> RequestRecord:
         """Register a request that a callback awaits, or a component needs."""
         previous = self._parent_of(request, None)
         if previous is not None:
             # An attempt of an inline request that was retried or redirected.
             record = self._register(request, previous, Kind.OTHER)
-            record.is_scheduled = False
             record.awaited_by = previous.awaited_by
             self._supersede(previous)
-            return
+        elif waiting := self._waiting_callback():
+            record = self._register(request, waiting, Kind.INLINE)
+            record.awaited_by = waiting
+            if waiting.page is not None:
+                waiting.page.has_inline_requests = True
+        else:
+            record = self._register(request, None, Kind.OTHER)
+        record.is_scheduled = False
+        return record
+
+    def _waiting_callback(self) -> RequestRecord | None:
+        """The request whose callback awaits something at this moment."""
         waiting = current_request.get()
         item = current_item.get()
         is_in_pipeline = item is not None and item.outcome is None
         if waiting is None or not waiting.is_active or is_in_pipeline:
-            self._register(request, None, Kind.OTHER).is_scheduled = False
-            return
-        record = self._register(request, waiting, Kind.INLINE)
-        record.is_scheduled = False
-        record.awaited_by = waiting
-        if waiting.page is not None:
-            waiting.page.has_inline_requests = True
+            return None
+        return waiting
 
     def _is_unscheduled(self, request: Request) -> bool:
         """Whether a component downloads this request without the scheduler."""
-        middlewares = self._crawler.engine.downloader.middleware
-        return request in middlewares._unscheduled_requests
+        middlewares = getattr(self._crawler.engine.downloader, "middleware", None)
+        # Private in Scrapy, so it can disappear.
+        requests = getattr(middlewares, "_unscheduled_requests", None)
+        if requests is None:
+            return request.callback is NO_CALLBACK
+        return request in requests
 
     def _parent_of(
         self, request: Request, candidate: RequestRecord | None
@@ -829,8 +875,7 @@ class Recorder:
             return
         item.outcome = outcome
         if error is not None:
-            message = f"{type(error).__name__}: {error}"
-            item.reason = self._redactor.text(message)
+            item.reason = f"{type(error).__name__}: {self._message_of(error)}"
         if item.t_pipelines is not None:
             item.pipeline_ms = (monotonic() - item.t_pipelines) * 1000
         page = item.page
@@ -871,18 +916,36 @@ class Recorder:
     def _count(self, name: str, count: int = 1) -> None:
         self._crawler.stats.inc_value(f"blackbox/{name}", count)
 
+    def _message_of(self, error: BaseException) -> str:
+        try:
+            text = str(error)
+        except Exception:
+            return "The error has no readable text."
+        return self._clean_long_text(text)[:MAX_ERROR_LENGTH]
+
+    def _clean_long_text(self, text: str) -> str:
+        """Remove secrets from a text that will be cut to the maximum length.
+
+        A cut can split a URL, and then its secrets are not recognised. So a very
+        long text is first cut far away from the final cut.
+        """
+        if len(text) > 10 * MAX_ERROR_LENGTH:
+            half = 5 * MAX_ERROR_LENGTH
+            text = f"{text[:half]} ... {text[-half:]}"
+        return self._redactor.text(text)
+
     def _describe_error(self, stage: str, error: BaseException) -> ErrorText:
         """Copy the text of an exception, which must not be kept itself."""
         try:
             lines = "".join(traceback.format_exception(error))
         except Exception:
             lines = ""
-        # Cleaned before it is cut, because a part of a URL is not recognised.
         return ErrorText(
             stage=stage,
             type=type(error).__name__,
-            message=self._redactor.text(_text_of(error)),
-            traceback=self._redactor.text(lines)[-MAX_TRACEBACK_LENGTH:],
+            message=self._message_of(error),
+            # The end is the most useful part.
+            traceback=self._clean_long_text(lines)[-MAX_ERROR_LENGTH:],
             t=self._now(),
         )
 
@@ -897,8 +960,6 @@ def _depth_of(request: Request) -> int | None:
     return depth if isinstance(depth, int) else None
 
 
-def _text_of(error: BaseException) -> str:
-    try:
-        return str(error)
-    except Exception:
-        return "The error has no readable text."
+def _deactivate(record: RequestRecord, result: T) -> T:
+    record.is_active = False
+    return result

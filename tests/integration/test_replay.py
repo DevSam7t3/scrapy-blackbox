@@ -200,6 +200,19 @@ def test_close_spider_only_affects_its_own_page(
     assert sum(r.outcome is Outcome.SAME for r in results) == 19
 
 
+def test_an_unchanged_spider_that_closes_itself_is_the_same(
+    record: Record, replay_offline: Replay
+) -> None:
+    class LimitedSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"a": 1}
+            raise CloseSpider("limit")
+
+    (result,) = replay_offline(LimitedSpider, record(LimitedSpider))
+
+    assert result.outcome is Outcome.SAME
+
+
 def test_a_spider_that_refuses_to_close_still_finishes(
     record: Record, replay_offline: Replay
 ) -> None:

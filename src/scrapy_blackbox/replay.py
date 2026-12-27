@@ -11,6 +11,7 @@ from typing import Any, Self
 
 from scrapy import Request, Spider, signals
 from scrapy.crawler import AsyncCrawlerRunner, Crawler
+from scrapy.exceptions import CloseSpider
 from scrapy.http import Response
 from scrapy.settings import BaseSettings, Settings, default_settings
 
@@ -314,7 +315,9 @@ class _CollectOutput:
             page = self._session.pages[number]
             items = self._items.get(number, [])
             comparison = Comparison(Outcome.BROKEN)
-            if type(exception).__name__ == page.error_type:
+            # CloseSpider is a normal way to stop, so it was not saved as an error.
+            is_normal = isinstance(exception, CloseSpider) and not page.error_type
+            if is_normal or type(exception).__name__ == page.error_type:
                 comparison = compare_items(self._encoder.clean(page.items), items)
             self._session.add_result(number, comparison, items, repr(exception))
         # Handled here, so that CloseSpider does not end the whole replay.
