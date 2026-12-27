@@ -1,27 +1,36 @@
-"""What the recorder saves, and that it never disturbs the crawl."""
+"""Which requests are recorded, and that recording never disturbs the crawl."""
 
 from __future__ import annotations
 
+import asyncio
 import gc
+import sys
+import time
 import weakref
 from collections.abc import AsyncIterator, Iterator
 from datetime import date
+from inspect import isfunction
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 import pytest
-from scrapy import Request, Spider
+from scrapy import Request
+from scrapy.exceptions import CloseSpider, DropItem
 from scrapy.http import Response
 from scrapy.settings import BaseSettings, Settings
 
 from scrapy_blackbox import Addon
-from scrapy_blackbox.middleware import RecorderSpiderMiddleware
-from scrapy_blackbox.store import PageWriter, load_pages
+from scrapy_blackbox.middlewares import CallbackObserver
+from scrapy_blackbox.recorder import MAX_INTERNAL_ERRORS, Recorder, guarded
+from scrapy_blackbox.store.reader import load_pages
+from scrapy_blackbox.store.writer import RunWriter
 from tests.conftest import Crawl
-from tests.crawling import SiteSpider
+from tests.crawling import CrawlResult, SiteSpider
 from tests.integration.conftest import Record, recorder_settings, recordings
 from tests.integration.spiders import ProductSpider
-from tests.server import SECRET_COOKIE
+from tests.recordings import everything_in, query
+from tests.server import SECRET_COOKIE, Site
 
 
 def test_no_secret_reaches_the_file(
@@ -53,8 +62,7 @@ def test_no_secret_reaches_the_file(
     (path,) = recordings(tmp_path)
     (page,) = load_pages(path)
 
-    # The body is compressed in the file, so look at the loaded page as well.
-    content = path.read_bytes().decode("latin-1") + repr(page)
+    content = everything_in(path)
     assert [secret for secret in secrets if secret in content] == []
     assert page.items == [{"url": page.url}]
 
@@ -64,163 +72,6 @@ def test_nothing_is_recorded_unless_enabled(crawl: Crawl, tmp_path: Path) -> Non
 
     assert crawl(ProductSpider, settings).items()
     assert recordings(tmp_path) == []
-
-
-class NotAnItemSpider(SiteSpider):
-    def parse(self, response: Response) -> Iterator[Any]:
-        yield 42
-
-
-class FailingCallbackSpider(SiteSpider):
-    def parse(self, response: Response) -> Iterator[Any]:
-        yield {"value": 1}
-        raise ValueError
-
-
-class NestedFunctionCallbackSpider(SiteSpider):
-    async def start(self) -> AsyncIterator[Any]:
-        def parse_nested(response: Response) -> Iterator[Any]:
-            yield {"value": 1}
-
-        yield Request(self.site.url("/product"), callback=parse_nested)
-
-
-@pytest.mark.parametrize(
-    "spider", [NotAnItemSpider, FailingCallbackSpider, NestedFunctionCallbackSpider]
-)
-def test_a_page_that_cannot_be_recorded_is_counted_and_the_crawl_goes_on(
-    crawl: Crawl, tmp_path: Path, spider: type[Spider]
-) -> None:
-    result = crawl(spider, recorder_settings(tmp_path))
-
-    assert len(result.items()) == 1
-    assert result.stats["blackbox/pages_skipped"] == 1
-    assert "blackbox/pages_recorded" not in result.stats
-
-
-def test_a_folder_that_cannot_be_written_does_not_stop_the_crawl(
-    crawl: Crawl, tmp_path: Path
-) -> None:
-    blocker = tmp_path / "file"
-    blocker.touch()
-
-    result = crawl(ProductSpider, recorder_settings(blocker / "folder"))
-
-    assert result.items() == [{"name": "Relay", "price": "9.50"}]
-    assert result.stats["blackbox/pages_skipped"] == 1
-
-
-def test_an_error_while_saving_does_not_reach_the_crawl(
-    crawl: Crawl, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def fail(*args: Any) -> None:
-        raise OSError("No space left on device")
-
-    monkeypatch.setattr(PageWriter, "add", fail)
-
-    result = crawl(ProductSpider, recorder_settings(tmp_path))
-
-    assert result.items() == [{"name": "Relay", "price": "9.50"}]
-    assert result.stats["blackbox/pages_skipped"] == 1
-
-
-class StopsEarly:
-    async def process_spider_output(
-        self, response: Response, result: AsyncIterator[Any]
-    ) -> AsyncIterator[Any]:
-        async for output in result:
-            yield output
-            return
-
-
-class FailsEarly:
-    async def process_spider_output(
-        self, response: Response, result: AsyncIterator[Any]
-    ) -> AsyncIterator[Any]:
-        async for output in result:
-            yield output
-            raise ValueError("another middleware failed")
-
-
-@pytest.mark.parametrize("middleware", [StopsEarly, FailsEarly])
-def test_a_page_that_another_middleware_cuts_short_is_counted(
-    crawl: Crawl, tmp_path: Path, middleware: type
-) -> None:
-    class TwoItemsSpider(SiteSpider):
-        def parse(self, response: Response) -> Iterator[Any]:
-            yield {"number": 1}
-            yield {"number": 2}
-
-    settings = recorder_settings(tmp_path) | {"SPIDER_MIDDLEWARES": {middleware: 900}}
-    result = crawl(TwoItemsSpider, settings)
-
-    assert len(result.items()) == 1
-    assert result.stats["blackbox/pages_skipped"] == 1
-
-
-def test_errback_output_is_not_saved_as_callback_output(
-    crawl: Crawl, tmp_path: Path
-) -> None:
-    class RejectResponse:
-        def process_spider_input(self, response: Response) -> None:
-            raise ValueError("rejected")
-
-    class ErrbackSpider(SiteSpider):
-        async def start(self) -> AsyncIterator[Any]:
-            yield Request(self.site.url("/product"), errback=self.on_error)
-
-        def on_error(self, failure: Any) -> Iterator[Any]:
-            yield {"from": "errback"}
-
-    # Closer to the spider than Scrapy's own middlewares.
-    middlewares = {"SPIDER_MIDDLEWARES": {RejectResponse: 1200}}
-    result = crawl(ErrbackSpider, recorder_settings(tmp_path) | middlewares)
-    (path,) = recordings(tmp_path)
-
-    assert result.items() == [{"from": "errback"}]
-    assert load_pages(path) == []
-
-
-def test_none_is_ignored_and_arguments_are_saved_before_they_change(
-    record: Record,
-) -> None:
-    class ChangingSpider(SiteSpider):
-        async def start(self) -> AsyncIterator[Any]:
-            yield Request(self.site.url("/product"), cb_kwargs={"tags": []})
-
-        def parse(self, response: Response, tags: list[str]) -> Iterator[Any]:
-            tags.append("changed")
-            yield None
-            yield {"tags": tags}
-
-    (page,) = load_pages(record(ChangingSpider))
-
-    assert page.cb_kwargs == {"tags": []}
-    assert page.items == [{"tags": ["changed"]}]
-
-
-def test_a_page_that_cannot_be_saved_does_not_stay_in_memory(
-    crawl: Crawl, tmp_path: Path
-) -> None:
-    """Scrapy pauses the crawl when too many responses are still in memory."""
-    responses: list[weakref.ref[Response]] = []
-
-    class BadItemSpider(SiteSpider):
-        def parse(self, response: Response) -> Iterator[Any]:
-            responses.append(weakref.ref(response))
-            yield 42
-
-    gc.disable()
-    try:
-        result = crawl(BadItemSpider, recorder_settings(tmp_path))
-        # The test harness keeps every signal, and with it the response.
-        result.events.clear()
-        alive = [response for response in responses if response() is not None]
-    finally:
-        gc.enable()
-
-    assert len(responses) == 1
-    assert alive == []
 
 
 def test_scrapy_internals_and_download_options_are_no_loss(record: Record) -> None:
@@ -268,56 +119,6 @@ def test_losses_name_what_a_replay_cannot_restore(record: Record) -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    ("settings", "meta"),
-    [
-        ({}, {"blackbox": False}),
-        ({}, {"blackbox": "events"}),
-        ({}, {"blackbox": {"body": "none"}}),
-        ({"BLACKBOX_RECORD": "none"}, {}),
-    ],
-)
-def test_a_request_that_is_not_selected_is_only_counted(
-    crawl: Crawl, tmp_path: Path, settings: dict[str, Any], meta: dict[str, Any]
-) -> None:
-    class MetaSpider(ProductSpider):
-        async def start(self) -> AsyncIterator[Any]:
-            yield Request(self.site.url("/product"), meta=meta)
-
-    result = crawl(MetaSpider, recorder_settings(tmp_path) | settings)
-
-    assert result.stats["blackbox/pages_not_selected"] == 1
-    assert "blackbox/pages_recorded" not in result.stats
-
-
-def test_metadata_can_select_a_request_that_the_settings_do_not(
-    crawl: Crawl, tmp_path: Path
-) -> None:
-    class MarkedSpider(ProductSpider):
-        async def start(self) -> AsyncIterator[Any]:
-            yield Request(self.site.url("/marked"), meta={"blackbox": True})
-            yield Request(self.site.url("/other"))
-
-    settings = recorder_settings(tmp_path) | {"BLACKBOX_RECORD": "none"}
-    result = crawl(MarkedSpider, settings)
-
-    assert result.stats["blackbox/pages_recorded"] == 1
-    assert result.stats["blackbox/pages_not_selected"] == 1
-
-
-def test_metadata_cannot_get_around_the_size_limit(
-    crawl: Crawl, tmp_path: Path
-) -> None:
-    class MarkedSpider(ProductSpider):
-        async def start(self) -> AsyncIterator[Any]:
-            yield Request(self.site.url("/product"), meta={"blackbox": True})
-
-    settings = recorder_settings(tmp_path) | {"BLACKBOX_MAX_BODY_KB": 0}
-    result = crawl(MarkedSpider, settings)
-
-    assert result.stats["blackbox/pages_skipped"] == 1
-
-
 def test_an_invalid_setting_stops_the_spider(crawl: Crawl, tmp_path: Path) -> None:
     settings = recorder_settings(tmp_path) | {"BLACKBOX_RECORD": "everything"}
 
@@ -354,20 +155,8 @@ def test_the_command_line_wins_over_the_spider_and_the_project(
     from_project = crawl(ConfiguredSpider, project)
     from_command_line = crawl(ConfiguredSpider, command_line)
 
-    assert from_project.stats["blackbox/pages_recorded"] == 1
-    assert from_command_line.stats["blackbox/pages_not_selected"] == 1
-
-
-def test_a_recorder_that_is_listed_by_hand_follows_the_master_switch(
-    crawl: Crawl, tmp_path: Path
-) -> None:
-    settings = {
-        "SPIDER_MIDDLEWARES": {RecorderSpiderMiddleware: 1100},
-        "BLACKBOX_DIR": str(tmp_path),
-    }
-
-    assert crawl(ProductSpider, settings).items()
-    assert recordings(tmp_path) == []
+    assert from_project.stats["blackbox/pages_saved"] == 1
+    assert from_command_line.stats["blackbox/requests_not_selected"] == 1
 
 
 def test_unknown_settings_are_logged_when_the_spider_starts(
@@ -385,3 +174,407 @@ def test_a_disabled_addon_changes_no_settings() -> None:
     Addon().update_settings(settings)
 
     assert settings.copy_to_dict() == before
+
+
+def test_a_component_that_is_listed_by_hand_follows_the_master_switch(
+    crawl: Crawl, tmp_path: Path
+) -> None:
+    settings = {
+        "SPIDER_MIDDLEWARES": {CallbackObserver: 1100},
+        "BLACKBOX_DIR": str(tmp_path),
+    }
+
+    assert crawl(ProductSpider, settings).items()
+    assert recordings(tmp_path) == []
+
+
+class MarkedSpider(ProductSpider):
+    """Requests one page for each value of the "blackbox" meta key."""
+
+    marks: tuple[Any, ...] = ()
+
+    async def start(self) -> AsyncIterator[Any]:
+        for number, mark in enumerate(self.marks):
+            meta = {} if mark is None else {"blackbox": mark}
+            yield Request(self.site.url(f"/{number}"), meta=meta)
+
+
+@pytest.mark.parametrize(
+    ("level", "marks", "saved"),
+    [
+        ("full", (None, False), ["/0"]),
+        ("none", (None, True), ["/1"]),
+        ("none", (None, "events"), ["/1"]),
+        ("events", (None, "none"), ["/0"]),
+    ],
+)
+def test_metadata_and_settings_select_requests(
+    crawl: Crawl, tmp_path: Path, level: str, marks: tuple[Any, ...], saved: list[str]
+) -> None:
+    class Spider(MarkedSpider):
+        pass
+
+    Spider.marks = marks
+    result = crawl(Spider, recorder_settings(tmp_path) | {"BLACKBOX_RECORD": level})
+    (path,) = recordings(tmp_path)
+
+    for table in ("requests", "pages"):
+        urls = [row["url"] for row in query(path, f"SELECT url FROM {table}")]
+        assert ["/" + url.rpartition("/")[2] for url in urls] == saved
+    assert result.stats["blackbox/requests_not_selected"] == 1
+
+
+def test_the_events_level_saves_no_data(crawl: Crawl, tmp_path: Path) -> None:
+    crawl(ProductSpider, recorder_settings(tmp_path) | {"BLACKBOX_RECORD": "events"})
+    (path,) = recordings(tmp_path)
+    (page,) = query(path, "SELECT * FROM pages")
+    (item,) = query(path, "SELECT * FROM items")
+
+    assert page["n_items"] == 1
+    assert page["body_state"] == "off"
+    assert page["input_meta_json"] is page["headers_json"] is None
+    assert item["outcome"] == "scraped"
+    assert item["data_json"] is item["final_json"] is None
+    assert query(path, "SELECT * FROM bodies") == []
+
+
+@pytest.mark.parametrize(
+    ("settings", "state"),
+    [
+        ({"BLACKBOX_BODY": "none"}, "off"),
+        ({"BLACKBOX_BODY": "all"}, "saved"),
+        ({"BLACKBOX_BODY": "all", "BLACKBOX_MAX_BODY_KB": 0}, "too_large"),
+        ({"BLACKBOX_BODY": "all", "BLACKBOX_CONTENT_TYPES": "x/y"}, "wrong_type"),
+        ({"BLACKBOX_FIRST_N": 1}, "saved"),
+        ({"BLACKBOX_FIRST_N": 0, "BLACKBOX_SAMPLE": 0}, "sampled_out"),
+        ({"BLACKBOX_FIRST_N": 0, "BLACKBOX_SAMPLE": 1}, "saved"),
+    ],
+)
+def test_the_state_of_a_body(
+    crawl: Crawl, tmp_path: Path, settings: dict[str, Any], state: str
+) -> None:
+    crawl(ProductSpider, recorder_settings(tmp_path) | settings)
+    (path,) = recordings(tmp_path)
+    (page,) = query(path, "SELECT body_state, body_hash FROM pages")
+
+    assert page["body_state"] == state
+    assert (page["body_hash"] is not None) is (state == "saved")
+
+
+def test_the_sample_is_the_same_in_every_run(crawl: Crawl, tmp_path: Path) -> None:
+    class ManyPagesSpider(ProductSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(60):
+                # The address of the server changes, but not the key.
+                meta = {"blackbox": {"key": f"page-{number}"}}
+                yield Request(self.site.url(f"/{number}"), meta=meta)
+
+    settings = {"BLACKBOX_FIRST_N": 0, "BLACKBOX_SAMPLE": 0.3}
+    samples = []
+    for run in ("first", "second"):
+        crawl(ManyPagesSpider, recorder_settings(tmp_path / run) | settings)
+        (path,) = recordings(tmp_path / run)
+        sql = """
+            SELECT requests.key FROM requests JOIN pages ON request_id = requests.id
+            WHERE body_state = 'saved' ORDER BY requests.key
+        """
+        samples.append([row["key"] for row in query(path, sql)])
+
+    assert samples[0] == samples[1]
+    assert 5 < len(samples[0]) < 35
+
+
+def test_a_page_that_does_not_fit_in_the_buffer_loses_only_its_body(
+    crawl: Crawl, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Recorder, "_buffer_size", 10)
+
+    result = crawl(ProductSpider, recorder_settings(tmp_path))
+    (path,) = recordings(tmp_path)
+
+    assert query(path, "SELECT body_state FROM pages") == []
+    assert result.items() == [{"name": "Relay", "price": "9.50"}]
+    assert result.stats["blackbox/bodies_lost_to_full_buffer"] == 1
+    assert result.stats["blackbox/rows_lost"] > 0
+
+
+# Nothing that goes wrong in the recorder may reach the crawl.
+
+
+class BusySpider(ProductSpider):
+    """Uses every hook of the recorder."""
+
+    async def start(self) -> AsyncIterator[Any]:
+        yield {"from": "start"}
+        yield Request(self.site.url("/product"))
+        yield Request(self.site.url("/flaky"))
+        yield Request(self.site.url("/missing"), errback=self.on_error)
+        yield Request("http://127.0.0.1:1/", errback=self.on_error)
+
+    async def parse(self, response: Response) -> AsyncIterator[Any]:  # type: ignore[override]
+        inline = await Request(self.site.url("/inline"))
+        yield {"from": "parse", "inline": inline.status}
+        yield Request(self.site.url("/next"), callback=self.parse_next)
+
+    def parse_next(self, response: Response) -> Iterator[Any]:
+        yield {"from": "next"}
+        raise ValueError("a bug in the spider")
+
+    def on_error(self, failure: Any) -> Iterator[Any]:
+        yield {"from": "errback"}
+
+
+def crawl_busy_spider(crawl: Crawl, settings: dict[str, Any]) -> list[str]:
+    # Retries make every crawl wait. The recorded run tests cover them.
+    result = crawl(BusySpider, settings | {"RETRY_ENABLED": False})
+    return sorted(str(item) for item in result.items())
+
+
+HOOKS = [
+    name
+    for name, value in vars(Recorder).items()
+    if isfunction(value) and hasattr(value, "__wrapped__")
+]
+
+ITEMS_OF_BUSY_SPIDER = [
+    "{'from': 'errback'}",
+    "{'from': 'errback'}",
+    "{'from': 'next'}",
+    "{'from': 'parse', 'inline': 200}",
+    "{'from': 'start'}",
+]
+
+
+def test_the_recorder_does_not_change_the_items(
+    crawl: Crawl, site: Site, tmp_path: Path
+) -> None:
+    assert crawl_busy_spider(crawl, {}) == ITEMS_OF_BUSY_SPIDER
+    # One page of the site only fails the first time.
+    site.hits.clear()
+    with_recorder = crawl_busy_spider(crawl, recorder_settings(tmp_path))
+    assert with_recorder == ITEMS_OF_BUSY_SPIDER
+
+
+@pytest.mark.parametrize("hook", HOOKS)
+def test_an_error_in_any_hook_does_not_reach_the_crawl(
+    crawl: Crawl, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook: str
+) -> None:
+    def fail(self: Recorder, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("a bug in the recorder")
+
+    monkeypatch.setattr(Recorder, hook, guarded(fail))
+
+    items = crawl_busy_spider(crawl, recorder_settings(tmp_path))
+    assert items == ITEMS_OF_BUSY_SPIDER
+
+
+def test_the_recorder_turns_itself_off_after_many_errors(
+    crawl: Crawl,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class ManyPagesSpider(ProductSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(3 * MAX_INTERNAL_ERRORS):
+                yield Request(self.site.url(f"/{number}"))
+
+    def fail(*args: Any) -> None:
+        raise RuntimeError("a bug in the recorder")
+
+    monkeypatch.setattr(Recorder, "_create_page", fail)
+    result = crawl(ManyPagesSpider, recorder_settings(tmp_path))
+    (path,) = recordings(tmp_path)
+
+    assert len(result.items()) == 3 * MAX_INTERNAL_ERRORS
+    assert result.stats["blackbox/internal_errors"] == MAX_INTERNAL_ERRORS
+    assert "is now off for the rest of the run" in caplog.text
+    assert query(path, "SELECT finish_reason FROM run") == [
+        {"finish_reason": "finished"}
+    ]
+
+
+def test_a_full_disk_does_not_stop_the_crawl(
+    crawl: Crawl, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*args: Any) -> None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(RunWriter, "_write_batch", fail)
+
+    result = crawl(ProductSpider, recorder_settings(tmp_path))
+
+    assert result.items() == [{"name": "Relay", "price": "9.50"}]
+    assert result.stats["blackbox/rows_lost"] > 0
+
+
+def test_a_folder_that_cannot_be_written_does_not_stop_the_crawl(
+    crawl: Crawl, tmp_path: Path
+) -> None:
+    blocker = tmp_path / "file"
+    blocker.touch()
+
+    result: CrawlResult = crawl(ProductSpider, recorder_settings(blocker / "folder"))
+
+    assert result.items() == [{"name": "Relay", "price": "9.50"}]
+    assert result.stats["blackbox/internal_errors"] == 1
+
+
+def test_no_response_stays_in_memory(crawl: Crawl, tmp_path: Path) -> None:
+    """Scrapy pauses the crawl when too many responses are still in memory."""
+    responses: list[weakref.ref[Response]] = []
+
+    class ManyEndingsSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for path in ("/good", "/bad-item", "/crash", "/empty"):
+                yield Request(self.site.url(path))
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            responses.append(weakref.ref(response))
+            if response.url.endswith("/good"):
+                yield {"a": 1}
+            elif response.url.endswith("/bad-item"):
+                yield 42
+            elif response.url.endswith("/crash"):
+                yield {"a": 1}
+                raise ValueError
+
+    def alive(settings: dict[str, Any]) -> list[str]:
+        responses.clear()
+        gc.collect()
+        gc.disable()
+        try:
+            result = crawl(ManyEndingsSpider, settings)
+            # The test harness keeps every signal, and with it the response.
+            result.events.clear()
+            return sorted(r.url for ref in responses if (r := ref()) is not None)
+        finally:
+            gc.enable()
+
+    without = [url.rpartition("/")[2] for url in alive({})]
+    settings = recorder_settings(tmp_path)
+    with_recorder = [url.rpartition("/")[2] for url in alive(settings)]
+
+    assert set(with_recorder) <= set(without)
+
+
+def test_no_secret_reaches_any_other_column(
+    crawl: Crawl, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = "https://user:{}@a.example/?token={}"
+    secrets = [f"secret-{number}-value" for number in range(30)]
+    unused = iter(secrets)
+
+    def secret_url() -> str:
+        return url.format(next(unused), next(unused))
+
+    texts = [secret_url() for _ in range(9)]
+
+    class LeakySpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            self.crawler.stats.set_value("last_url", texts[0])
+            options = {"key": texts[1], "note": texts[2], "tags": [texts[3]]}
+            meta = {"blackbox": options}
+            yield Request(self.site.url("/crash"), meta=meta)
+            yield Request(self.site.url("/item"))
+            yield Request(
+                "http://127.0.0.1:1/",
+                headers={"Authorization": next(unused), "Referer": texts[4]},
+                meta={"password": next(unused)},
+                cb_kwargs={"token": next(unused)},
+                errback=self.on_error,
+            )
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            if response.url.endswith("/crash"):
+                # Cutting the long text must not hide the start of the URL.
+                raise ValueError(texts[5] + "z" * 19_990)
+            yield {texts[6]: 1}
+
+        def on_error(self, failure: Any) -> None:
+            raise ValueError(texts[7])
+
+    class DropEverything:
+        def process_item(self, item: Any) -> Any:
+            raise DropItem(texts[8])
+
+    monkeypatch.setattr(sys, "argv", ["scrapy", "-a", f"db_password={next(unused)}"])
+    settings = {"RETRY_ENABLED": False, "ITEM_PIPELINES": {DropEverything: 1}}
+    crawl(LeakySpider, recorder_settings(tmp_path) | settings)
+    (path,) = recordings(tmp_path)
+
+    # Tracebacks quote the source code, which holds no secret here.
+    content = everything_in(path)
+    assert "a.example" in content
+    assert [secret for secret in secrets if secret in content] == []
+
+
+def test_the_name_of_a_spider_cannot_leave_the_folder(
+    crawl: Crawl, tmp_path: Path
+) -> None:
+    class OddSpider(ProductSpider):
+        name = "shop/../../outside"
+
+    crawl(OddSpider, recorder_settings(tmp_path / "inside"))
+
+    (path,) = recordings(tmp_path / "inside")
+    assert path.parent.name == "shop_outside"
+
+
+def test_closing_does_not_block_the_event_loop(
+    crawl: Crawl, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ticks: list[float] = []
+    original = RunWriter.close
+
+    def slow_close(self: RunWriter) -> bool:
+        time.sleep(0.5)
+        return original(self)
+
+    class TickingSpider(ProductSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            self.ticking = asyncio.ensure_future(self.tick())
+            yield Request(self.site.url("/product"))
+
+        async def tick(self) -> None:
+            for _ in range(100):
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.02)
+
+    monkeypatch.setattr(RunWriter, "close", slow_close)
+    crawl(TickingSpider, recorder_settings(tmp_path))
+    pauses = [after - before for before, after in pairwise(ticks)]
+
+    assert len(ticks) > 15
+    assert max(pauses) < 0.3
+
+
+def test_one_error_at_the_end_does_not_lose_the_rest(
+    crawl: Crawl, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class StoppingSpider(ProductSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(5):
+                url = self.site.url(f"/{number}")
+                yield Request(url, priority=-number)
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"a": 1}
+            raise CloseSpider("enough")
+
+    original = Recorder._close
+    failures = iter([True])
+
+    def fail_once(self: Recorder, *args: Any, **kwargs: Any) -> None:
+        if next(failures, False):
+            raise RuntimeError("a bug in the recorder")
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Recorder, "_close", fail_once)
+    settings = {"CONCURRENT_REQUESTS": 1}
+    result = crawl(StoppingSpider, recorder_settings(tmp_path) | settings)
+    (path,) = recordings(tmp_path)
+
+    assert result.stats["blackbox/internal_errors"] == 1
+    assert len(query(path, "SELECT * FROM field_stats")) == 1
+    assert query(path, "SELECT finish_reason FROM run") == [{"finish_reason": "enough"}]

@@ -37,6 +37,22 @@ SECRET_PARAMS = frozenset(
 # "key" is left out, because spiders often use it for harmless values.
 SECRET_META_KEYS = (SECRET_PARAMS - {"key"}) | {"cookies", "http_pass", "http_user"}
 
+# Words that make the name of a spider argument secret.
+SECRET_WORDS = frozenset(
+    {
+        "auth",
+        "credentials",
+        "key",
+        "pass",
+        "passwd",
+        "password",
+        "pwd",
+        "secret",
+        "session",
+        "token",
+    }
+)
+
 # A URL inside a parameter of another URL is percent-encoded once more. Nothing
 # ordinary is encoded this many times.
 MAX_ENCODING_LEVEL = 10
@@ -90,9 +106,16 @@ class Redactor:
 
     def spider_args(self, arguments: Mapping[str, str]) -> dict[str, str]:
         return {
-            name: REDACTED if is_secret_name(name, self._params) else self.text(value)
+            name: REDACTED if self._is_secret_argument(name) else self.text(value)
             for name, value in arguments.items()
         }
+
+    def _is_secret_argument(self, name: str) -> bool:
+        # Arguments have longer names, such as "db_password" or "dbPassword".
+        spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+        words = normalize_name(spaced).split("_")
+        is_secret = not SECRET_WORDS.isdisjoint(words)
+        return is_secret or is_secret_name(name, self._params)
 
     def secret_keys(self, extra: Iterable[str] = ()) -> frozenset[str]:
         """The normalized names of secret values in meta and cb_kwargs."""

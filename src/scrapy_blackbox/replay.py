@@ -11,17 +11,17 @@ from typing import Any, Self
 
 from scrapy import Request, Spider, signals
 from scrapy.crawler import AsyncCrawlerRunner, Crawler
+from scrapy.exceptions import CloseSpider
 from scrapy.http import Response
 from scrapy.settings import BaseSettings, Settings, default_settings
 
 from scrapy_blackbox.codec import Encoder, JsonObject, decode_fields
 from scrapy_blackbox.compare import Comparison, Outcome, compare_items
 from scrapy_blackbox.config import Config
-from scrapy_blackbox.middleware import RecorderSpiderMiddleware
-from scrapy_blackbox.ordering import engine_side_order, spider_side_order
+from scrapy_blackbox.ordering import order_after_all, order_before_all
 from scrapy_blackbox.pages import RecordedPage
 from scrapy_blackbox.responses import build_response
-from scrapy_blackbox.store import load_pages
+from scrapy_blackbox.store.reader import load_pages
 
 SESSION_SETTING = "BLACKBOX_REPLAY_SESSION"
 
@@ -166,14 +166,10 @@ class _ReplayAddon:
 
         middlewares = "SPIDER_MIDDLEWARES"
         settings.set_in_component_priority_dict(
-            middlewares, _InjectRecordedPages, engine_side_order(settings, middlewares)
+            middlewares, _InjectRecordedPages, order_before_all(settings, middlewares)
         )
         settings.set_in_component_priority_dict(
-            middlewares, _CollectOutput, spider_side_order(settings)
-        )
-        # In case the project lists the recorder by hand.
-        settings.set_in_component_priority_dict(
-            middlewares, RecorderSpiderMiddleware, None
+            middlewares, _CollectOutput, order_after_all(settings, middlewares)
         )
 
 
@@ -249,6 +245,8 @@ class _InjectRecordedPages:
             self._closing = asyncio.ensure_future(close)
 
     def _build_request(self, page: RecordedPage) -> Request:
+        if page.replay_problem is not None:
+            raise LookupError(page.replay_problem)
         callback = getattr(self._crawler.spider, page.callback, None)
         if not callable(callback):
             raise LookupError(f"the spider has no method {page.callback!r}")
@@ -273,6 +271,7 @@ class _CollectOutput:
         self._session = _Session.of(crawler)
         # Recorded items lost their secrets, so replayed ones must lose them too.
         self._encoder = Encoder(Config.from_settings(crawler.settings).redactor())
+        self._items: dict[int, list[JsonObject]] = {}
 
     @classmethod
     def from_crawler(cls, crawler: Crawler) -> Self:
@@ -284,24 +283,24 @@ class _CollectOutput:
     async def process_spider_output(
         self, response: Response | None, result: AsyncIterator[Any]
     ) -> AsyncIterator[Any]:
+        number = self._session.number_of(response)
         items: list[JsonObject] = []
-        problem: str | None = None
+        if number is not None:
+            # Needed as well if the callback raises an error later.
+            self._items[number] = items
         async for output in result:
-            if output is None or isinstance(output, Request):
-                continue
             # Convert each item at once, as the recorder does, because the
             # callback may change it later.
-            try:
+            if output is not None and not isinstance(output, Request):
                 items.append(self._encoder.item(output))
-            except Exception as error:
-                problem = f"an item cannot be saved: {error!r}"
 
-        number = self._session.number_of(response)
-        if number is not None and problem is not None:
-            self._session.cannot_replay(number, problem)
-        elif number is not None:
-            recorded = self._encoder.clean(self._session.pages[number].items)
-            self._session.add_result(number, compare_items(recorded, items), items)
+        if number is not None:
+            page = self._session.pages[number]
+            comparison = compare_items(self._encoder.clean(page.items), items)
+            if page.error_type and comparison.outcome is not Outcome.BROKEN:
+                # It raised an error when it was recorded, and now it does not.
+                comparison = replace(comparison, outcome=Outcome.FIXED)
+            self._session.add_result(number, comparison, items)
 
         # An async generator needs a yield, even if it never runs.
         nothing: tuple[Any, ...] = ()
@@ -313,8 +312,13 @@ class _CollectOutput:
     ) -> tuple[()]:
         number = self._session.number_of(response)
         if number is not None:
-            self._session.add_result(
-                number, Comparison(Outcome.BROKEN), error=repr(exception)
-            )
+            page = self._session.pages[number]
+            items = self._items.get(number, [])
+            comparison = Comparison(Outcome.BROKEN)
+            # CloseSpider is a normal way to stop, so it was not saved as an error.
+            is_normal = isinstance(exception, CloseSpider) and not page.error_type
+            if is_normal or type(exception).__name__ == page.error_type:
+                comparison = compare_items(self._encoder.clean(page.items), items)
+            self._session.add_result(number, comparison, items, repr(exception))
         # Handled here, so that CloseSpider does not end the whole replay.
         return ()

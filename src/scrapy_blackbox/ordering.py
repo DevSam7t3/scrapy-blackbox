@@ -4,22 +4,15 @@ from __future__ import annotations
 
 from scrapy.settings import BaseSettings
 
-# Scrapy's own spider middlewares end at 1000.
-MINIMUM_SPIDER_SIDE_ORDER = 1100
 
-
-def spider_side_order(settings: BaseSettings) -> int:
-    """A spider middleware order that is closer to the spider than any other.
-
-    There, items look exactly as the callback yielded them.
-    """
-    orders = _configured_orders(settings, "SPIDER_MIDDLEWARES")
-    return max(MINIMUM_SPIDER_SIDE_ORDER, *(order + 1 for order in orders))
-
-
-def engine_side_order(settings: BaseSettings, setting: str) -> int:
-    """An order that is closer to the engine than any other in the setting."""
+def order_before_all(settings: BaseSettings, setting: str) -> int:
+    """The end of the chain that is nearest to the engine."""
     return min(0, *(order - 1 for order in _configured_orders(settings, setting)))
+
+
+def order_after_all(settings: BaseSettings, setting: str) -> int:
+    """The end that is nearest to the spider or the downloader."""
+    return max(order + 1 for order in _configured_orders(settings, setting))
 
 
 def _configured_orders(settings: BaseSettings, setting: str) -> list[int]:

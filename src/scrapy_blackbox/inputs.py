@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from scrapy import Request, Spider
 from scrapy.http import Response
 
-from scrapy_blackbox.codec import Encoder, JsonObject
+from scrapy_blackbox.codec import EncodedFields, Encoder, JsonObject
 from scrapy_blackbox.policy import META_KEY
 from scrapy_blackbox.redact import Redactor
+from scrapy_blackbox.responses import headers_to_text
 
 # Scrapy's own bookkeeping, which would confuse a later crawl. Not saved.
 INTERNAL_META_KEYS = frozenset(
@@ -69,8 +73,9 @@ DOWNLOAD_META_KEYS = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class CallbackInput:
-    url: str
     callback: str
+    # Why a replay cannot call the callback again, if that is so.
+    replay_problem: str | None
     cb_kwargs: JsonObject
     meta: JsonObject
     # What a replay cannot restore exactly, and why.
@@ -87,22 +92,10 @@ class InputReader:
     def read(
         self, response: Response, spider: Spider, secret_keys: tuple[str, ...] = ()
     ) -> CallbackInput:
-        """Describe the input. ``secret_keys`` are hidden besides the usual ones.
-
-        Raises ``ValueError`` if a replay could not find the callback again.
-        """
+        """Describe the input. ``secret_keys`` are hidden besides the usual ones."""
         request = response.request
         assert request is not None
-        hidden = self._redactor.secret_keys(secret_keys)
-        saved_meta = {
-            key: value
-            for key, value in request.meta.items()
-            if key not in INTERNAL_META_KEYS
-        }
-        meta = self._encoder.fields(saved_meta, hidden)
-        cb_kwargs = self._encoder.fields(request.cb_kwargs, hidden)
-        url = self._redactor.url(response.url)
-
+        meta, cb_kwargs = self._encode(request, secret_keys)
         losses = [
             f"meta[{key!r}]: {reason}"
             for key, reason in meta.losses.items()
@@ -111,22 +104,44 @@ class InputReader:
         losses += [
             f"cb_kwargs[{key!r}]: {reason}" for key, reason in cb_kwargs.losses.items()
         ]
-        if url != response.url:
+        if self._redactor.url(response.url) != response.url:
             losses.append("url: redacted")
         if request.method != "GET" or request.body:
             losses.append("request method and body: not saved")
-        return CallbackInput(
-            url, _callback_name(request, spider), cb_kwargs.data, meta.data, losses
+        callback = callback_name(request.callback)
+        problem = None
+        if getattr(spider, callback, None) != (request.callback or spider._parse):
+            problem = "the callback is not a method of the spider"
+        return CallbackInput(callback, problem, cb_kwargs.data, meta.data, losses)
+
+    def describe(self, request: Request, secret_keys: tuple[str, ...]) -> JsonObject:
+        """The columns that describe a request which never got a response."""
+        meta, cb_kwargs = self._encode(request, secret_keys)
+        headers = self._redactor.headers(headers_to_text(request.headers))
+        return {
+            "meta_json": json.dumps(meta.data),
+            "cb_kwargs_json": json.dumps(cb_kwargs.data),
+            "headers_json": json.dumps(headers),
+        }
+
+    def _encode(
+        self, request: Request, secret_keys: tuple[str, ...]
+    ) -> tuple[EncodedFields, EncodedFields]:
+        hidden = self._redactor.secret_keys(secret_keys)
+        meta = {
+            key: value
+            for key, value in request.meta.items()
+            if key not in INTERNAL_META_KEYS
+        }
+        return (
+            self._encoder.fields(meta, hidden),
+            self._encoder.fields(request.cb_kwargs, hidden),
         )
 
 
-def _callback_name(request: Request, spider: Spider) -> str:
-    """The name that replay can use to find the callback again."""
-    if request.callback is None:
+def callback_name(callback: Callable[..., Any] | None) -> str:
+    if callback is None:
         # Scrapy calls this method, which calls parse() unless a class such as
         # CrawlSpider overrides it.
         return "_parse"
-    name: str = getattr(request.callback, "__name__", "")
-    if getattr(spider, name, None) != request.callback:
-        raise ValueError("the callback is not a method of the spider")
-    return name
+    return str(getattr(callback, "__name__", type(callback).__name__))

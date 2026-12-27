@@ -438,8 +438,10 @@ def test_a_local_item_class_is_saved_as_a_dict() -> None:
 
 def test_items_become_their_fields() -> None:
     assert encoder.item(DataclassItem("Relay")) == {"name": "Relay", "offers": []}
-    with pytest.raises(TypeError):
-        encoder.item("not an item")
+    assert encoder.item("not an item") == {
+        "$type": "not saved",
+        "value": "it is not an item, but builtins:str",
+    }
 
 
 def test_secrets_are_removed_at_every_depth() -> None:

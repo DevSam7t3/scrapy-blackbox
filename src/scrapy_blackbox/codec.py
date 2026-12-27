@@ -82,10 +82,9 @@ class Encoder:
         return EncodedFields(data, losses)
 
     def item(self, item: Any) -> JsonObject:
-        """Encode the fields of an item of any supported type.
-
-        Raises ``TypeError`` if it is not an item.
-        """
+        """Encode the fields of an item of any supported type."""
+        if not ItemAdapter.is_item(item):
+            return _tag(NOT_SAVED, f"it is not an item, but {_class_path(type(item))}")
         return self.fields(ItemAdapter(item)).data
 
     def clean(self, data: Any) -> Any:
