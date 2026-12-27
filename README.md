@@ -55,6 +55,37 @@ that reads anything that was not saved can give another result in a replay.
 Replay runs methods of your spider that the recording names, so only replay
 recordings that you trust.
 
+## Finding out why
+
+```sh
+scrapy blackbox why <spider> <url>          # what happened to this page?
+scrapy blackbox show <spider> <url>         # print the saved page
+scrapy blackbox show <spider> <url> --open  # open it in a browser
+```
+
+```
+https://shop.example/p/123
+Result: item yielded, but "price" is empty
+
+  start     /catalog         200  parse          48 requests
+  callback  /catalog?page=2  200  parse          48 requests
+  callback  /p/123           200  parse_product  1 item
+
+Item 1 (ProductItem): scraped
+  missing: price
+  name = Relay
+  price = (empty)
+
+Body: saved (142 KB)
+```
+
+Both use the newest run, or the one that you name with `--run`. They follow
+retries and redirects. A page is also found by its `key`, or without its query.
+`why` exits with 0 if all went well, 1 if something went wrong, and 2 if it found
+nothing. `show --open` displays the page without its scripts, images and external
+styles, because a saved page comes from somebody else's website. The file that it
+opens stays in the temporary folder of your computer.
+
 ## Disk space
 
 Each run gets one file in `.scrapy/blackbox/<spider>/`. `BLACKBOX_MAX_RUN_MB`

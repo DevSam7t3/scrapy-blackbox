@@ -1,0 +1,78 @@
+"""``scrapy blackbox runs``: list the recordings."""
+
+from __future__ import annotations
+
+from contextlib import suppress
+from typing import Any
+
+from scrapy_blackbox.commands.common import (
+    FINE,
+    Context,
+    duration_text,
+    print_columns,
+    print_json,
+    size_text,
+)
+from scrapy_blackbox.store.reader import RecordingError
+from scrapy_blackbox.store.runs import Run, count_rows, protected_runs
+
+HEADER = [
+    "SPIDER",
+    "RUN",
+    "STATUS",
+    "TIME",
+    "PAGES",
+    "FAILURES",
+    "ITEMS",
+    "SIZE",
+    "NOTES",
+]
+
+
+def runs(context: Context, arguments: list[str]) -> int:
+    rows = []
+    for of_spider in context.runs_by_spider(*arguments):
+        protected = protected_runs(of_spider)
+        for run in of_spider:
+            counts: dict[str, int | None]
+            counts = dict.fromkeys(("requests", "pages", "failures", "items"))
+            with suppress(RecordingError):
+                counts |= count_rows(run)
+            rows.append(describe(run, run.path in protected) | counts)
+    if context.options.json:
+        print_json(rows)
+    else:
+        print_columns([HEADER, *map(_to_cells, rows)])
+    return FINE
+
+
+def describe(run: Run, is_protected: bool) -> dict[str, Any]:
+    return {
+        "spider": run.row.get("spider") or run.path.parent.name,
+        "run": run.id,
+        "status": run.status,
+        "finish_reason": run.row.get("finish_reason"),
+        "started_at": run.row.get("started_at"),
+        "finished_at": run.row.get("finished_at"),
+        "seconds": run.duration and run.duration.total_seconds(),
+        "size": run.size,
+        "protected": is_protected,
+        "limit": run.limit_step.name.lower(),
+        "path": str(run.path),
+    }
+
+
+def _to_cells(row: dict[str, Any]) -> list[str]:
+    notes = ["protected"] if row["protected"] else []
+    if row["limit"] != "nothing":
+        notes.append("size limit reached")
+    counts = [row[name] for name in ("pages", "failures", "items")]
+    return [
+        row["spider"],
+        row["run"],
+        row["finish_reason"] or row["status"],
+        duration_text(row["seconds"]),
+        *("" if count is None else str(count) for count in counts),
+        size_text(row["size"]),
+        ", ".join(notes),
+    ]

@@ -14,6 +14,9 @@ and [Semantic Versioning](https://semver.org/).
 - A recording holds every request with its parent, attempts and times, every page
   with the reasons why it failed, and every item with its result. The levels
   `none`, `failures`, `events` and `full` choose how much of that is saved.
+- `scrapy blackbox why` explains what happened to a page, with the chain of
+  requests that led to it. `scrapy blackbox show` prints the saved page or opens
+  it in a browser.
 - `scrapy blackbox runs` lists the recordings, and `scrapy blackbox clean` deletes
   old ones.
 - A recording that becomes too large saves less and less, and failures the
