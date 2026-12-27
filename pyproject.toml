@@ -27,6 +27,8 @@ Changelog = "https://github.com/DevSam7t3/scrapy-blackbox/blob/main/CHANGELOG.md
 
 [dependency-groups]
 dev = [
+    "attrs",
+    "itemadapter",
     "itemloaders",
     "mypy",
     "parsel",

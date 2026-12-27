@@ -19,7 +19,8 @@ PAGE = RecordedPage(
     callback="parse_product",
     cb_kwargs={"category": "relays"},
     items=[{"price": 9.5, "tags": ["a"], "stock": None}],
-    unsaved_inputs=["meta['token']"],
+    meta={"token": "[redacted]"},
+    losses=["meta['token']: redacted"],
 )
 
 

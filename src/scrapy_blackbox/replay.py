@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Mapping
 from contextvars import ContextVar
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Self
@@ -15,10 +14,12 @@ from scrapy.crawler import AsyncCrawlerRunner, Crawler
 from scrapy.http import Response
 from scrapy.settings import BaseSettings, Settings, default_settings
 
+from scrapy_blackbox.codec import Encoder, JsonObject, decode_fields
 from scrapy_blackbox.compare import Comparison, Outcome, compare_items
+from scrapy_blackbox.config import Config
 from scrapy_blackbox.middleware import RecorderSpiderMiddleware
 from scrapy_blackbox.ordering import engine_side_order, spider_side_order
-from scrapy_blackbox.pages import JsonObject, RecordedPage, item_to_json
+from scrapy_blackbox.pages import RecordedPage
 from scrapy_blackbox.responses import build_response
 from scrapy_blackbox.store import load_pages
 
@@ -124,7 +125,7 @@ class _Session:
         if number in self.missing:
             comparison = Comparison(Outcome.CANNOT_REPLAY)
             error = self.missing[number]
-        elif page.unsaved_inputs and comparison.outcome is not Outcome.SAME:
+        elif page.losses and comparison.outcome is not Outcome.SAME:
             comparison = replace(comparison, outcome=Outcome.UNCERTAIN)
         self.results[number] = PageResult(page, comparison, items or [], error)
 
@@ -254,12 +255,11 @@ class _InjectRecordedPages:
         return Request(
             page.url,
             callback=callback,
-            # The callback may change its arguments, but not the recording.
-            cb_kwargs=deepcopy(page.cb_kwargs),
+            cb_kwargs=decode_fields(page.cb_kwargs),
             # Repeated and offsite pages must reach their callback too.
             dont_filter=True,
             # The callback accepted this status when the page was recorded.
-            meta={"handle_httpstatus_all": True},
+            meta=decode_fields(page.meta) | {"handle_httpstatus_all": True},
         )
 
 
@@ -269,12 +269,14 @@ class _CollectOutput:
     Nothing is passed on: items need no pipeline, and requests are not followed.
     """
 
-    def __init__(self, session: _Session) -> None:
-        self._session = session
+    def __init__(self, crawler: Crawler) -> None:
+        self._session = _Session.of(crawler)
+        # Recorded items lost their secrets, so replayed ones must lose them too.
+        self._encoder = Encoder(Config.from_settings(crawler.settings).redactor())
 
     @classmethod
     def from_crawler(cls, crawler: Crawler) -> Self:
-        return cls(_Session.of(crawler))
+        return cls(crawler)
 
     def process_spider_input(self, response: Response) -> None:
         _current_page.set(self._session.number_of(response))
@@ -290,7 +292,7 @@ class _CollectOutput:
             # Convert each item at once, as the recorder does, because the
             # callback may change it later.
             try:
-                items.append(item_to_json(output))
+                items.append(self._encoder.item(output))
             except Exception as error:
                 problem = f"an item cannot be saved: {error!r}"
 

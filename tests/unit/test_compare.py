@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from scrapy_blackbox.compare import Outcome, compare_items, is_empty
+from scrapy_blackbox.compare import Outcome, compare_items
 
 FULL = {"name": "Relay", "price": "9.50"}
 NO_PRICE = {"name": "Relay", "price": None}
@@ -39,13 +39,3 @@ def test_both_lost_and_gained_fields_are_listed() -> None:
 
     assert comparison.emptied_fields == ["name"]
     assert comparison.filled_fields == ["price"]
-
-
-@pytest.mark.parametrize("value", [None, "", [], {}])
-def test_empty_values(value: Any) -> None:
-    assert is_empty(value)
-
-
-@pytest.mark.parametrize("value", [0, 0.0, False, " ", [None]])
-def test_values_that_are_not_empty(value: Any) -> None:
-    assert not is_empty(value)

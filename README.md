@@ -31,13 +31,17 @@ to it, and let you rerun your callback on it without touching the network.
 
 ## Privacy
 
-Recordings contain page bodies, items, URLs and callback arguments as they are.
-These can include personal data, and secrets such as an API key in a URL.
-Do not share recordings or commit them to Git.
+Recordings contain page bodies and items, which can include personal data. Do not
+share recordings or commit them to Git.
 
-Request headers, cookies, request bodies and the values in `meta` are not saved,
-and `Content-Type` is the only response header that is. A callback that reads
-anything else can give another result in a replay.
+Secrets are removed from URLs, `meta` and callback arguments by name, such as
+`token` or `password`. A secret with another name is saved, unless you add the
+name to `BLACKBOX_REDACT_PARAMS` or `BLACKBOX_REDACT_META`. Page bodies are saved
+as they are.
+
+Cookies, request headers and request bodies are not saved, and `Content-Type` is
+the only response header that is. A callback that reads anything else can give
+another result in a replay.
 
 Replay runs methods of your spider that the recording names, so only replay
 recordings that you trust.

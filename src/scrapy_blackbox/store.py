@@ -24,18 +24,19 @@ CREATE TABLE pages (
     body BLOB NOT NULL,
     callback TEXT NOT NULL,
     cb_kwargs_json TEXT NOT NULL,
+    meta_json TEXT NOT NULL,
     items_json TEXT NOT NULL,
-    unsaved_inputs_json TEXT NOT NULL
+    losses_json TEXT NOT NULL
 )
 """
 
 INSERT = """
 INSERT INTO pages (
     url, status, response_class, content_type, encoding, body, callback,
-    cb_kwargs_json, items_json, unsaved_inputs_json
+    cb_kwargs_json, meta_json, items_json, losses_json
 ) VALUES (
     :url, :status, :response_class, :content_type, :encoding, :body, :callback,
-    :cb_kwargs_json, :items_json, :unsaved_inputs_json
+    :cb_kwargs_json, :meta_json, :items_json, :losses_json
 )
 """
 
@@ -68,8 +69,9 @@ class PageWriter:
                 "body": zlib.compress(page.body, level=1),
                 "callback": page.callback,
                 "cb_kwargs_json": json.dumps(page.cb_kwargs),
+                "meta_json": json.dumps(page.meta),
                 "items_json": json.dumps(page.items),
-                "unsaved_inputs_json": json.dumps(page.unsaved_inputs),
+                "losses_json": json.dumps(page.losses),
             },
         )
 
@@ -102,6 +104,7 @@ def _to_page(row: Any) -> RecordedPage:
         body=zlib.decompress(row["body"]),
         callback=row["callback"],
         cb_kwargs=json.loads(row["cb_kwargs_json"]),
+        meta=json.loads(row["meta_json"]),
         items=json.loads(row["items_json"]),
-        unsaved_inputs=json.loads(row["unsaved_inputs_json"]),
+        losses=json.loads(row["losses_json"]),
     )

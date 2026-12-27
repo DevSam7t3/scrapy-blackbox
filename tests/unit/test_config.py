@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import pytest
+from scrapy.settings import Settings
+
+from scrapy_blackbox.config import (
+    BodyMode,
+    Config,
+    RecordLevel,
+    is_enabled,
+    warn_about_unknown_settings,
+)
+
+
+def test_defaults_apply_without_settings() -> None:
+    assert Config.from_settings(Settings()) == Config()
+
+
+def test_every_setting_can_be_given_as_text_on_the_command_line() -> None:
+    config = Config.from_settings(
+        Settings(
+            {
+                "BLACKBOX_RECORD": "failures",
+                "BLACKBOX_BODY": "all",
+                "BLACKBOX_SAMPLE": "0.5",
+                "BLACKBOX_FIRST_N": "3",
+                "BLACKBOX_REQUIRED_FIELDS": '{"*": ["name"]}',
+                "BLACKBOX_IGNORE_FIELDS": "scraped_at, id",
+                "BLACKBOX_EMPTY_IS_FAILURE": "False",
+                "BLACKBOX_DIR": "recordings",
+                "BLACKBOX_KEEP_RUNS": "2",
+                "BLACKBOX_MAX_BODY_KB": "1",
+                "BLACKBOX_MAX_RUN_MB": "2",
+                "BLACKBOX_BUFFER_MB": "3",
+                "BLACKBOX_CONTENT_TYPES": "text/html",
+                "BLACKBOX_REDACT_HEADERS": "X-Token",
+                "BLACKBOX_REDACT_PARAMS": "sid",
+                "BLACKBOX_REDACT_META": "login",
+            }
+        )
+    )
+
+    assert config == Config(
+        record=RecordLevel.FAILURES,
+        body=BodyMode.ALL,
+        sample=0.5,
+        first_n=3,
+        required_fields={"*": ("name",)},
+        ignore_fields=("scraped_at", "id"),
+        empty_is_failure=False,
+        dir="recordings",
+        keep_runs=2,
+        max_body_kb=1,
+        max_run_mb=2,
+        buffer_mb=3,
+        content_types=("text/html",),
+        redact_headers=("X-Token",),
+        redact_params=("sid",),
+        redact_meta=("login",),
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "allowed"),
+    [
+        ("BLACKBOX_RECORD", "everything", "'none', 'failures', 'events', 'full'"),
+        ("BLACKBOX_BODY", True, "'none', 'smart', 'all'"),
+        ("BLACKBOX_SAMPLE", 1.5, "from 0 to 1"),
+        ("BLACKBOX_SAMPLE", "nan", "from 0 to 1"),
+        ("BLACKBOX_SAMPLE", True, "from 0 to 1"),
+        ("BLACKBOX_FIRST_N", -1, "0 or more"),
+        ("BLACKBOX_FIRST_N", 2.5, "whole number"),
+        ("BLACKBOX_KEEP_RUNS", 0, "1 or more"),
+        ("BLACKBOX_KEEP_RUNS", [], "1 or more"),
+        ("BLACKBOX_REQUIRED_FIELDS", {"Item": "price"}, "a dict such as"),
+        ("BLACKBOX_REQUIRED_FIELDS", "not json", "a dict such as"),
+        ("BLACKBOX_IGNORE_FIELDS", [1], "a list of names"),
+        ("BLACKBOX_IGNORE_FIELDS", 5, "a list of names"),
+        ("BLACKBOX_EMPTY_IS_FAILURE", "maybe", "True or False"),
+        ("BLACKBOX_DIR", " ", "the path of a folder"),
+    ],
+)
+def test_an_invalid_value_names_the_setting_and_what_is_allowed(
+    name: str, value: Any, allowed: str
+) -> None:
+    with pytest.raises(ValueError, match=name) as error:
+        Config.from_settings(Settings({name: value}))
+
+    assert allowed in str(error.value)
+    assert repr(value) in str(error.value)
+
+
+def test_an_invalid_master_switch_is_named() -> None:
+    with pytest.raises(ValueError, match="BLACKBOX_ENABLED must be True or False"):
+        is_enabled(Settings({"BLACKBOX_ENABLED": "maybe"}))
+
+
+def test_unknown_settings_are_named(caplog: pytest.LogCaptureFixture) -> None:
+    settings = {"BLACKBOX_RULES": [], "BLACKBOX_RECORD": "full", "OTHER": 1}
+
+    with caplog.at_level(logging.WARNING):
+        warn_about_unknown_settings(Settings(settings))
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Unknown setting BLACKBOX_RULES. It has no effect."
+    ]

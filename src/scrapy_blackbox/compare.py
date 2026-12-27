@@ -5,9 +5,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
 
-from scrapy_blackbox.pages import JsonObject
+from scrapy_blackbox.codec import JsonObject, is_empty
 
 
 class Outcome(StrEnum):
@@ -61,8 +60,3 @@ def compare_items(recorded: list[JsonObject], replayed: list[JsonObject]) -> Com
 def _as_text(items: list[JsonObject]) -> str:
     """Tell apart values that Python calls equal, such as True, 1 and 1.0."""
     return json.dumps(items, sort_keys=True)
-
-
-def is_empty(value: Any) -> bool:
-    """Zero and False are real values, unlike None and empty containers."""
-    return value is None or value in ("", [], {})
