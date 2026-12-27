@@ -7,22 +7,21 @@ from collections.abc import AsyncIterator, Iterator
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from scrapy import Request
+from scrapy.core.downloader.handlers.http11 import HTTP11DownloadHandler
 from scrapy.http import Response
 
 from tests.conftest import Crawl
 from tests.crawling import SiteSpider, offline, product_response
-from tests.server import Site
-
-SQLITE_MAX_INTEGER = 2**63 - 1
 
 
-def test_request_ids_do_not_fit_in_a_sqlite_integer() -> None:
+def test_request_ids_are_too_large_for_a_database_integer() -> None:
     request = Request("http://example.com")
 
-    assert request.id > SQLITE_MAX_INTEGER
+    assert request.id > 2**128
     assert request.parent_id is None
 
 
@@ -117,90 +116,146 @@ current_page: ContextVar[str | None] = ContextVar("current_page", default=None)
 
 
 class MarkPageMiddleware:
-    """Sets the current page before each step of the callback's output."""
+    """Sets the current page before the callback starts.
 
-    async def process_spider_output(
-        self, response: Response, result: AsyncIterator[Any]
-    ) -> AsyncIterator[Any]:
-        steps = aiter(result)
-        while True:
-            token = current_page.set(response.url)
-            try:
-                output = await anext(steps)
-            except StopAsyncIteration:
-                return
-            finally:
-                current_page.reset(token)
-            yield output
+    It must be the spider middleware nearest to the engine, because one that
+    rejects a response, such as HttpErrorMiddleware, hides it from the others.
+    """
+
+    def process_spider_input(self, response: Response) -> None:
+        current_page.set(response.url)
 
 
 class InlineSpider(SiteSpider):
-    """Each of three pages awaits one request alone and two together."""
+    """Awaits requests from every kind of callback that receives a response.
+
+    The URL of each inline request starts with the URL of its page.
+    """
 
     async def start(self) -> AsyncIterator[Any]:
         for number in range(3):
-            yield Request(self.site.url(f"/{number}"))
+            for callback in (self.coroutine, self.returns_list, self.generator):
+                url = self.site.url(f"/{callback.__name__}-{number}")
+                yield Request(url, callback=callback)
+        yield Request(self.site.url("/missing"), errback=self.on_rejected_status)
 
-    async def parse(self, response: Response) -> AsyncIterator[Any]:
-        await Request(f"{response.url}/alone")
+    async def coroutine(self, response: Response) -> None:
+        await Request(f"{response.url}/inline")
+
+    async def returns_list(self, response: Response) -> list[Any]:
+        await Request(f"{response.url}/inline")
+        return [{"url": response.url}]
+
+    async def generator(self, response: Response) -> AsyncIterator[Any]:
+        await Request(f"{response.url}/first")
         yield {"url": response.url}
         await asyncio.gather(
             *(self.fetch(f"{response.url}/together-{n}") for n in range(2))
         )
+        yield {"url": response.url}
+        await Request(f"{response.url}/last")
+
+    async def on_rejected_status(self, failure: Any) -> None:
+        await Request(f"{failure.value.response.url}/inline")
 
     async def fetch(self, url: str) -> Response:
         return await Request(url)
 
 
-def expected_pages(site: Site) -> dict[str, str]:
+INLINE_REQUESTS = 3 * (1 + 1 + 4) + 1
+
+# The page that each inline request was linked to, by URL.
+Links = dict[str, str | None]
+
+
+def is_inline(url: str) -> bool:
+    return urlsplit(url).path.count("/") == 2
+
+
+def correct_links(links: Links) -> Links:
+    return {url: url.rpartition("/")[0] for url in links}
+
+
+def link_settings(concurrency: int) -> dict[str, Any]:
     return {
-        site.url(f"/{number}/{name}"): site.url(f"/{number}")
-        for number in range(3)
-        for name in ("alone", "together-0", "together-1")
-    }
-
-
-def inline_only(pages: dict[str, str | None]) -> dict[str, str | None]:
-    return {url: page for url, page in pages.items() if url.count("/") > 3}
-
-
-def throttle(concurrency: int) -> dict[str, Any]:
-    return {
-        "SPIDER_MIDDLEWARES": {MarkPageMiddleware: 1100},
+        "SPIDER_MIDDLEWARES": {MarkPageMiddleware: 1},
         "CONCURRENT_REQUESTS_PER_DOMAIN": concurrency,
     }
 
 
-@pytest.mark.parametrize(("concurrency", "is_linked"), [(1, False), (16, True)])
-def test_download_handler_loses_the_page_when_requests_wait_for_a_slot(
-    crawl: Crawl, site: Site, concurrency: int, is_linked: bool
-) -> None:
-    pages: dict[str, str | None] = {}
-
-    def serve(request: Request) -> Response:
-        pages[request.url] = current_page.get()
-        return product_response(request)
-
-    crawl(InlineSpider, throttle(concurrency) | offline(serve))
-
-    assert (inline_only(pages) == expected_pages(site)) is is_linked
-
-
 @pytest.mark.parametrize("concurrency", [1, 16])
-def test_downloader_middleware_always_sees_which_page_awaited_a_request(
-    crawl: Crawl, site: Site, concurrency: int
+def test_downloader_middleware_sees_which_page_awaited_a_request(
+    crawl: Crawl, concurrency: int
 ) -> None:
-    pages: dict[str, str | None] = {}
+    links: Links = {}
 
     class ReadPageMiddleware:
         """Runs before the request can wait for a free slot."""
 
         def process_request(self, request: Request) -> None:
-            pages[request.url] = current_page.get()
+            if is_inline(request.url):
+                links[request.url] = current_page.get()
 
     crawl(
         InlineSpider,
-        throttle(concurrency) | {"DOWNLOADER_MIDDLEWARES": {ReadPageMiddleware: 1}},
+        link_settings(concurrency)
+        | {"DOWNLOADER_MIDDLEWARES": {ReadPageMiddleware: 1}},
     )
 
-    assert inline_only(pages) == expected_pages(site)
+    assert len(links) == INLINE_REQUESTS
+    assert links == correct_links(links)
+
+
+def test_a_waiting_request_loses_its_page_in_the_http_handler(crawl: Crawl) -> None:
+    links: Links = {}
+
+    class Handler(HTTP11DownloadHandler):
+        async def download_request(self, request: Request) -> Response:
+            if is_inline(request.url):
+                links[request.url] = current_page.get()
+            return await super().download_request(request)
+
+    crawl(InlineSpider, link_settings(1) | {"DOWNLOAD_HANDLERS": {"http": Handler}})
+
+    assert len(links) == INLINE_REQUESTS
+    assert set(links.values()) == {None}
+
+
+def test_a_waiting_request_can_get_the_wrong_page_in_a_fast_handler(
+    crawl: Crawl,
+) -> None:
+    links: Links = {}
+
+    def serve(request: Request) -> Response:
+        if is_inline(request.url):
+            links[request.url] = current_page.get()
+        return product_response(request)
+
+    crawl(InlineSpider, link_settings(1) | offline(serve))
+    wrong = {url for url, page in correct_links(links).items() if links[url] != page}
+
+    assert wrong
+    assert all(links[url] is not None for url in wrong)
+
+
+def test_an_errback_after_a_failed_download_is_never_marked(crawl: Crawl) -> None:
+    """A known gap: Scrapy calls no spider middleware before such an errback."""
+    marked: list[str] = []
+
+    class Middleware:
+        def process_spider_input(self, response: Response) -> None:
+            marked.append(response.url)
+
+    class Spider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request("http://127.0.0.1:1/", errback=self.on_error)
+
+        async def on_error(self, failure: Any) -> None:
+            await Request(self.site.url("/inline"))
+
+    result = crawl(
+        Spider, {"SPIDER_MIDDLEWARES": {Middleware: 1}, "RETRY_ENABLED": False}
+    )
+
+    assert result.requests("response_received")[0].url.endswith("/inline")
+    assert marked == []

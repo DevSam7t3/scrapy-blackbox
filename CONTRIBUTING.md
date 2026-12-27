@@ -40,8 +40,9 @@ mypy
 ## Guidelines
 
 - Tests must not use the internet. Use the local server in `tests/`.
-- Each file in `tests/scrapy_facts/` checks Scrapy itself, not this project. If
-  one fails on a new Scrapy version, an assumption of the design has changed.
+- The tests in `tests/scrapy_facts/` check Scrapy and related libraries, not this
+  project. If one fails on a new Scrapy version, an assumption of the design has
+  changed.
 - Prefer clear names over comments. Use comments to explain why.
 - Keep each pull request to one change, with a test, and add user-visible
   changes to [CHANGELOG.md](CHANGELOG.md).

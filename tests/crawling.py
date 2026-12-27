@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import AsyncIterator, Callable
-from typing import Any, cast
+from collections.abc import AsyncIterator, Callable, Coroutine
+from concurrent.futures import Future
+from typing import Any, TypeVar, cast
 
 from scrapy import Request, Spider, signals
 from scrapy.crawler import AsyncCrawlerRunner
@@ -14,7 +15,17 @@ from scrapy.settings import Settings
 
 from tests.server import PRODUCT_PAGE, Site
 
+T = TypeVar("T")
+
+START_TIMEOUT = 10
 CRAWL_TIMEOUT = 30
+STOP_TIMEOUT = 10
+
+BASE_SETTINGS = {
+    "TELNETCONSOLE_ENABLED": False,
+    # A proxy set on the developer's computer must not affect local requests.
+    "HTTPPROXY_ENABLED": False,
+}
 
 RECORDED_SIGNALS = (
     "request_scheduled",
@@ -63,21 +74,31 @@ class CrawlThread:
 
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
-        self._ready = threading.Event()
+        self._started: Future[None] = Future()
         self._thread = threading.Thread(target=self._run_reactor, daemon=True)
         self._thread.start()
-        self._ready.wait()
+        self._started.result(START_TIMEOUT)
 
     def _run_reactor(self) -> None:
-        from twisted.internet import asyncioreactor
+        try:
+            from twisted.internet import asyncioreactor
 
-        asyncio.set_event_loop(self._loop)
-        asyncioreactor.install(self._loop)  # type: ignore[no-untyped-call]
-        from twisted.internet import reactor
+            asyncio.set_event_loop(self._loop)
+            asyncioreactor.install(self._loop)  # type: ignore[no-untyped-call]
+            from twisted.internet import reactor
 
-        self._reactor = cast(Any, reactor)
-        self._reactor.callWhenRunning(self._ready.set)
-        self._reactor.run(installSignalHandlers=False)
+            self._reactor = cast(Any, reactor)
+            self._reactor.callWhenRunning(self._started.set_result, None)
+            self._reactor.run(installSignalHandlers=False)
+        except BaseException as error:
+            if not self._started.done():
+                self._started.set_exception(error)
+            raise
+
+    def run(self, coroutine: Coroutine[Any, Any, T]) -> T:
+        """Run a coroutine in the reactor's event loop and wait for it."""
+        future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
+        return future.result(CRAWL_TIMEOUT + STOP_TIMEOUT)
 
     def crawl(
         self,
@@ -85,20 +106,17 @@ class CrawlThread:
         settings: dict[str, Any] | None = None,
         **spider_args: Any,
     ) -> CrawlResult:
-        future = asyncio.run_coroutine_threadsafe(
-            _crawl(spider, settings or {}, spider_args), self._loop
-        )
-        return future.result(CRAWL_TIMEOUT)
+        return self.run(_crawl(spider, settings or {}, spider_args))
 
     def stop(self) -> None:
         self._reactor.callFromThread(self._reactor.stop)
-        self._thread.join()
+        self._thread.join(STOP_TIMEOUT)
 
 
 async def _crawl(
     spider: type[Spider], settings: dict[str, Any], spider_args: dict[str, Any]
 ) -> CrawlResult:
-    runner = AsyncCrawlerRunner(Settings({"TELNETCONSOLE_ENABLED": False, **settings}))
+    runner = AsyncCrawlerRunner(Settings(BASE_SETTINGS | settings))
     crawler = runner.create_crawler(spider)
     result = CrawlResult()
 
@@ -111,7 +129,14 @@ async def _crawl(
     for name in RECORDED_SIGNALS:
         # Signals hold weak references by default, which would lose the closure.
         crawler.signals.connect(record(name), getattr(signals, name), weak=False)
-    await runner.crawl(crawler, **spider_args)
+
+    task = asyncio.ensure_future(runner.crawl(crawler, **spider_args))
+    _, unfinished = await asyncio.wait([task], timeout=CRAWL_TIMEOUT)
+    if unfinished:
+        # Stop the spider, so that it cannot disturb the next test.
+        await asyncio.wait_for(crawler.stop_async(), STOP_TIMEOUT)
+        raise TimeoutError(f"The crawl took longer than {CRAWL_TIMEOUT} seconds")
+    await task
     result.stats = crawler.stats.get_stats()
     return result
 

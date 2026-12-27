@@ -1,16 +1,21 @@
 """Which reads of a hidden input a replay could notice.
 
-Direct reads can be tracked, but copies and callback arguments cannot, so the
-absence of a tracked read does not prove that a value was unused.
+A dict subclass can report the access methods it overrides. Other methods,
+copies and callback arguments go unnoticed, so the absence of a tracked read
+does not prove that a value was unused.
 """
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import pytest
 from scrapy import Request
 from scrapy.http import Headers, Response
+
+from tests.conftest import Crawl
+from tests.crawling import SiteSpider
 
 
 class TrackingDict(dict[str, Any]):
@@ -67,11 +72,35 @@ def test_copying_meta_is_not_noticed(meta: TrackingDict) -> None:
     assert meta.reads == []
 
 
-def test_callback_arguments_are_not_noticed(meta: TrackingDict) -> None:
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda meta: meta.pop("token"),
+        lambda meta: meta.setdefault("token"),
+        lambda meta: dict(meta.items())["token"],
+    ],
+    ids=["pop", "setdefault", "items"],
+)
+def test_other_ways_of_reading_are_not_noticed(
+    meta: TrackingDict, read: Callable[[TrackingDict], str]
+) -> None:
+    assert read(meta) == "[redacted]"
+    assert meta.reads == []
+
+
+def test_callback_arguments_are_not_noticed(crawl: Crawl, meta: TrackingDict) -> None:
     """Scrapy unpacks cb_kwargs, so the callback receives plain values."""
 
-    def callback(token: str) -> str:
-        return token
+    class Spider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            request = Request(self.site.url("/product"))
+            request._cb_kwargs = meta
+            yield request
 
-    assert callback(**meta) == "[redacted]"
+        def parse(self, response: Response, token: str) -> Iterator[Any]:
+            yield {"token": token}
+
+    result = crawl(Spider)
+
+    assert result.items() == [{"token": "[redacted]"}]
     assert meta.reads == []

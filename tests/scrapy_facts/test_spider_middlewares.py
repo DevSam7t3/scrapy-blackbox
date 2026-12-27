@@ -23,12 +23,17 @@ def test_a_rejected_status_never_reaches_the_middleware(crawl: Crawl) -> None:
             seen.append(response.status)
 
     class Spider(SiteSpider):
-        start_path = "/missing"
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request(self.site.url("/missing"))
+            yield Request(self.site.url("/product"))
+
+        def parse(self, response: Response) -> None:
+            pass
 
     result = crawl(Spider, {"SPIDER_MIDDLEWARES": {Middleware: NEAREST_TO_SPIDER}})
 
-    assert "response_received" in result.names()
-    assert seen == []
+    assert len(result.requests("response_received")) == 2
+    assert seen == [200]
 
 
 def test_errback_output_has_no_response_after_a_failed_download(crawl: Crawl) -> None:

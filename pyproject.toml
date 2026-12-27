@@ -20,8 +20,23 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.urls]
+Source = "https://github.com/DevSam7t3/scrapy-blackbox"
+Issues = "https://github.com/DevSam7t3/scrapy-blackbox/issues"
+Changelog = "https://github.com/DevSam7t3/scrapy-blackbox/blob/main/CHANGELOG.md"
+
 [dependency-groups]
-dev = ["scrapy>=2.20", "scrapy-poet", "pytest", "ruff", "mypy"]
+dev = [
+    "itemloaders",
+    "mypy",
+    "parsel",
+    "pytest",
+    "ruff",
+    "scrapy>=2.20",
+    "scrapy-poet",
+    "twisted",
+    "web-poet",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

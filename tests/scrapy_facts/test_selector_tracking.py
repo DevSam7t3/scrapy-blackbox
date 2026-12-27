@@ -79,6 +79,17 @@ def test_the_line_is_found_in_a_page_object(empty_matches: list[str]) -> None:
     assert empty_matches == [broken_line(shop_parsing.ShopPage)]
 
 
+def test_declarative_page_object_selectors_are_not_tracked(
+    empty_matches: list[str],
+) -> None:
+    """A known gap: these selectors never reach parsel."""
+    response = HttpResponse(URL, body=PRODUCT_PAGE.encode())
+    page = shop_parsing.DeclarativeShopPage(response)
+
+    assert (page.name, page.price) == ("Relay", None)
+    assert empty_matches == []
+
+
 def test_only_the_first_empty_step_of_a_chain_is_reported(
     empty_matches: list[str],
 ) -> None:

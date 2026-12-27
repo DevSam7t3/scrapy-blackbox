@@ -41,9 +41,23 @@ def blocked_connections(monkeypatch: pytest.MonkeyPatch) -> None:
     def block(*args: Any, **kwargs: Any) -> Any:
         raise ConnectionBlockedError("connections are blocked during replay")
 
-    for method in ("connect", "connect_ex", "sendto"):
+    for method in ("connect", "connect_ex", "sendto", "sendmsg"):
         monkeypatch.setattr(socket.socket, method, block)
-    monkeypatch.setattr(socket, "getaddrinfo", block)
+    for lookup in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr"):
+        monkeypatch.setattr(socket, lookup, block)
+
+
+@pytest.mark.usefixtures("blocked_connections")
+def test_name_lookups_and_datagrams_are_blocked() -> None:
+    with pytest.raises(ConnectionBlockedError):
+        socket.create_connection(("localhost", 80))
+    with pytest.raises(ConnectionBlockedError):
+        socket.gethostbyname("localhost")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagrams:
+        with pytest.raises(ConnectionBlockedError):
+            datagrams.sendto(b"data", ("127.0.0.1", 9))
+        with pytest.raises(ConnectionBlockedError):
+            datagrams.sendmsg([b"data"], [], 0, ("127.0.0.1", 9))
 
 
 class ConnectingSpider(SiteSpider):
@@ -55,7 +69,8 @@ class ConnectingSpider(SiteSpider):
 
     def is_blocked_urllib(self) -> bool:
         try:
-            urllib.request.urlopen(self.site.url("/leak"), timeout=5)
+            direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            direct.open(self.site.url("/leak"), timeout=5)
         except OSError as error:
             return "blocked during replay" in str(error)
         return False

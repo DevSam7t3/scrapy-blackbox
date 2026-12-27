@@ -9,7 +9,7 @@ from typing import Any
 
 from itemloaders import ItemLoader
 from scrapy.http import Response
-from web_poet import WebPage, field
+from web_poet import WebPage, css_get, field
 
 
 def plain_callback(response: Any) -> Any:
@@ -49,3 +49,10 @@ class ShopPage(WebPage[dict[str, Any]]):
     @field
     def price(self) -> str | None:
         return self.css(".price-old::text").get()  # BROKEN
+
+
+class DeclarativeShopPage(WebPage[dict[str, Any]]):
+    """web-poet evaluates these selectors without parsel."""
+
+    name = css_get(".name::text")
+    price = css_get(".price-old::text")

@@ -17,6 +17,10 @@ PRODUCT_PAGE = """
 """
 
 
+# How long the server may take to notice that it should stop.
+POLL_SECONDS = 0.01
+
+
 class Site:
     """The address of the running server and the requests it received."""
 
@@ -74,7 +78,9 @@ class _Server(ThreadingHTTPServer):
 @contextmanager
 def running_site() -> Iterator[Site]:
     server = _Server()
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, args=(POLL_SECONDS,), daemon=True
+    )
     thread.start()
     try:
         yield server.site
