@@ -31,6 +31,8 @@ class Answer(StrEnum):
     NOTHING_YIELDED = "nothing_yielded"
     ITEM_LOST = "item_lost"
     MISSING_FIELD = "missing_field"
+    # A retry or redirect took over.
+    CONTINUED = "continued"
     # The recording does not say.
     UNKNOWN = "unknown"
     WORKED = "worked"
@@ -54,6 +56,11 @@ class Explanation:
     notes: list[str] = field(default_factory=list)
 
 
+def callback_text(name: str) -> str:
+    """Scrapy calls ``_parse`` if a request has no callback. Spiders have parse."""
+    return "parse" if name == "_parse" else name
+
+
 def explain(
     recording: Recording,
     run: Run,
@@ -65,18 +72,31 @@ def explain(
     ``find_elsewhere`` looks for a parent in earlier runs, because a crawl that
     was resumed continues with the requests of the run before.
     """
-    request = recording.last_attempt(request)
     page = recording.page(request)
     items = recording.items(request, page)
     errors = recording.errors(request)
+    attempts = recording.attempts(request)
+    chain = _chain(recording, run, request, find_elsewhere)
     notes: list[str] = []
-    if page is None:
-        answer, summary = _explain_request(recording, run, request, notes)
+    is_awaited = attempts[0]["kind"] == Kind.INLINE
+    if is_awaited and len(chain) > len(attempts):
+        waiting = chain[-len(attempts) - 1]
+        notes.append(f"A callback awaited it, for {waiting['url']}")
+    last = recording.last_attempt(request)
+    if page is None and last["id"] != request["id"]:
+        status = request["http_status"] or request["error_type"] or "nothing"
+        answer = Answer.CONTINUED
+        summary = f"the answer was {status}. Request {last['id']} continued it"
+    elif page is None:
+        answer, summary = _explain_request(recording, run, request, errors, notes)
+    elif is_awaited or attempts[0]["kind"] == Kind.OTHER:
+        # No callback ran for this page.
+        answer = Answer.WORKED
+        summary = f"downloaded, with status {page['status']}"
     else:
         answer, summary = _explain_page(request, page, items, errors)
-    chain = _chain(recording, run, request, find_elsewhere)
-    if request["kind"] == Kind.INLINE and len(chain) > 1:
-        notes.append(f"A callback awaited it, for {chain[-2]['url']}")
+    if answer is Answer.UNKNOWN:
+        notes += gaps(run)
     if chain[0]["is_chain_cut"]:
         notes.append("The chain is longer. Its older part was not saved.")
     elif chain[0]["parent_id"] is not None:
@@ -85,7 +105,7 @@ def explain(
         answer=answer,
         summary=summary,
         request=request,
-        attempts=recording.attempts(request),
+        attempts=attempts,
         chain=chain,
         page=page,
         items=items,
@@ -97,38 +117,44 @@ def explain(
 def gaps(run: Run) -> list[str]:
     """Why a request can be missing in a recording, although it took place."""
     settings = json.loads(run.row["settings_json"] or "{}")
-    stats = json.loads(run.row["stats_json"] or "{}")
-
-    def count(name: str) -> int:
-        return int(stats.get(f"blackbox/{name}", 0))
-
     found: list[str] = []
     if run.status is Status.RUNNING:
-        found.append("The run is still going.")
+        found.append("The run is still going, or it stopped in the last minutes.")
     elif run.status is Status.CRASHED:
-        found.append("The run crashed, so its last second is missing.")
-    if settings.get("BLACKBOX_RECORD") == "failures" or count("requests_only_counted"):
+        found.append("The run crashed, so the end of it is missing.")
+    counted = _count(run, "requests_only_counted")
+    if settings.get("BLACKBOX_RECORD") == "failures" or counted:
         found.append(
-            "This run saved failures and only some good pages. It counted "
-            f"{count('requests_only_counted')} good requests without saving them, so "
-            "a page that is missing here can have worked."
+            f"This run saved failures and only some good pages. It counted {counted} "
+            "good requests without saving them, so a page that is missing here can "
+            "have worked."
         )
-    if count("requests_not_selected"):
+    if not_selected := _count(run, "requests_not_selected"):
         found.append(
-            f"{count('requests_not_selected')} requests were not recorded, because "
-            "the settings or the request asked for that."
+            f"{not_selected} requests were not recorded, because the settings or the "
+            "request asked for that."
         )
     if run.limit_step >= LimitStep.GOOD_REQUESTS:
         what = DESCRIPTIONS[run.limit_step]
         found.append(f"The recording became too large, so it stopped saving {what}.")
-    lost = count("rows_lost") + count("internal_errors")
-    if lost:
+    if _count(run, "rows_lost") or _count(run, "internal_errors"):
         found.append("The recorder had problems, so parts of the run are missing.")
     return found
 
 
+def _count(run: Run, name: str) -> int:
+    stats = json.loads(run.row["stats_json"] or "{}")
+    return int(stats.get(f"blackbox/{name}", 0))
+
+
+def _is_complete(run: Run) -> bool:
+    """Whether the state of a request in this run is surely its last one."""
+    problems = ("rows_lost", "internal_errors", "requests_not_recorded")
+    return run.status is Status.FINISHED and not any(_count(run, p) for p in problems)
+
+
 def _explain_request(
-    recording: Recording, run: Run, request: Row, notes: list[str]
+    recording: Recording, run: Run, request: Row, errors: list[Row], notes: list[str]
 ) -> tuple[Answer, str]:
     """Explain a request without a page."""
     state = request["state"]
@@ -154,39 +180,56 @@ def _explain_request(
             notes.append(f"The first one: {earlier['url']} (request {earlier['id']})")
         return Answer.DUPLICATE, "dropped by the scheduler, usually as a duplicate"
     if state == State.FAILED:
-        error = f"{request['error_type']}: {request['error_text']}"
-        return Answer.DOWNLOAD_FAILED, f"the download failed. {error}"
+        return _explain_failure(request, errors)
     if state == State.DONE and request["record_level"] == "failures":
-        notes.append("Only its basic data was saved, because a later request failed.")
+        notes.append("Only its basic data was saved, for the chain of a later request.")
         return Answer.WORKED, "counted as good"
     if state in (State.SCHEDULED, State.DOWNLOADING):
-        return _explain_waiting(run, state)
-    notes += gaps(run)
+        return _explain_waiting(run, request)
     return Answer.UNKNOWN, "the recording has no page for it"
 
 
-def _explain_waiting(run: Run, state: str) -> tuple[Answer, str]:
-    if run.limit_step is LimitStep.EVERYTHING:
+def _explain_failure(request: Row, errors: list[Row]) -> tuple[Answer, str]:
+    error = f"{request['error_type']}: {request['error_text']}"
+    if any(row["stage"] == "download" for row in errors):
+        return Answer.DOWNLOAD_FAILED, f"the download failed. {error}"
+    # Only the last attempt has a row in the errors. The next one is missing.
+    return (
+        Answer.UNKNOWN,
+        f"one attempt failed. {error}. It was probably tried again, but the "
+        "recording does not say how that ended",
+    )
+
+
+def _explain_waiting(run: Run, request: Row) -> tuple[Answer, str]:
+    """Explain a request whose last known state is not an end."""
+    if request["error_text"]:
+        return Answer.UNKNOWN, f"scheduled. {request['error_text']}"
+    if not _is_complete(run):
+        # A request is saved when it is scheduled, and again when it is done.
         return (
             Answer.UNKNOWN,
-            "scheduled. The recording was too large by then, so it does not say what "
-            "happened next",
+            "scheduled. The recording does not say what happened next. It can have "
+            "been waiting, or its download or callback was still running",
         )
-    is_waiting = state == State.SCHEDULED
-    what = "scheduled, but not downloaded" if is_waiting else "the download began, but"
-    if run.status is Status.RUNNING:
-        what = "still waiting" if is_waiting else "being downloaded"
-        return Answer.NOT_DOWNLOADED, f"{what}. The run is still going"
-    how = run.row["finish_reason"] or run.status
-    verb = "before" if is_waiting else "did not finish before"
-    return Answer.NOT_DOWNLOADED, f"{what} {verb} the run ended ({how})"
+    how = run.row["finish_reason"]
+    if request["http_status"]:
+        return (
+            Answer.DOWNLOAD_FAILED,
+            f"the server answered {request['http_status']}, but then a downloader "
+            "middleware did not accept the response",
+        )
+    what = "scheduled, but not downloaded"
+    if request["state"] == State.DOWNLOADING:
+        what = "the download began, but did not finish"
+    return Answer.NOT_DOWNLOADED, f"{what} before the run ended ({how})"
 
 
 def _explain_page(
     request: Row, page: Row, items: list[Row], errors: list[Row]
 ) -> tuple[Answer, str]:
     reasons = json.loads(page["reasons_json"])
-    callback = request["callback"]
+    callback = callback_text(request["callback"])
     if Reason.HTTP_ERROR in reasons:
         status = page["status"]
         return (
@@ -194,54 +237,57 @@ def _explain_page(
             f"the server answered {status}, and the spider does not accept that",
         )
     if Reason.CALLBACK_ERROR in reasons:
-        who = callback
-        if errors and errors[0]["stage"] == "errback":
-            who = request["errback"]
-        return Answer.CALLBACK_ERROR, f"{who} raised {_error_text(errors)}"
+        error = _first_error(errors, "callback", "errback")
+        who = request["errback"] if error["stage"] == "errback" else callback
+        return Answer.CALLBACK_ERROR, f"{who} raised {_error_text(error)}"
     if Reason.MIDDLEWARE_ERROR in reasons:
-        return (
-            Answer.MIDDLEWARE_ERROR,
-            f"a spider middleware raised {_error_text(errors)}",
-        )
+        error = _first_error(errors, "middleware")
+        return Answer.MIDDLEWARE_ERROR, f"a middleware raised {_error_text(error)}"
     if not page["is_finished"]:
         return Answer.UNFINISHED, f"{callback} did not finish before the run ended"
     if Reason.EMPTY_OUTPUT in reasons:
         return Answer.NOTHING_YIELDED, f"{callback} yielded nothing"
-    if lost := _lost_items(items):
-        return Answer.ITEM_LOST, _describe_lost(lost, len(items))
+    if lost := _describe_lost(items):
+        return Answer.ITEM_LOST, lost
+    if any(row["outcome"] == ItemOutcome.UNFINISHED for row in items):
+        return Answer.UNFINISHED, "an item was still in the pipelines at the end"
     if Reason.MISSING_FIELD in reasons:
         return Answer.MISSING_FIELD, _describe_missing(items)
-    if request["kind"] in (Kind.INLINE, Kind.OTHER):
-        return Answer.WORKED, f"downloaded, with status {page['status']}"
     return Answer.WORKED, f"everything worked. {callback} yielded {output_text(page)}"
 
 
-def _error_text(errors: list[Row]) -> str:
-    if not errors:
-        return "an error"
-    return f"{errors[0]['type']}: {errors[0]['message']}"
+def _first_error(errors: list[Row], *stages: str) -> Row:
+    """The error that ended a callback. A pipeline can have failed before."""
+    unknown: Row = {"stage": stages[0], "type": "an error", "message": ""}
+    return next((row for row in errors if row["stage"] in stages), unknown)
 
 
-def _lost_items(items: list[Row]) -> list[Row]:
-    """Items that never came out of the pipelines."""
-    outcomes = {ItemOutcome.DROPPED, ItemOutcome.ERROR}
-    # If a middleware made other items, it replaced the ones that it removed.
-    if all(row["position"] is not None for row in items):
-        outcomes.add(ItemOutcome.FILTERED)
-    return [row for row in items if row["outcome"] in outcomes]
+def _error_text(error: Row) -> str:
+    return f"{error['type']}: {error['message']}" if error["message"] else error["type"]
 
 
-def _describe_lost(lost: list[Row], total: int) -> str:
-    first = lost[0]
-    how = {
-        ItemOutcome.DROPPED: "was dropped by a pipeline",
-        ItemOutcome.ERROR: "failed in a pipeline",
-        ItemOutcome.FILTERED: "was removed by a spider middleware",
-    }[ItemOutcome(first["outcome"])]
-    reason = f". {first['reason']}" if first["reason"] else ""
+def _describe_lost(items: list[Row]) -> str | None:
+    """Items that never came out of the pipelines, or None if all did."""
+    failed = {ItemOutcome.DROPPED, ItemOutcome.ERROR}
+    lost = [row for row in items if row["outcome"] in failed]
+    if lost:
+        first = lost[0]
+        is_dropped = first["outcome"] == ItemOutcome.DROPPED
+        how = "was dropped by a pipeline" if is_dropped else "failed in a pipeline"
+        how += f". {first['reason']}" if first["reason"] else ""
+        if len(items) == 1:
+            return f"the item {how}"
+        return f"{len(lost)} of {len(items)} items were lost. The first {how}"
+    removed = sum(row["outcome"] == ItemOutcome.FILTERED for row in items)
+    # A middleware that yields new items probably replaced some that it removed.
+    made = sum(row["position"] is None for row in items)
+    if removed <= made:
+        return None
+    total = len(items) - made
     if total == 1:
-        return f"the item {how}{reason}"
-    return f"{len(lost)} of {total} items were lost. The first {how}{reason}"
+        return "the item was removed by a spider middleware"
+    replaced = f", and made {made} others" if made else ""
+    return f"a spider middleware removed {removed} of {total} items{replaced}"
 
 
 def _describe_missing(items: list[Row]) -> str:
@@ -276,7 +322,7 @@ def _chain(
     while current is not None and current["id"] not in seen:
         seen.add(current["id"])
         page = recording.page(current) or {}
-        names = ("n_items", "n_requests", "reasons_json")
+        names = ("n_items", "n_requests", "reasons_json", "callback_ms")
         result: Row = {name: page.get(name) for name in names}
         chain.insert(0, {"run": run.id} | result | current)
         parent_id = current["parent_id"]

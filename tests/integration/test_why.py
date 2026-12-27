@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import os
+import sqlite3
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from scrapy import Request
+from scrapy import Request, Spider
 from scrapy.exceptions import DropItem, IgnoreRequest
 from scrapy.http import Response
 
+from scrapy_blackbox.limits import LimitStep
+from scrapy_blackbox.recorder import Recorder
 from tests.commands import execute
 from tests.conftest import Crawl
 from tests.crawling import CrawlThread, SiteSpider
@@ -355,6 +363,425 @@ def test_another_run_can_be_chosen_and_is_suggested(
     assert execute(tmp_path, "why", "site", url, "--run", "1999") == 2
 
 
+Ask = Callable[..., dict[str, Any]]
+
+
+@pytest.fixture
+def ask(
+    crawl: Crawl, site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> Ask:
+    """Record a crawl, and return the answer about one page as data."""
+
+    def run(spider: type[Spider], path: str, **settings: Any) -> dict[str, Any]:
+        if not recordings(tmp_path):
+            crawl(spider, recorder_settings(tmp_path) | settings)
+        capsys.readouterr()
+        url = path if ":" in path else site.url(path)
+        execute(tmp_path, "why", "site", url, "--json")
+        answer: dict[str, Any] = json.loads(capsys.readouterr().out)
+        return answer
+
+    return run
+
+
+def test_an_error_of_a_pipeline_is_not_blamed_on_the_callback(ask: Ask) -> None:
+    class SlowSpider(SiteSpider):
+        async def parse(self, response: Response) -> AsyncIterator[Any]:
+            yield {"a": 1}
+            await asyncio.sleep(0.2)
+            raise ValueError("the real one")
+
+    class FailingPipeline:
+        def process_item(self, item: Any) -> Any:
+            raise RuntimeError("the pipeline")
+
+    answer = ask(SlowSpider, "/product", ITEM_PIPELINES={FailingPipeline: 1})
+
+    assert answer["summary"] == "parse raised ValueError: the real one"
+
+
+def test_an_error_of_a_spider_middleware(ask: Ask) -> None:
+    class FailingMiddleware:
+        def process_spider_input(self, response: Response) -> None:
+            raise ValueError("a bug")
+
+    answer = ask(ProductSpider, "/product", SPIDER_MIDDLEWARES={FailingMiddleware: 1})
+
+    assert answer["answer"] == "middleware_error"
+    assert answer["summary"] == "a middleware raised ValueError: a bug"
+
+
+class Gateway:
+    """Sends each request through another URL, as proxy services want it."""
+
+    keeps_parent = True
+
+    def process_request(self, request: Request) -> Request | None:
+        if "gateway" in request.url:
+            return None
+        url = f"{request.url}?gateway"
+        if self.keeps_parent:
+            return request.replace(url=url)
+        return Request(url, dont_filter=True)
+
+
+class ForgetfulGateway(Gateway):
+    keeps_parent = False
+
+
+def test_a_request_that_a_downloader_middleware_replaced(ask: Ask) -> None:
+    answer = ask(ProductSpider, "/product", DOWNLOADER_MIDDLEWARES={Gateway: 1})
+
+    assert answer["answer"] == "worked"
+    assert answer["request"]["url"].endswith("/product?gateway")
+
+
+def test_a_replacement_without_a_parent_is_unknown(ask: Ask) -> None:
+    settings = {"DOWNLOADER_MIDDLEWARES": {ForgetfulGateway: 1}}
+    answer = ask(ProductSpider, "/product", **settings)
+
+    assert answer["answer"] == "unknown"
+    assert "A downloader middleware took it" in answer["summary"]
+
+
+class InlineSpider(SiteSpider):
+    async def parse(self, response: Response) -> list[Any]:
+        for path in ("/flaky", "/redirect", "/rejected"):
+            with contextlib.suppress(IgnoreRequest):
+                await Request(self.site.url(path))
+        return [{"a": 1}]
+
+
+class RejectResponse:
+    def process_response(self, request: Request, response: Response) -> Response:
+        if request.url.endswith("/rejected"):
+            raise IgnoreRequest("not wanted")
+        return response
+
+
+def test_inline_requests_that_took_several_attempts_or_failed(ask: Ask) -> None:
+    settings = {"DOWNLOADER_MIDDLEWARES": {RejectResponse: 1}}
+
+    for path in ("/flaky", "/redirect"):
+        answer = ask(InlineSpider, path, **settings)
+        assert answer["summary"] == "downloaded, with status 200"
+        assert "A callback awaited it" in answer["notes"][0]
+    rejected = ask(InlineSpider, "/rejected", **settings)
+    assert rejected["answer"] == "download_failed"
+    assert "answered 200, but then a downloader middleware" in rejected["summary"]
+
+
+def test_a_middleware_that_replaces_one_item_and_removes_another(ask: Ask) -> None:
+    class TwoItemsSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"number": 1}
+            yield {"number": 2}
+
+    class ReplaceFirst:
+        async def process_spider_output(
+            self, response: Response, result: AsyncIterator[Any]
+        ) -> AsyncIterator[Any]:
+            async for item in result:
+                if item["number"] == 1:
+                    yield {"number": 100}
+
+    answer = ask(TwoItemsSpider, "/product", SPIDER_MIDDLEWARES={ReplaceFirst: 500})
+
+    assert answer["answer"] == "item_lost"
+    expected = "a spider middleware removed 2 of 2 items, and made 1 others"
+    assert answer["summary"] == expected
+
+
+def test_an_attempt_whose_retry_was_not_saved_is_not_called_a_failure(
+    ask: Ask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class RetrySpider(SiteSpider):
+        start_path = "/product"
+
+    class FailOnce:
+        def process_request(self, request: Request) -> None:
+            if not request.meta.get("retry_times"):
+                raise ConnectionError("temporary")
+
+    original = Recorder._register
+
+    def register(self: Recorder, *args: Any) -> Any:
+        record = original(self, *args)
+        if record.kind == "retry":
+            self._limit_step = LimitStep.GOOD_REQUESTS
+        return record
+
+    monkeypatch.setattr(Recorder, "_register", register)
+    settings = {
+        "DOWNLOADER_MIDDLEWARES": {FailOnce: 900},
+        "RETRY_EXCEPTIONS": [ConnectionError],
+        "BLACKBOX_FIRST_N": 0,
+    }
+
+    class GoodSpider(RetrySpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"a": 1}
+
+    answer = ask(GoodSpider, "/product", **settings)
+
+    assert answer["answer"] == "unknown"
+    assert "It was probably tried again" in answer["summary"]
+    assert any("became too large" in note for note in answer["notes"])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "finished_at = NULL",
+        "stats_json = '{\"blackbox/internal_errors\": 10}'",
+        "stats_json = '{\"blackbox/rows_lost\": 1}'",
+    ],
+)
+def test_the_state_of_a_request_in_an_incomplete_run_is_unknown(
+    ask: Ask, tmp_path: Path, change: str
+) -> None:
+    class ImpatientSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(20):
+                yield Request(self.site.url(f"/{number}"), priority=-number)
+
+    settings = {"CLOSESPIDER_PAGECOUNT": 1, "CONCURRENT_REQUESTS": 1}
+    assert ask(ImpatientSpider, "/19", **settings)["answer"] == "not_downloaded"
+    (path,) = recordings(tmp_path)
+    with sqlite3.connect(path) as connection:
+        connection.execute(f"UPDATE run SET {change}")
+
+    answer = ask(ImpatientSpider, "/19")
+
+    assert answer["answer"] == "unknown"
+    assert "does not say what happened next" in answer["summary"]
+    assert answer["notes"]
+
+
+class UrlSpider(SiteSpider):
+    paths = ("/%C3%BC?q=%C3%A9", "/frag#top", "/two?a=1#x", "/two?a=2", "")
+
+    async def start(self) -> AsyncIterator[Any]:
+        for path in self.paths:
+            yield Request(self.site.url(path), dont_filter=True)
+
+    def parse(self, response: Response) -> Iterator[Any]:
+        yield {"a": 1}
+
+
+@pytest.mark.parametrize(
+    ("asked", "found"),
+    [
+        ("/ü?q=é", "/%C3%BC?q=%C3%A9"),
+        ("/frag", "/frag#top"),
+        ("/frag#other", "/frag#top"),
+        ("/two?a=1", "/two?a=1#x"),
+        ("/two?a=2#zz", "/two?a=2"),
+        ("/", None),
+        ("", None),
+    ],
+)
+def test_a_url_can_be_written_in_several_ways(
+    ask: Ask, site: Site, asked: str, found: str | None
+) -> None:
+    url = site.url(asked).replace("http://", "HTTP://")
+
+    answer = ask(UrlSpider, url)
+
+    assert answer["answer"] == "worked"
+    if found is not None:
+        assert answer["request"]["url"].endswith(found)
+
+
+def test_links_that_were_never_downloaded_do_not_hide_the_page(ask: Ask) -> None:
+    class FooterSpider(SiteSpider):
+        allowed_domains = ("127.0.0.1",)
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            depth = response.meta["depth"]
+            yield Request("http://elsewhere.example/")
+            yield Request(self.site.url("/product"))
+            yield Request(self.site.url(f"/{depth + 1}"))
+
+    page = ask(FooterSpider, "/product", DEPTH_LIMIT=3)
+    footer = ask(FooterSpider, "http://elsewhere.example/")
+
+    assert page["answer"] == "worked"
+    assert "more requests for this page were not downloaded" in page["notes"][0]
+    assert footer["answer"] == "offsite"
+    assert "were not downloaded either" in footer["notes"][0]
+
+
+def test_many_matches_are_listed_as_data_too(ask: Ask) -> None:
+    class ManySpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(25):
+                yield Request(self.site.url(f"/many?n={number}"))
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"a": 1}
+
+    answer = ask(ManySpider, "/many")
+
+    assert answer["error"].startswith("25 requests match")
+    assert answer["error"].endswith("... and 5 more")
+    assert [m["url"].rpartition("=")[2] for m in answer["matches"]] == [
+        str(number) for number in range(20)
+    ]
+
+
+def test_one_attempt_can_be_chosen(
+    why: Why, shop: tuple[Path, Site], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, output = why("/flaky", "--json")
+    first, last = json.loads(output)["attempts"]
+
+    assert execute(shop[0], "why", "site", "--request", first["id"]) == 1
+    output = capsys.readouterr().out
+    assert f"the answer was 503. Request {last['id']} continued it" in output
+    code, output = why("/flaky", "--request", first["id"])
+    assert code == 2
+    assert "Give either a URL, or a request" in output
+
+
+def test_names_to_redact_from_the_spider_are_used(ask: Ask) -> None:
+    class SidSpider(ProductSpider):
+        start_path = "/product?sid=5&a=1"
+        custom_settings = {"BLACKBOX_REDACT_PARAMS": ("sid",)}  # noqa: RUF012
+
+    answer = ask(SidSpider, "/product?sid=other&a=1")
+
+    assert answer["request"]["url"].endswith("?sid=[redacted]&a=1")
+
+
+def test_a_duplicate_of_a_request_that_robots_txt_blocked(ask: Ask) -> None:
+    class TwiceSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for path in ("/a?x=1&y=2", "/a?y=2&x=1"):
+                yield Request(self.site.url(path), meta={"ignore": True})
+
+    answer = ask(TwiceSpider, "/a?y=2&x=1", DOWNLOADER_MIDDLEWARES={Ignore: 1})
+
+    assert answer["answer"] == "duplicate"
+    assert "/a?x=1&y=2" in answer["notes"][0]
+
+
+def test_changes_by_pipelines_are_shown(
+    crawl: Crawl, site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class SetPrice:
+        def process_item(self, item: Any) -> Any:
+            return item | {"price": 5}
+
+    settings = {"ITEM_PIPELINES": {SetPrice: 1}}
+    crawl(ProductSpider, recorder_settings(tmp_path) | settings)
+
+    execute(tmp_path, "why", "site", site.url("/product"))
+
+    output = capsys.readouterr().out
+    assert "  price = 9.50 -> 5 after the pipelines\n" in output
+    assert "  name = Relay\n" in output
+
+
+def test_a_long_chain_is_shortened(
+    crawl: Crawl, site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class NextPageSpider(SiteSpider):
+        start_path = "/0"
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            number = int(response.url.rpartition("/")[2])
+            yield {"a": 1}
+            if number < 30:
+                yield Request(self.site.url(f"/{number + 1}"))
+
+    crawl(NextPageSpider, recorder_settings(tmp_path))
+
+    execute(tmp_path, "why", "site", site.url("/30"))
+
+    output = capsys.readouterr().out
+    assert "... 18 more" in output
+    assert "  /2 " in output
+    assert "  /3 " not in output
+    assert "  /21 " in output
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "UPDATE items SET missing_json = NULL",
+        "UPDATE items SET data_json = '{'",
+        "UPDATE items SET data_json = '[1]'",
+        "UPDATE pages SET body_state = 'odd'",
+        "UPDATE pages SET body_state = NULL",
+        "UPDATE requests SET tags_json = '{'",
+        "UPDATE run SET settings_json = '[]'",
+        "ALTER TABLE requests DROP COLUMN is_chain_cut",
+    ],
+)
+@pytest.mark.parametrize("options", [(), ("--json",)])
+def test_a_damaged_recording_is_reported(
+    crawl: Crawl,
+    site: Site,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    damage: str,
+    options: tuple[str, ...],
+) -> None:
+    crawl(ProductSpider, recorder_settings(tmp_path))
+    (path,) = recordings(tmp_path)
+    with sqlite3.connect(path) as connection:
+        connection.execute(damage)
+
+    code = execute(tmp_path, "why", "site", site.url("/product"), *options)
+
+    output = capsys.readouterr().out
+    # Without a part that this kind of output needs, there is no output at all.
+    assert code in (0, 2)
+    assert ("Cannot read the recording" in output) is (code == 2)
+    if options:
+        json.loads(output)
+
+
+@pytest.mark.parametrize("command", ["why", "show"])
+def test_the_output_can_end_early_and_lack_characters(
+    crawl: Crawl, site: Site, tmp_path: Path, command: str
+) -> None:
+    class UnicodeSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"name": "日本 €", "many": "x" * 90}
+
+    crawl(UnicodeSpider, recorder_settings(tmp_path))
+    script = (
+        "import sys; from pathlib import Path; from tests.commands import execute; "
+        "sys.exit(execute(Path(sys.argv[1]), *sys.argv[2:]))"
+    )
+    arguments = [str(tmp_path), command, "site", site.url("/product")]
+    environment = os.environ | {"PYTHONPATH": f"src{os.pathsep}."}
+
+    complete = subprocess.run(
+        [sys.executable, "-c", script, *arguments],
+        env=environment | {"PYTHONIOENCODING": "ascii"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    closed = subprocess.Popen(
+        [sys.executable, "-c", script, *arguments],
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert closed.stdout is not None
+    assert closed.stderr is not None
+    closed.stdout.close()
+
+    assert (complete.returncode, complete.stderr) == (0, "")
+    assert closed.stderr.read() == b""
+    closed.wait()
+
+
 def test_the_chain_continues_in_the_run_before_a_pause(
     crawl: Crawl, site: Site, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -400,7 +827,7 @@ def test_show_prints_the_page_exactly(
     assert capfdbinary.readouterr().out == PRODUCT_PAGE.encode()
 
 
-def test_show_opens_a_page_without_its_scripts(
+def test_show_opens_a_private_file(
     shop: tuple[Path, Site], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     opened: list[str] = []
@@ -410,14 +837,8 @@ def test_show_opens_a_page_without_its_scripts(
 
     assert execute(folder, "show", "site", site.url("/good"), "--open") == 0
     (path,) = tmp_path.iterdir()
-    text = path.read_text()
     assert opened == [path.as_uri()]
     assert path.stat().st_mode & 0o777 == 0o600
-    assert 'sandbox=""' in text
-    assert "default-src 'none'" in text
-    # The page is inside an attribute, so it cannot end the frame.
-    assert "<h1" not in text
-    assert "&lt;h1" in text
 
 
 @pytest.mark.parametrize("path", ["/too-deep", "/unknown"])

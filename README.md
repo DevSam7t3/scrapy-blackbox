@@ -80,7 +80,8 @@ Body: saved (142 KB)
 ```
 
 Both use the newest run, or the one that you name with `--run`. They follow
-retries and redirects. A page is also found by its `key`, or without its query.
+retries and redirects. A page is also found by its `key`, or without its query. If
+the recording does not say what happened, `why` says so.
 `why` exits with 0 if all went well, 1 if something went wrong, and 2 if it found
 nothing. `show --open` displays the page without its scripts, images and external
 styles, because a saved page comes from somebody else's website. The file that it

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from argparse import ArgumentParser, Namespace
 from collections.abc import Callable
+from io import TextIOWrapper
 from pathlib import Path
 
 from scrapy.commands import ScrapyCommand
@@ -15,10 +18,10 @@ from scrapy_blackbox.commands.common import (
     NOTHING_FOUND,
     CommandError,
     Context,
-    print_json,
 )
 from scrapy_blackbox.commands.runs import runs
 from scrapy_blackbox.commands.show import show
+from scrapy_blackbox.commands.text import json_text, printable
 from scrapy_blackbox.commands.why import why
 from scrapy_blackbox.config import Config
 from scrapy_blackbox.store.reader import RecordingError
@@ -89,11 +92,25 @@ class BlackboxCommand(ScrapyCommand):
             raise UsageError(str(error), print_help=False) from error
         folder = Path(opts.dir or data_path(config.dir))
         context = Context(self.settings, config, opts, folder)
+        if isinstance(sys.stdout, TextIOWrapper):
+            # Not every terminal can show every character.
+            sys.stdout.reconfigure(errors="replace")
         try:
-            self.exitcode = subcommand(context, arguments)
-        except (CommandError, RecordingError) as error:
-            if opts.json:
-                print_json({"error": str(error)})
-            else:
-                print(error)
-            self.exitcode = NOTHING_FOUND
+            self.exitcode = _call(subcommand, context, arguments)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            # The reader, such as "head", has seen enough. Without this, Python
+            # would complain when it closes the output.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+def _call(subcommand: Subcommand, context: Context, arguments: list[str]) -> int:
+    try:
+        return subcommand(context, arguments)
+    except (CommandError, RecordingError) as error:
+        if context.options.json:
+            details = error.details if isinstance(error, CommandError) else {}
+            print(json_text({"error": str(error)} | details))
+        else:
+            print(printable(str(error)))
+        return NOTHING_FOUND

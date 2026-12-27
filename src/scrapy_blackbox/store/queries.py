@@ -6,13 +6,15 @@ import sqlite3
 from collections.abc import Iterator
 from typing import Any
 
+from scrapy_blackbox.outcomes import Kind, State
+
 Row = dict[str, Any]
 
-# "?" is followed by "@" in ASCII, so these limits hold all URLs with a query.
-SAME_WITHOUT_QUERY = "url = :base OR (url > :base || '?' AND url < :base || '@')"
-
-# These continue the work of the request before them.
-CONTINUES = "kind IN ('retry', 'redirect')"
+# The characters after "#" and "?" in ASCII. A range of text can use the index.
+SAME_WITHOUT_FRAGMENT = "url = :url OR (url > :url || '#' AND url < :url || '$')"
+SAME_WITHOUT_QUERY = (
+    f"{SAME_WITHOUT_FRAGMENT} OR (url > :url || '?' AND url < :url || '@')"
+)
 
 
 class Recording:
@@ -21,17 +23,23 @@ class Recording:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
 
-    def find(self, url: str) -> list[Row]:
-        """Requests with this key, or else this URL, or else without its query."""
-        base = url.partition("#")[0].partition("?")[0]
-        for condition in ("key = :url", "url = :url", SAME_WITHOUT_QUERY):
-            rows = self._rows(
-                f"SELECT * FROM requests WHERE {condition} "
-                "ORDER BY coalesce(t_yielded, t_scheduled)",
-                url=url,
-                base=base,
-            )
-            if rows:
+    def find(self, spellings: list[str]) -> list[Row]:
+        """The requests that fit a URL best, the first one first.
+
+        ``spellings`` are several ways to write the same URL. A key comes first,
+        then the exact URL, then the URL without its fragment, and then also
+        without its query.
+        """
+        for condition in ("key = :url", "url = :url"):
+            for url in spellings:
+                if rows := self._find(condition, url):
+                    return rows
+        without_fragment = [url.partition("#")[0] for url in spellings]
+        for url in without_fragment:
+            if rows := self._find(SAME_WITHOUT_FRAGMENT, url):
+                return rows
+        for url in without_fragment:
+            if rows := self._find(SAME_WITHOUT_QUERY, url.partition("?")[0]):
                 return rows
         return []
 
@@ -47,11 +55,11 @@ class Recording:
         return request
 
     def attempts(self, request: Row) -> list[Row]:
-        """A request and the ones it continues, the first one first."""
+        """The requests that this one continues, the first one first, and itself."""
         attempts = [request]
-        while attempts[0]["kind"] in ("retry", "redirect"):
-            parent = self.request(attempts[0]["parent_id"])
-            if parent is None or parent in attempts:
+        while (parent := self.request(attempts[0]["parent_id"])) is not None:
+            following = self._following(parent) or {}
+            if following.get("id") != attempts[0]["id"] or parent in attempts:
                 break
             attempts.insert(0, parent)
         return attempts
@@ -75,9 +83,12 @@ class Recording:
 
     def earlier_with_same_fingerprint(self, request: Row) -> Row | None:
         """The request that made this one a duplicate."""
+        # A request that robots.txt blocked is dropped too, but the scheduler
+        # knew it. Those have an error.
         sql = """
             SELECT * FROM requests
-            WHERE fingerprint = :fingerprint AND id != :id AND state != 'dropped'
+            WHERE fingerprint = :fingerprint AND id != :id
+                AND (state != 'dropped' OR error_type IS NOT NULL)
                 AND t_scheduled <= :t_scheduled
             ORDER BY t_scheduled
         """
@@ -89,14 +100,27 @@ class Recording:
         row = self._row(sql, body_hash=page["body_hash"])
         return None if row is None else row["data"]
 
-    def _following(self, request: Row) -> Row | None:
-        condition = CONTINUES
-        if request["state"] == "yielded":
-            # Another spider middleware replaced it.
-            condition = "t_scheduled IS NOT NULL"
+    def _find(self, condition: str, url: str) -> list[Row]:
         sql = f"""
-            SELECT * FROM requests WHERE parent_id = :id AND {condition}
-            ORDER BY t_scheduled DESC, rowid DESC
+            SELECT * FROM requests WHERE {condition}
+            ORDER BY coalesce(t_yielded, t_scheduled)
+        """
+        return self._rows(sql, url=url)
+
+    def _following(self, request: Row) -> Row | None:
+        """The request that continues another one."""
+        kinds = [Kind.RETRY, Kind.REDIRECT]
+        if request["state"] == State.YIELDED:
+            # Another spider middleware replaced it.
+            kinds.append(Kind.CALLBACK)
+        elif request["state"] == State.DONE and self.page(request) is None:
+            # A downloader middleware sent another request instead, for example
+            # through a proxy service.
+            kinds.append(Kind.OTHER)
+        names = ", ".join(f"'{kind}'" for kind in kinds)
+        sql = f"""
+            SELECT * FROM requests WHERE parent_id = :id AND kind IN ({names})
+            ORDER BY coalesce(t_scheduled, t_reached, t_yielded) DESC
         """
         return self._row(sql, id=request["id"])
 

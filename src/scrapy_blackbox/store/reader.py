@@ -52,6 +52,7 @@ def open_recording(path: Path) -> Iterator[sqlite3.Connection]:
     except (
         sqlite3.Error,
         zlib.error,
+        AttributeError,
         LookupError,
         TypeError,
         ValueError,

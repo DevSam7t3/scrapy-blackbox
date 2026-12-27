@@ -55,6 +55,18 @@ def test_runs_prints_a_table(folder: Path, capsys: pytest.CaptureFixture[str]) -
     assert "0:01:05" in lines[1]
 
 
+def test_text_in_a_recording_cannot_control_the_terminal(
+    folder: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_run(folder / "shop/6.db", **FINISHED | {"finish_reason": "a\x1b]0;b\x07\nc"})
+
+    execute(folder, "runs", "shop")
+
+    output = capsys.readouterr().out
+    assert "\x1b" not in output
+    assert len(output.splitlines()) == 6
+
+
 def test_runs_prints_json(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
     execute(folder, "runs", "--json")
 

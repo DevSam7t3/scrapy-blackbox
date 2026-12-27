@@ -8,14 +8,9 @@ from typing import Any
 
 from scrapy.settings import SETTINGS_PRIORITIES, Settings
 
-from scrapy_blackbox.commands.common import (
-    FINE,
-    NOTHING_FOUND,
-    Context,
-    print_json,
-    size_text,
-)
+from scrapy_blackbox.commands.common import FINE, NOTHING_FOUND, Context
 from scrapy_blackbox.commands.runs import describe
+from scrapy_blackbox.commands.text import json_text, one_line, size_text
 from scrapy_blackbox.config import Config
 from scrapy_blackbox.store.runs import (
     Run,
@@ -42,7 +37,7 @@ def clean(context: Context, arguments: list[str]) -> int:
             result = _delete(run) if is_deleting else {"result": "can be deleted"}
             rows.append(describe(run, run.path in protected) | result)
     if context.options.json:
-        print_json(rows)
+        print(json_text(rows))
     else:
         _print_rows(rows)
         _print_summary(rows, spiders, is_deleting)
@@ -88,14 +83,15 @@ def _saved_runs_to_keep(run: Run) -> int | None:
 def _print_rows(rows: list[dict[str, Any]]) -> None:
     for row in rows:
         note = " (protected)" if row["protected"] else ""
-        print(f"{row['result']}{note}: {row['path']}  {size_text(row['size'])}")
+        size = size_text(row["size"])
+        print(one_line(f"{row['result']}{note}: {row['path']}  {size}"))
 
 
 def _print_summary(
     rows: list[dict[str, Any]], spiders: list[list[Run]], is_deleting: bool
 ) -> None:
     done = [row for row in rows if row["result"] != NOT_DELETED]
-    names = ", ".join(sorted({row["spider"] for row in done}))
+    names = one_line(", ".join(sorted({row["spider"] for row in done})))
     size = size_text(sum(row["size"] for row in done))
     if not rows:
         print("There is nothing to delete.")

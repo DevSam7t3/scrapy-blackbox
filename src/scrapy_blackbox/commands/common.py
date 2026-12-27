@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 from argparse import Namespace
 from dataclasses import dataclass
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +19,14 @@ NOTHING_FOUND = 2
 
 
 class CommandError(Exception):
-    """Ends a command with a message, because it found nothing to work with."""
+    """Ends a command with a message, because it found nothing to work with.
+
+    ``details`` are added to the JSON output.
+    """
+
+    def __init__(self, message: str, **details: Any) -> None:
+        super().__init__(message)
+        self.details = details
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,39 +54,12 @@ class Context:
         """The run that the user chose, or else the newest, and all older ones."""
         (runs,) = self.runs_by_spider(spider)
         readable = [run for run in runs if run.status is not Status.UNREADABLE]
-        wanted = self.options.run or ""
-        matching = [run for run in readable if run.id.startswith(wanted)]
+        wanted = self.options.run
+        matching = [run for run in readable if run.id.startswith(wanted or "")]
         if not matching:
-            raise CommandError(f"No readable run {wanted!r} of {spider}")
+            which = f" that starts with {wanted}" if wanted else ""
+            raise CommandError(f"{spider} has no readable run{which}")
+        if wanted and len(matching) > 1:
+            names = ", ".join(run.id for run in matching[:10])
+            raise CommandError(f"Several runs start with {wanted}: {names}")
         return readable[readable.index(matching[0]) :]
-
-
-def print_json(data: Any) -> None:
-    print(json.dumps(data, indent=2))
-
-
-def size_text(size: int) -> str:
-    if size < 1024:
-        return f"{size} B"
-    if size < 1024 * 1024:
-        return f"{size / 1024:.0f} KB"
-    return f"{size / 1024 / 1024:.1f} MB"
-
-
-def duration_text(seconds: float | None) -> str:
-    return "" if seconds is None else str(timedelta(seconds=round(seconds)))
-
-
-def printable(text: str) -> str:
-    """Remove characters that could control the terminal.
-
-    Recordings hold text from other people's websites.
-    """
-    return "".join(c if c.isprintable() or c in "\n\t" else "�" for c in text)
-
-
-def print_columns(rows: list[list[str]], indent: str = "") -> None:
-    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
-    for row in rows:
-        cells = (cell.ljust(width) for cell, width in zip(row, widths, strict=True))
-        print((indent + "  ".join(cells)).rstrip())

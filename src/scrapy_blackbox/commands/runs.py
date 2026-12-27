@@ -5,14 +5,8 @@ from __future__ import annotations
 from contextlib import suppress
 from typing import Any
 
-from scrapy_blackbox.commands.common import (
-    FINE,
-    Context,
-    duration_text,
-    print_columns,
-    print_json,
-    size_text,
-)
+from scrapy_blackbox.commands.common import FINE, Context
+from scrapy_blackbox.commands.text import columns, duration_text, json_text, size_text
 from scrapy_blackbox.store.reader import RecordingError
 from scrapy_blackbox.store.runs import Run, count_rows, protected_runs
 
@@ -40,9 +34,9 @@ def runs(context: Context, arguments: list[str]) -> int:
                 counts |= count_rows(run)
             rows.append(describe(run, run.path in protected) | counts)
     if context.options.json:
-        print_json(rows)
+        print(json_text(rows))
     else:
-        print_columns([HEADER, *map(_to_cells, rows)])
+        print(columns([HEADER, *map(_to_cells, rows)]))
     return FINE
 
 

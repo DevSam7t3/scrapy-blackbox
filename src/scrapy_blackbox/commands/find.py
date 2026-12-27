@@ -5,9 +5,14 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
-from scrapy_blackbox.commands.common import CommandError, Context, printable
+from scrapy import Request
+
+from scrapy_blackbox.codec import decode
+from scrapy_blackbox.commands.common import CommandError, Context
+from scrapy_blackbox.commands.text import one_line
 from scrapy_blackbox.explain import gaps
 from scrapy_blackbox.outcomes import State
 from scrapy_blackbox.redact import Redactor
@@ -18,87 +23,131 @@ from scrapy_blackbox.store.runs import Run
 # How many earlier runs are searched for a request.
 MAX_EARLIER_RUNS = 20
 
+# How many matching requests are listed.
+MAX_MATCHES = 20
 
-class NeverSeenError(CommandError):
-    """A run has no such request."""
+# The page of such a request was never downloaded for it.
+STOPPED_EARLY = (State.DROPPED, State.OFFSITE, State.YIELDED)
 
-    def __init__(self, url: str, run: Run, notes: list[str]) -> None:
-        super().__init__("\n".join([f"{url}\nNever seen in run {run.id}", *notes]))
-        self.url = url
-        self.run = run
-        self.notes = notes
+
+@dataclass(frozen=True, slots=True)
+class Found:
+    """The request, and where it was found."""
+
+    recording: Recording
+    run: Run
+    request: Row
+    earlier_runs: list[Run]
+    notes: list[str] = field(default_factory=list)
 
 
 @contextmanager
-def find_request(
-    context: Context, spider: str, url: str | None
-) -> Iterator[tuple[Recording, Run, Row, list[Run]]]:
-    """Open the chosen run, and find the last attempt of the chosen request.
+def find_request(context: Context, arguments: list[str]) -> Iterator[Found]:
+    """Open the chosen run, and find the request with the chosen URL or id.
 
-    Also gives the earlier runs.
+    Raises ``CommandError`` if there is not exactly one.
     """
+    spider, *urls = arguments
+    request_id = context.options.request
+    if bool(urls) == bool(request_id):
+        raise CommandError("Give either a URL, or a request with --request")
     run, *earlier_runs = context.runs_from_chosen(spider)
     with open_recording(run.path) as connection:
         recording = Recording(connection)
-        if context.options.request:
-            found = recording.request(context.options.request)
-            if found is None:
-                raise CommandError(
-                    f"No request {context.options.request} in run {run.id}"
-                )
-            request = recording.last_attempt(found)
-        elif url is None:
-            raise CommandError("Give a URL, or a request with --request")
-        else:
-            cleaned = _redactor(context, run).url(url)
-            requests = _distinct(recording, recording.find(cleaned))
-            if not requests:
-                notes = gaps(run) + _earlier_sightings(earlier_runs, cleaned)
-                raise NeverSeenError(cleaned, run, notes)
-            if len(requests) > 1:
-                raise CommandError(_list_of_matches(requests))
-            (request,) = requests
-        yield recording, run, request, earlier_runs
+        if request_id:
+            request = recording.request(request_id)
+            if request is None:
+                raise CommandError(f"No request {request_id} in run {run.id}")
+            yield Found(recording, run, request, earlier_runs)
+            return
+        spellings = _spellings(urls[0], _redactor(context, run))
+        rows = recording.find(spellings)
+        if not rows:
+            raise _never_seen(run, earlier_runs, spellings)
+        request, notes = _choose(recording, rows)
+        yield Found(recording, run, request, earlier_runs, notes)
+
+
+def _spellings(url: str, redactor: Redactor) -> list[str]:
+    """The ways in which a recording can hold this URL.
+
+    Browsers show a URL in another way than Scrapy sends it.
+    """
+    spellings = [url]
+    try:
+        sent = Request(url).url
+        parts = urlsplit(sent)
+        host = parts.netloc.lower()
+        spellings += [
+            sent,
+            parts._replace(netloc=host).geturl(),
+            parts._replace(netloc=host, path=parts.path or "/").geturl(),
+        ]
+        if parts.path == "/" and not parts.query:
+            spellings.append(parts._replace(netloc=host, path="").geturl())
+    except ValueError:
+        # It is not a complete URL, but it can still be a key.
+        pass
+    # Without repetitions, and in this order.
+    return list(dict.fromkeys(map(redactor.url, spellings)))
 
 
 def _redactor(context: Context, run: Run) -> Redactor:
     """Removes what the recorder removed, so that a URL can be found again."""
-    names = context.config.redact_params
-    with_own_names = json.loads(run.row["settings_json"] or "{}")
-    saved: Any = with_own_names.get("BLACKBOX_REDACT_PARAMS") or ()
-    saved = saved.split(",") if isinstance(saved, str) else saved
-    return Redactor(params=[*names, *map(str, saved)])
+    settings = json.loads(run.row["settings_json"] or "{}")
+    saved = decode(settings.get("BLACKBOX_REDACT_PARAMS")) or ()
+    names = saved.split(",") if isinstance(saved, str) else map(str, saved)
+    return Redactor(params=[*context.config.redact_params, *names])
 
 
-def _distinct(recording: Recording, rows: list[Row]) -> list[Row]:
-    """One row for each request, however many attempts it took.
-
-    Duplicates say nothing about the page if another request got through.
-    """
+def _choose(recording: Recording, rows: list[Row]) -> tuple[Row, list[str]]:
+    """The one request that tells what happened, and a note about the others."""
     last = {row["id"]: row for row in map(recording.last_attempt, rows)}
-    downloaded = [row for row in last.values() if row["state"] != State.DROPPED]
-    return downloaded or list(last.values())[:1]
+    requests = list(last.values())
+    downloaded = [row for row in requests if row["state"] not in STOPPED_EARLY]
+    if len(downloaded) > 1:
+        raise _several_matches(downloaded)
+    chosen = downloaded[0] if downloaded else requests[0]
+    others = len(requests) - 1
+    if not others:
+        return chosen, []
+    if downloaded:
+        note = "were not downloaded, because of this one or other rules"
+    else:
+        note = "were not downloaded either"
+    return chosen, [f"{others} more requests for this page {note}."]
 
 
-def _list_of_matches(requests: list[Row]) -> str:
+def _several_matches(requests: list[Row]) -> CommandError:
+    names = ("id", "state", "http_status", "url")
+    matches = [{name: row[name] for name in names} for row in requests]
     lines = [f"{len(requests)} requests match. Choose one with --request:"]
-    for row in requests:
-        status = row["http_status"] or "-"
-        lines.append(
-            printable(f"  {row['id']}  {row['state']}  {status}  {row['url']}")
-        )
-    return "\n".join(lines)
+    lines += [
+        one_line(f"{m['id']}  {m['state']}  {m['http_status'] or '-'}  {m['url']}")
+        for m in matches[:MAX_MATCHES]
+    ]
+    if len(matches) > MAX_MATCHES:
+        lines.append(f"... and {len(matches) - MAX_MATCHES} more")
+    return CommandError("\n".join(lines), matches=matches[:MAX_MATCHES])
 
 
-def _earlier_sightings(earlier_runs: list[Run], url: str) -> list[str]:
-    for run in earlier_runs[:MAX_EARLIER_RUNS]:
+def _never_seen(
+    run: Run, earlier_runs: list[Run], spellings: list[str]
+) -> CommandError:
+    notes = gaps(run)
+    for earlier in earlier_runs[:MAX_EARLIER_RUNS]:
         try:
-            with open_recording(run.path) as connection:
-                if Recording(connection).find(url):
-                    return [f"An earlier run has it: --run {run.id}"]
+            with open_recording(earlier.path) as connection:
+                if Recording(connection).find(spellings):
+                    notes.append(f"An earlier run has it: --run {earlier.id}")
+                    break
         except RecordingError:
             continue
-    return []
+    url = spellings[0]
+    lines = [one_line(url), f"Never seen in run {run.id}", *notes]
+    return CommandError(
+        "\n".join(lines), answer="never_seen", url=url, run=run.id, notes=notes
+    )
 
 
 def find_in_earlier_runs(earlier_runs: list[Run], request_id: str) -> Row | None:
