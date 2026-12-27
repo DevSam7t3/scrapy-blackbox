@@ -5,10 +5,12 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0a1] - not released yet
+
+The first alpha. Replay is not available yet.
+
 ### Added
 
-- Tests for the Scrapy behaviour the design depends on.
-- A thin first version of recording pages and replaying their callbacks offline.
 - `BLACKBOX_*` settings and `meta["blackbox"]` are checked.
 - Secrets in URLs, `meta` and callback arguments are removed before saving.
 - A recording holds every request with its parent, attempts and times, every page
@@ -22,4 +24,4 @@ and [Semantic Versioning](https://semver.org/).
 - A recording that becomes too large saves less and less, and failures the
   longest. Old runs are deleted when a new one starts, but the last run with good
   pages of each callback is kept.
-- `meta`, dates, decimals, tuples and item objects are saved and restored.
+- `meta`, dates, decimals, tuples and item objects are saved with their types.

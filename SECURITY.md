@@ -7,5 +7,6 @@ Only the latest release receives security fixes.
 
 ## Recordings
 
-A recording chooses which methods of your spider are called during replay, and
-with which arguments. Only replay recordings that you trust.
+Recordings can hold personal data and secrets. Do not attach one to an issue.
+
+Only open recordings that you trust.

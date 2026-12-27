@@ -4,19 +4,28 @@ build-backend = "hatchling.build"
 
 [project]
 name = "scrapy-blackbox"
-version = "0.1.0.dev0"
-description = "A flight recorder for Scrapy spiders: record a crawl, then replay your callbacks offline."
+version = "0.1.0a1"
+description = "A flight recorder for Scrapy spiders: record a crawl, and find out why an item is missing."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["itemadapter", "scrapy>=2.20"]
-keywords = ["scrapy", "scraping", "debugging", "replay"]
+keywords = ["crawling", "debugging", "scraping", "scrapy"]
 classifiers = [
-    "Development Status :: 1 - Planning",
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
     "Framework :: Scrapy",
     "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Software Development :: Debuggers",
     "Typing :: Typed",
 ]
 
@@ -27,6 +36,9 @@ blackbox = "scrapy_blackbox.commands:BlackboxCommand"
 Source = "https://github.com/DevSam7t3/scrapy-blackbox"
 Issues = "https://github.com/DevSam7t3/scrapy-blackbox/issues"
 Changelog = "https://github.com/DevSam7t3/scrapy-blackbox/blob/main/CHANGELOG.md"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/CHANGELOG.md", "/CONTRIBUTING.md"]
 
 [dependency-groups]
 dev = [
