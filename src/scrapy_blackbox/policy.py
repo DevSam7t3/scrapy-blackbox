@@ -15,6 +15,7 @@ from scrapy_blackbox.config import (
     clean_names,
     clean_names_to_hide,
 )
+from scrapy_blackbox.outcomes import BodyState
 
 logger = logging.getLogger(__name__)
 
@@ -73,17 +74,19 @@ class Policy:
         required = self._config.required_fields
         return frozenset(required.get(item_class, ()) + required.get(ANY_CLASS, ()))
 
-    def body_problem(self, content_type: str, size: int, is_text: bool) -> str | None:
+    def body_problem(
+        self, content_type: str, size: int, is_text: bool
+    ) -> BodyState | None:
         """Why a body may never be saved, whatever the metadata asks for."""
         if size > self._config.max_body_kb * 1024:
-            return "too_large"
+            return BodyState.TOO_LARGE
         mime_type = content_type.partition(";")[0].strip().lower()
         if not mime_type:
-            return None if is_text else "wrong_type"
+            return None if is_text else BodyState.WRONG_TYPE
         allowed = self._config.content_types
         if any(fnmatchcase(mime_type, pattern.lower()) for pattern in allowed):
             return None
-        return "wrong_type"
+        return BodyState.WRONG_TYPE
 
     def _read_options(self, options: dict[Any, Any]) -> dict[str, Any]:
         """Keep the valid options, and warn about the others."""

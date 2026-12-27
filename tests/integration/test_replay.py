@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -23,11 +23,10 @@ from scrapy.linkextractors import LinkExtractor
 from scrapy.spiders import CrawlSpider, Rule
 
 from scrapy_blackbox.compare import Outcome
-from scrapy_blackbox.pages import RecordedPage
-from scrapy_blackbox.store import PageWriter
 from tests.crawling import SiteSpider
 from tests.integration.conftest import Record, Replay, recorder_settings, recordings
 from tests.integration.spiders import BrokenProductSpider, ProductSpider
+from tests.recordings import PAGE, write_pages
 
 
 @dataclass
@@ -412,18 +411,64 @@ def test_replay_does_not_change_the_recorded_arguments(
     assert result.page.cb_kwargs == {"tags": []}
 
 
-def test_an_output_that_is_not_an_item_gives_the_reason(
+def test_an_output_that_is_not_an_item_is_never_called_the_same(
     record: Record, replay_offline: Replay
 ) -> None:
     class NumberSpider(SiteSpider):
         def parse(self, response: Response) -> Iterable[Any]:
             yield 42
 
-    (result,) = replay_offline(NumberSpider, record(ProductSpider))
+    (result,) = replay_offline(NumberSpider, record(NumberSpider))
+
+    assert result.outcome is Outcome.UNCERTAIN
+
+
+def test_a_callback_that_failed_before_can_be_fixed(
+    record: Record, replay_offline: Replay
+) -> None:
+    class FailingSpider(ProductSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield from super().parse(response)
+            raise ValueError("bad price")
+
+    path = record(FailingSpider)
+    (still_failing,) = replay_offline(FailingSpider, path)
+    (repaired,) = replay_offline(ProductSpider, path)
+
+    assert still_failing.outcome is Outcome.SAME
+    assert repaired.outcome is Outcome.FIXED
+
+
+def test_a_nested_function_as_callback_gives_the_reason(
+    record: Record, replay_offline: Replay
+) -> None:
+    class NestedSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            def nested(response: Response) -> Iterator[Any]:
+                yield {}
+
+            yield Request(self.site.url("/product"), callback=nested)
+
+    (result,) = replay_offline(NestedSpider, record(NestedSpider))
 
     assert result.outcome is Outcome.CANNOT_REPLAY
-    assert result.error
-    assert "an item cannot be saved" in result.error
+    assert result.error == "the callback is not a method of the spider"
+
+
+def test_response_headers_are_restored_without_secrets(
+    record: Record, replay_offline: Replay
+) -> None:
+    class HeaderSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {
+                name: (response.headers.get(name) or b"").decode()
+                for name in ("Content-Length", "Set-Cookie")
+            }
+
+    (result,) = replay_offline(HeaderSpider, record(HeaderSpider))
+
+    assert result.items[0]["Content-Length"] != ""
+    assert result.items[0]["Set-Cookie"] == "[redacted]"
 
 
 def test_items_that_change_after_they_are_yielded_are_the_same(
@@ -543,24 +588,11 @@ print(result.outcome, result.error)
 def test_nothing_is_downloaded_without_a_reactor(tmp_path: Path, scheme: str) -> None:
     """Scrapy adds its own download handlers back in this mode."""
     path = tmp_path / "run.db"
-    writer = PageWriter(path)
-    writer.add(
-        RecordedPage(
-            # Nothing listens on this port, so a download could only fail.
-            url=f"{scheme}://127.0.0.1:1/file",
-            status=200,
-            response_class="Response",
-            content_type="",
-            encoding=None,
-            body=b"1234",
-            callback="parse",
-            cb_kwargs={},
-            items=[{"size": 4}],
-            meta={},
-            losses=[],
-        )
-    )
-    writer.close()
+    # Nothing listens on this port, so a download could only fail.
+    url = f"{scheme}://127.0.0.1:1/file"
+    page = replace(PAGE, url=url, response_class="Response", encoding=None)
+    page = replace(page, body=b"1234", callback="parse", cb_kwargs={}, losses=[])
+    write_pages(path, [replace(page, items=[{"size": 4}])])
     # A file, because Scrapy reads the source code of callbacks.
     script = tmp_path / "replay_without_reactor.py"
     script.write_text(REPLAY_WITHOUT_REACTOR)

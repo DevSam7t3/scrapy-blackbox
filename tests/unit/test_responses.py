@@ -7,8 +7,8 @@ from scrapy.http import HtmlResponse, JsonResponse, Response, XmlResponse
 from scrapy_blackbox.pages import RecordedPage
 from scrapy_blackbox.responses import (
     build_response,
-    content_type,
     encoding,
+    headers_to_text,
     response_class_name,
 )
 
@@ -37,7 +37,7 @@ def test_a_rebuilt_response_matches_the_original(
         url=response.url,
         status=response.status,
         response_class=response_class_name(response),
-        content_type=content_type(response),
+        headers=headers_to_text(response.headers),
         encoding=encoding(response),
         body=response.body,
         callback="parse",
@@ -55,5 +55,5 @@ def test_a_rebuilt_response_matches_the_original(
         response.status,
         response.body,
     )
-    assert content_type(rebuilt) == content_type(response)
+    assert rebuilt.headers == response.headers
     assert encoding(rebuilt) == encoding(response)

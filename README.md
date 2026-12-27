@@ -43,9 +43,9 @@ Only URLs are cleaned inside items, so an item field named `token` is saved. Pag
 bodies are saved as they are, and so is a secret inside other text, such as
 `{"token": "..."}` in a string.
 
-Cookies, request headers and request bodies are not saved, and `Content-Type` is
-the only response header that is. A callback that reads anything else can give
-another result in a replay.
+Request bodies are not saved. Headers are, except for `Cookie`, `Set-Cookie`,
+`Authorization` and similar ones. A callback that reads anything that was not
+saved can give another result in a replay.
 
 Replay runs methods of your spider that the recording names, so only replay
 recordings that you trust.
