@@ -145,6 +145,27 @@ def test_a_run_that_is_still_open_is_never_deleted(
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_run_that_is_gone_already_is_no_error(tmp_path: Path) -> None:
+    write_run(tmp_path / "1.db", finished_at="2026-12-27")
+    (found,) = list_runs(tmp_path)
+
+    delete_run(found)
+    delete_run(found)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_new_run_is_visible_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(writer_module, "SECONDS_PER_COMMIT", 60)
+    writer = RunWriter(tmp_path / "1.db", 10**6)
+    writer.write("run", {"run_id": "1"})
+
+    wait_until(lambda: list_runs(tmp_path)[0].status is Status.RUNNING)
+    writer.close()
+
+
 def test_a_recording_that_disappears_is_noticed(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -124,6 +124,21 @@ def test_clean_uses_the_number_of_runs_that_the_spider_keeps(folder: Path) -> No
     assert files(folder) == ["news/1", "shop/1", "shop/4", "shop/5"]
 
 
+@pytest.mark.parametrize(
+    "settings_json",
+    ["{bad", "[1]", '{"BLACKBOX_KEEP_RUNS": 0}', '{"BLACKBOX_KEEP_RUNS": 1}'],
+)
+def test_clean_never_keeps_fewer_runs_than_the_project_asks_for(
+    folder: Path, settings_json: str
+) -> None:
+    write_run(folder / "shop/5.db", settings_json=settings_json, **FINISHED)
+    before = files(folder)
+
+    execute(folder, "clean", "shop", "--yes", BLACKBOX_KEEP_RUNS=100)
+
+    assert files(folder) == before
+
+
 def test_clean_reports_what_it_cannot_delete(
     folder: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

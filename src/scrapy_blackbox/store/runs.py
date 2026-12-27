@@ -141,20 +141,26 @@ def runs_to_delete(runs: list[Run], keep: int) -> list[Run]:
 
 
 def delete_run(run: Run) -> None:
-    """Delete the files of a run.
+    """Delete the files of a run. It is no error if they are gone already.
 
-    Raises ``RunInUseError`` if a program still has it open, whatever its status
-    says. A computer that slept for days makes an active run look like a crashed
-    one.
+    Raises ``RunInUseError`` if the run is still being recorded, whatever its
+    status says. A computer that slept for days makes an active run look like a
+    crashed one.
     """
-    with closing(
-        sqlite3.connect(f"{run.path.absolute().as_uri()}?mode=rw", uri=True, timeout=0)
-    ) as connection:
-        try:
-            # Only possible if no other connection is open.
+    if not run.path.exists():
+        return
+    uri = f"{run.path.absolute().as_uri()}?mode=rw"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as connection:
+            # Fails if another connection uses the journal of an active run.
             connection.execute("PRAGMA journal_mode = DELETE")
-        except sqlite3.OperationalError as error:
+    except sqlite3.OperationalError as error:
+        if not run.path.exists():
+            # Another process deleted it at the same time.
+            return
+        if "locked" in str(error):
             raise RunInUseError(f"{run.path} is in use") from error
+        raise
     for suffix in ("", "-wal", "-shm"):
         run.path.with_name(run.path.name + suffix).unlink(missing_ok=True)
 

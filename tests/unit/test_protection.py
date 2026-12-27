@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import random
+from pathlib import Path
+
 import pytest
 
 from scrapy_blackbox.store.protection import (
@@ -10,6 +13,7 @@ from scrapy_blackbox.store.protection import (
     FillCounts,
     last_good_examples,
 )
+from scrapy_blackbox.store.runs import Run, Status, runs_to_delete
 
 BROKEN = [{"price": 0.0}] * 12
 
@@ -49,7 +53,61 @@ def test_a_silently_broken_run_does_not_take_over() -> None:
 
 @pytest.mark.parametrize("rate", [0.94, 0.85, 0.81])
 def test_a_loss_in_small_steps_is_noticed(rate: float) -> None:
-    assert protected({"price": 1}, {"price": rate}, *BROKEN) == [2, 14]
+    # The first run shows how well the field was filled.
+    assert protected({"price": 1}, {"price": rate}, *BROKEN) == [1, 2, 14]
+
+
+def files_after(rates: list[float], keep: int) -> list[int]:
+    """The runs that are left if old ones are deleted before each new run."""
+    left: list[Run] = []
+    for number, rate in enumerate(rates, start=1):
+        for old in runs_to_delete(left, keep):
+            left.remove(old)
+        _, counts = run({"price": rate})
+        new = Run(
+            path=Path(f"{number}.db"),
+            status=Status.FINISHED,
+            size=0,
+            good_callbacks=frozenset({"parse"}),
+            fill_counts={("parse", "Item"): counts},
+        )
+        left.insert(0, new)
+    return sorted(int(run.id) for run in left)
+
+
+@pytest.mark.parametrize(
+    ("rates", "keep", "expected"),
+    [
+        ([1, 0.85, *[0.0] * 13], 10, [1, 2, *range(5, 16)]),
+        ([1, 0.94, *[0.0] * 4], 2, [1, 2, 4, 5, 6]),
+        ([1, 1, *[0.0] * 4], 2, [2, 4, 5, 6]),
+        ([1, 0.9, 1, *[0.0] * 4], 1, [3, 6, 7]),
+        ([1, 0, 0, 1, 0, 0], 1, [4, 5, 6]),
+    ],
+)
+def test_examples_survive_when_other_runs_are_deleted(
+    rates: list[float], keep: int, expected: list[int]
+) -> None:
+    assert files_after(rates, keep) == expected
+
+
+def test_the_last_healthy_run_survives_any_history() -> None:
+    chance = random.Random(5)
+    for _ in range(300):
+        choices = [1, 0.97, 0.9, 0.85, 0.5, 0]
+        rates = [1.0, *chance.choices(choices, k=40)]
+        last_healthy = max(n for n, rate in enumerate(rates, 1) if rate > 0.8)
+
+        files = files_after(rates, keep=2)
+
+        assert last_healthy in files, rates
+        assert len(files) <= 9, rates
+
+
+def test_a_drop_of_exactly_the_limit_is_suspicious() -> None:
+    five_items = [run({"price": rate}, items=5) for rate in (1, 0.8)]
+
+    assert protected(*five_items) == [1, 2]
 
 
 def test_a_repaired_site_ends_the_interruption() -> None:
@@ -114,4 +172,13 @@ def test_each_callback_has_its_own_examples() -> None:
 def test_items_that_always_change_do_not_fill_the_disk() -> None:
     runs = [run({"price": 1}, item_class=f"Item{number}") for number in range(50)]
 
-    assert len(protected(*runs)) == MAX_PERIODS
+    # The first example, and the newest ones.
+    assert protected(*runs) == [1, *range(52 - MAX_PERIODS, 51)]
+
+
+def test_a_run_joins_the_oldest_period_that_it_fits() -> None:
+    both = run({"price": 1, "name": 1})
+    only_name, only_price = run({"name": 1}), run({"price": 1})
+
+    # The last run fits all three periods, so it replaces their examples.
+    assert protected(both, only_name, only_price, both) == [4]

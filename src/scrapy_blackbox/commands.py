@@ -29,6 +29,8 @@ from scrapy_blackbox.store.runs import (
     runs_to_delete,
 )
 
+KEEP_RUNS = "BLACKBOX_KEEP_RUNS"
+
 NOTHING_FOUND = 2
 COULD_NOT_DELETE = 2
 
@@ -101,7 +103,7 @@ class BlackboxCommand(ScrapyCommand):
             if opts.all:
                 chosen = [run for run in runs if run.can_be_deleted]
             else:
-                chosen = runs_to_delete(runs, self._runs_to_keep(runs[0], config))
+                chosen = runs_to_delete(runs, self._runs_to_keep(runs, config))
             for run in chosen:
                 row = _describe(run, run.path in protected, with_counts=False)
                 row |= self._delete(run) if opts.yes else {"result": "can be deleted"}
@@ -123,15 +125,27 @@ class BlackboxCommand(ScrapyCommand):
             return {"result": "NOT deleted", "error": str(error)}
         return {"result": "deleted"}
 
-    def _runs_to_keep(self, newest: Run, config: Config) -> int:
-        """The number that the spider used, because it can have its own setting."""
+    def _runs_to_keep(self, runs: list[Run], config: Config) -> int:
+        """The larger of the project's number and the one that the spider used.
+
+        A spider can have its own setting, which only its recordings show.
+        """
         assert self.settings is not None
-        name = "BLACKBOX_KEEP_RUNS"
-        is_on_command_line = self.settings.getpriority(name) == COMMAND_LINE_PRIORITY
-        saved = json.loads(newest.row.get("settings_json") or "{}").get(name)
-        if is_on_command_line or saved is None:
+        priority = self.settings.getpriority(KEEP_RUNS)
+        if priority == COMMAND_LINE_PRIORITY:
             return config.keep_runs
-        return Config.from_settings(Settings({name: saved})).keep_runs
+        saved = (_saved_runs_to_keep(run) for run in runs)
+        newest = next((number for number in saved if number is not None), 0)
+        return max(config.keep_runs, newest)
+
+
+def _saved_runs_to_keep(run: Run) -> int | None:
+    """The setting in a recording, or None if it has no valid one."""
+    try:
+        saved = json.loads(run.row["settings_json"])[KEEP_RUNS]
+        return Config.from_settings(Settings({KEEP_RUNS: saved})).keep_runs
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _spider_folders(folder: Path, spider: str | None) -> list[Path]:

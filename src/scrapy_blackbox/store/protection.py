@@ -8,7 +8,8 @@ price of every product silently becomes empty, the pages still look good. The
 share of items in which each field is filled shows it. So the runs of a callback
 are divided into periods. A period ends when a field is suddenly empty in many
 items. The last run of each period is protected: the one before the site changed,
-and the newest one, in case the change was intended.
+and the newest one, in case the change was intended. So is a run that shows how
+well a field was filled, if a later run is a little worse.
 """
 
 from __future__ import annotations
@@ -55,9 +56,10 @@ class _Period:
     """Runs of a callback without a sudden loss between them."""
 
     def __init__(self) -> None:
-        # The best fill rate of each field so far. Comparing with the previous
-        # run instead would accept a loss that happens in small steps.
-        self._best_rates: dict[tuple[ItemKind, str], float] = {}
+        # The best fill rate of each field so far, and the newest run that had it.
+        # Comparing with the previous run instead would accept a loss that happens
+        # in small steps.
+        self._best: dict[tuple[ItemKind, str], tuple[float, Hashable]] = {}
         self._most_items = 0
         self.runs: set[Hashable] = set()
         self._proven_run: Hashable = None
@@ -65,22 +67,42 @@ class _Period:
     def accepts(self, counts: dict[ItemKind, FillCounts]) -> bool:
         return not any(
             best >= NORMAL_FILL_RATE
-            and best - counts.get(kind, FillCounts()).rate(name) >= SUSPICIOUS_DROP
-            for (kind, name), best in self._best_rates.items()
+            and _is_suspicious(best, counts.get(kind, FillCounts()).rate(name))
+            for (kind, name), (best, _) in self._best.items()
         )
 
     def add(self, run: Hashable, counts: dict[ItemKind, FillCounts]) -> None:
         """Make a run the last one of this period."""
         for kind, count in counts.items():
             for name in count.filled:
-                best = self._best_rates.get((kind, name), 0.0)
-                self._best_rates[kind, name] = max(best, count.rate(name))
+                rate = count.rate(name)
+                best, _ = self._best.get((kind, name), (0.0, None))
+                if rate >= best:
+                    self._best[kind, name] = (rate, run)
         items = sum(count.items for count in counts.values())
         if items >= min(ENOUGH_ITEMS, self._most_items):
             self._proven_run = run
         self._most_items = max(self._most_items, items)
         # A small run does not replace a large one, but it is kept as well.
-        self.runs = {self._proven_run, run}
+        self.runs = {self._proven_run, run} | self._witnesses(counts)
+
+    def _witnesses(self, counts: dict[ItemKind, FillCounts]) -> set[Hashable]:
+        """The runs that show how well a field was filled before it got worse.
+
+        Everything here is calculated from the runs that still exist. Without such
+        a run, the lower rate would soon be all that is known.
+        """
+        return {
+            run
+            for (kind, name), (best, run) in self._best.items()
+            if best >= NORMAL_FILL_RATE
+            and counts.get(kind, FillCounts()).rate(name) < NORMAL_FILL_RATE
+        }
+
+
+def _is_suspicious(before: float, now: float) -> bool:
+    # Rounded, because 1.0 - 0.8 is a little less than 0.2 for a computer.
+    return round(before - now, 6) >= SUSPICIOUS_DROP
 
 
 def last_good_examples(oldest_first: list[Example]) -> set[Hashable]:
@@ -106,4 +128,5 @@ def _periods(oldest_first: list[Example], callback: str) -> list[_Period]:
         periods = [period for period in periods if period not in fitting]
         current.add(example.run, counts)
         periods.append(current)
-    return periods[-MAX_PERIODS:]
+    # The oldest one is from before all the changes.
+    return periods[:1] + periods[1:][1 - MAX_PERIODS :]

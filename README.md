@@ -76,7 +76,8 @@ scrapy blackbox clean [spider] --yes  # delete it
 ```
 
 `clean --all --yes` also deletes protected runs, of every spider if you name
-none. A run that is still open in any program is never deleted. If a spider sets `BLACKBOX_DIR` in its `custom_settings`, tell the commands
+none. A run that is still being
+recorded is never deleted. If a spider sets `BLACKBOX_DIR` in its `custom_settings`, tell the commands
 with `--dir`.
 
 ## Limits
