@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from scrapy_blackbox.commands import watch
 from scrapy_blackbox.commands.watch import changes, python_files, summary
 from tests.conftest import Crawl
 from tests.integration import parsing
@@ -69,6 +70,25 @@ def test_only_files_of_the_project_are_watched(tmp_path: Path) -> None:
         path.touch()
 
     assert list(python_files(tmp_path)) == [str(tmp_path / "shop/spiders/a.py")]
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_a_signal_is_not_lost_while_python_deletes_an_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    received: list[int] = []
+    monkeypatch.setattr(watch, "_received", received)
+
+    class Interrupted:
+        def __del__(self) -> None:
+            watch._stop_now(signal.SIGINT)
+
+    # Python ignores the exception here.
+    Interrupted()
+    assert received == [signal.SIGINT]
+
+    with pytest.raises(KeyboardInterrupt):
+        watch._pause()
 
 
 class Watching:

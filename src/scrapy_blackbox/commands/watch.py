@@ -52,10 +52,7 @@ Snapshot = dict[str, tuple[int, int]]
 def watch() -> int:
     """Run until the user stops it."""
     watcher = _Watcher(_project_folder())
-    # A closed terminal, or "kill". The replay must end as well.
-    for name in ("SIGTERM", "SIGHUP"):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), lambda *_: sys.exit(1))
+    _listen_for_signals()
     print("Watching the Python files of the project. Stop with Ctrl-C.\n", flush=True)
     try:
         while True:
@@ -64,6 +61,33 @@ def watch() -> int:
     except KeyboardInterrupt:
         print("\nStopped.")
         return FINE
+
+
+# The signal that asked this process to stop, if there was one.
+_received: list[int] = []
+
+
+def _listen_for_signals() -> None:
+    """Stop on Ctrl-C, a closed terminal or "kill", and end the replay as well."""
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        # A shell ignores Ctrl-C for commands in the background.
+        if number is not None and signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, _stop_now)
+
+
+def _stop_now(number: int, _: object = None) -> None:
+    _received.append(number)
+    if number == signal.SIGINT:
+        raise KeyboardInterrupt
+    sys.exit(1)
+
+
+def _pause() -> None:
+    if _received:
+        # Python drops an exception that is raised while it deletes an object.
+        _stop_now(_received[0])
+    time.sleep(SECONDS_BETWEEN_CHECKS)
 
 
 def _project_folder() -> Path:
@@ -140,7 +164,7 @@ class _Watcher:
     ) -> bool:
         """Return whether a file changed before the process ended."""
         while process.poll() is None:
-            time.sleep(SECONDS_BETWEEN_CHECKS)
+            _pause()
             if may_restart and self._changed_files():
                 self._wait_until_quiet()
                 return True
@@ -148,7 +172,7 @@ class _Watcher:
 
     def wait_for_change(self) -> None:
         while not self._changed_files():
-            time.sleep(SECONDS_BETWEEN_CHECKS)
+            _pause()
         self._wait_until_quiet()
 
     def _changed_files(self) -> set[str]:
@@ -163,7 +187,7 @@ class _Watcher:
         """An editor or a tool can save several files one after another."""
         before = self._snapshot()
         while True:
-            time.sleep(SECONDS_BETWEEN_CHECKS)
+            _pause()
             now = self._snapshot()
             if now == before:
                 return
