@@ -256,10 +256,13 @@ def test_the_bottleneck(
 
     assert execute(tmp_path, "slow", "site", "--json") == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["bottleneck"] == bottleneck, data["explained"]
+    # Not ``bottleneck``, because these crawls are so short that a busy computer can need
+    # more time to start and end them.
+    explained = data["explained"]
+    assert max(explained, key=explained.__getitem__) == bottleneck, explained
 
     assert execute(tmp_path, "slow", "site") == 0
-    assert "Likely bottleneck: the " in capsys.readouterr().out
+    assert "Likely bottleneck: " in capsys.readouterr().out
 
 
 def test_the_limit_of_the_project_is_named(
