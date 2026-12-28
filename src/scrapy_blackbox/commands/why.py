@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from dataclasses import fields, replace
 from functools import partial
 from typing import Any
@@ -24,10 +25,10 @@ from scrapy_blackbox.commands.text import (
 from scrapy_blackbox.explain import (
     Answer,
     Explanation,
-    callback_text,
     explain,
     output_text,
 )
+from scrapy_blackbox.inputs import callback_text
 from scrapy_blackbox.outcomes import BodyState, ItemOutcome
 from scrapy_blackbox.store.queries import Row
 
@@ -65,8 +66,33 @@ def why(context: Context, arguments: list[str]) -> int:
             text = json_text({"run": found.run.id} | _to_json(explanation))
         else:
             text = "\n\n".join(_paragraphs(explanation))
+            if _can_be_replayed(explanation.page):
+                command = _replay_command(context, arguments[0], explanation)
+                text += f"\nReplay: {command}"
     print(text)
     return FINE if explanation.answer is Answer.WORKED else FAILURE_FOUND
+
+
+def _can_be_replayed(page: Row | None) -> bool:
+    return (
+        page is not None
+        and page["body_state"] == BodyState.SAVED
+        and page["input_callback"] is not None
+        and page["replay_problem"] is None
+    )
+
+
+def _replay_command(context: Context, spider: str, explanation: Explanation) -> str:
+    """The command that runs the current code on this page."""
+    options = context.options
+    words = ["scrapy", "blackbox", "replay", spider]
+    if options.request:
+        words += ["--request", explanation.request["id"]]
+    else:
+        words += ["--url", explanation.request["url"]]
+    for name, value in (("--run", options.run), ("--dir", options.dir)):
+        words += [name, value] if value else []
+    return one_line(shlex.join(words))
 
 
 def _to_json(explanation: Explanation) -> dict[str, Any]:

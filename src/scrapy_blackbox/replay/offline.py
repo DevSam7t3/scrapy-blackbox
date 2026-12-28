@@ -22,11 +22,21 @@ from scrapy.utils.misc import load_object
 
 from scrapy_blackbox.codec import Encoder, JsonObject, decode_fields
 from scrapy_blackbox.error_text import error_message
-from scrapy_blackbox.inputs import BODY_LOSSES, DEFAULT_CALLBACK, loss_of_argument
+from scrapy_blackbox.inputs import (
+    BODY_LOSSES,
+    DEFAULT_CALLBACK,
+    loss_of_argument,
+    name_of_callback,
+)
 from scrapy_blackbox.ordering import order_after_all, order_before_all
-from scrapy_blackbox.pages import RecordedPage
+from scrapy_blackbox.pages import RecordedPage, describe_request
 from scrapy_blackbox.redact import REDACTED
-from scrapy_blackbox.replay.compare import Comparison, Outcome, compare_items
+from scrapy_blackbox.replay.compare import (
+    Comparison,
+    Outcome,
+    compare_items,
+    compare_requests,
+)
 from scrapy_blackbox.replay.session import PageInReplay, Session, current_page
 from scrapy_blackbox.replay.watch import (
     watch_request_headers,
@@ -39,6 +49,13 @@ logger = logging.getLogger(__name__)
 
 # A spider can have this method to do what its start() does before the requests.
 SETUP_METHOD = "blackbox_replay_setup"
+
+# Whether the spider middlewares of the project take part.
+SPIDER_MIDDLEWARES_SETTING = "BLACKBOX_REPLAY_SPIDER_MIDDLEWARES"
+
+# lxml has its own class for text, which behaves like any other text. Every rule of
+# a CrawlSpider saves such a text in meta.
+HARMLESS_LOSS = "_ElementUnicodeResult saved as str"
 
 # Every scheme that Scrapy can download, also when it runs without a reactor.
 URL_SCHEMES = ("data", "file", "ftp", "ftps", "http", "https", "s3")
@@ -79,6 +96,9 @@ class OfflineAddon:
             "EXTENSIONS_BASE": {},
             "ITEM_PIPELINES": {},
             "JOBDIR": None,
+            # The installed reactor runs the replay, whatever a spider prefers.
+            "ASYNCIO_EVENT_LOOP": None,
+            "TWISTED_REACTOR": default_settings.TWISTED_REACTOR,
             # It would hold page objects that were made from other pages.
             "SCRAPY_POET_CACHE": None,
         }
@@ -87,6 +107,9 @@ class OfflineAddon:
         settings.setdict(overrides, "cmdline")
 
         spider = "SPIDER_MIDDLEWARES"
+        if not settings.getbool(SPIDER_MIDDLEWARES_SETTING, True):
+            # Those of Scrapy are needed to run a callback at all.
+            settings.set(spider, {}, "cmdline")
         settings.set_in_component_priority_dict(
             spider, InjectRecordedPages, order_before_all(settings, spider)
         )
@@ -322,7 +345,9 @@ class CollectOutput:
         async for element in result:
             # Convert each item at once, as the recorder does, because the
             # callback may change it later.
-            if element is not None and not isinstance(element, Request):
+            if isinstance(element, Request):
+                output.requests.append(self._describe_request(element))
+            elif element is not None:
                 output.items.append(self._encoder.item(element))
                 output.classes.append(type(element).__name__)
 
@@ -378,17 +403,29 @@ class CollectOutput:
         text = error_message(exception, self._session.redactor)
         return _without_addresses(text) == _without_addresses(page.error_text)
 
+    def _describe_request(self, request: Request) -> str:
+        spider = self._crawler.spider
+        assert spider is not None
+        callback = name_of_callback(request, spider)
+        url = self._session.redactor.url(request.url)
+        return describe_request(request.method, url, callback)
+
     def _compare(self, page: PageInReplay, output: _Output) -> Comparison:
         recorded = self._encoder.clean(page.page.items)
         # Not every read is noticed, but its value can be.
         has_removed_value = _count_redacted(output.items) > _count_redacted(recorded)
         if has_removed_value and not page.doubts:
             page.add_doubt("an item has a value that was removed from the recording")
-        comparison = compare_items(recorded, output.items, self._session.ignored_fields)
+        comparison = compare_items(recorded, output.items, self._session.fields)
         has_other_classes = page.page.item_classes not in ([], output.classes)
+        if self._session.fields.only is not None:
+            return comparison
         if has_other_classes and comparison.outcome is Outcome.SAME:
-            return Comparison(Outcome.CHANGED)
-        return comparison
+            comparison = replace(comparison, outcome=Outcome.CHANGED)
+        if page.page.n_requests is None:
+            return comparison
+        followed, n_followed = page.page.requests, page.page.n_requests
+        return compare_requests(comparison, followed, n_followed, output.requests)
 
 
 @dataclass(slots=True)
@@ -397,6 +434,7 @@ class _Output:
 
     items: list[JsonObject] = field(default_factory=list)
     classes: list[str] = field(default_factory=list)
+    requests: list[str] = field(default_factory=list)
 
 
 def _count_redacted(items: list[JsonObject]) -> int:
@@ -419,7 +457,9 @@ def _losses_left(page: RecordedPage, response: Response) -> list[str]:
     return [
         loss
         for loss in page.losses
-        if loss not in BODY_LOSSES and not loss.startswith(made_again)
+        if loss not in BODY_LOSSES
+        and not loss.startswith(made_again)
+        and not loss.endswith(HARMLESS_LOSS)
     ]
 
 

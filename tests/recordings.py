@@ -25,6 +25,8 @@ PAGE = RecordedPage(
     error_type=None,
     replay_problem=None,
     losses=["meta['token']: redacted"],
+    request_id="1",
+    shown_callback="parse_product",
 )
 
 

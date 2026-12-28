@@ -626,7 +626,7 @@ class FtpSpider(Spider):
         yield {"size": len(response.body)}
 
 settings = Settings({"TWISTED_REACTOR_ENABLED": False})
-(result,) = asyncio.run(replay(FtpSpider, Path(sys.argv[1]), settings))
+(result,) = asyncio.run(replay(FtpSpider, Path(sys.argv[1]), settings)).pages
 print(result.outcome, result.error)
 """
 

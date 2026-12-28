@@ -15,27 +15,13 @@ from scrapy.http import Response
 from scrapy_blackbox.codec import JsonObject
 from scrapy_blackbox.pages import InlineAnswer, RecordedPage
 from scrapy_blackbox.redact import Redactor, is_redacted
-from scrapy_blackbox.replay.compare import Comparison, Outcome
+from scrapy_blackbox.replay.compare import Comparison, FieldChoice, Outcome
+from scrapy_blackbox.replay.report import PageResult
+from scrapy_blackbox.replay.selectors import SelectorUse
 
 logger = logging.getLogger(__name__)
 
 SESSION_SETTING = "BLACKBOX_REPLAY_SESSION"
-
-
-@dataclass(frozen=True, slots=True)
-class PageResult:
-    """How the replay of one page compares with its recording."""
-
-    page: RecordedPage
-    comparison: Comparison
-    items: list[JsonObject]
-    error: str | None = None
-    # Why a difference may not be the fault of the spider's code.
-    doubts: list[str] = field(default_factory=list)
-
-    @property
-    def outcome(self) -> Outcome:
-        return self.comparison.outcome
 
 
 @dataclass(slots=True, eq=False)
@@ -51,6 +37,7 @@ class PageInReplay:
     # Why it cannot be replayed, even if its callback hides the error.
     problem: str | None = None
     doubts: list[str] = field(default_factory=list)
+    selectors: SelectorUse = field(default_factory=dict)
     result: PageResult | None = None
 
     def add_doubt(self, doubt: str) -> None:
@@ -90,6 +77,11 @@ current_page: ContextVar[PageInReplay | None] = ContextVar(
 )
 
 
+def selectors_of_current_page() -> SelectorUse | None:
+    page = current_page.get()
+    return page.selectors if page is not None and page.is_running else None
+
+
 class Session:
     """All pages of a replay."""
 
@@ -97,14 +89,15 @@ class Session:
         self,
         pages: Iterable[RecordedPage],
         redactor: Redactor,
-        ignored_fields: Iterable[str] = (),
+        fields: FieldChoice,
     ) -> None:
         self.pages = [PageInReplay(page, list(page.answers)) for page in pages]
         self.redactor = redactor
-        self.ignored_fields = frozenset(ignored_fields)
+        self.fields = fields
         # Requests are recognised by id, because spiders can copy everything else.
         self._by_request: dict[int, PageInReplay] = {}
-        self._blocked: set[str] = set()
+        # Where the spider tried to connect to, without repetitions.
+        self.blocked: dict[str, None] = {}
 
     @classmethod
     def of(cls, crawler: Crawler) -> Self:
@@ -139,8 +132,8 @@ class Session:
             # Some threads do not know their page. Then it can be any of these.
             if page is current or (current is None and page.is_running):
                 page.add_doubt(f"it tried to connect to {target}")
-        if target not in self._blocked:
-            self._blocked.add(target)
+        if target not in self.blocked:
+            self.blocked[target] = None
             logger.warning("The replay blocked a connection to %s.", target)
 
     def cannot_replay(self, page: PageInReplay, reason: str) -> None:
@@ -170,6 +163,7 @@ class Session:
             # Requests in the text can hold the secrets of the current settings.
             None if error is None else self.redactor.text(error),
             [self.redactor.text(doubt) for doubt in page.doubts],
+            page.selectors,
         )
 
     def give_up(self, seconds: float) -> None:

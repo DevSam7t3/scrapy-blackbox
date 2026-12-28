@@ -17,7 +17,7 @@ from scrapy import Request
 from scrapy.http import HtmlResponse, Response
 from web_poet import HttpClient, HttpResponse, WebPage, field
 
-from scrapy_blackbox.replay import PageResult, replay
+from scrapy_blackbox.replay import PageResult, ReplayOptions, replay
 from scrapy_blackbox.replay.compare import Outcome
 from tests.conftest import Crawl
 from tests.crawling import CrawlThread, SiteSpider, offline
@@ -342,7 +342,9 @@ def test_the_spider_gets_the_arguments_of_the_recorded_run(
     path = record(ArgumentSpider)
 
     def run(**arguments: Any) -> PageResult:
-        (result,) = crawl_thread.run(replay(ArgumentSpider, path, None, arguments))
+        options = ReplayOptions(spider_args=arguments)
+        report = crawl_thread.run(replay(ArgumentSpider, path, None, options))
+        (result,) = report.pages
         return result
 
     saved, replaced = run(), run(category="lamps", api_key="none")

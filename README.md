@@ -6,15 +6,13 @@ page has changed.
 
 > **This is an alpha release.** Settings, commands and the file format can still
 > change, and a later version may not read recordings made by this one.
->
-> **Replay is not available yet.** Rerunning your callbacks offline on saved pages
-> is the next step.
 
 ## Why
 
 When a site changes its HTML, a spider often keeps running and quietly returns
 empty fields. By the time you notice, the page that broke it is gone.
-scrapy-blackbox keeps that page, and the chain of requests that led to it.
+scrapy-blackbox keeps that page, and the chain of requests that led to it. Then it
+runs your repaired code on the saved pages, without the network.
 
 ## Install
 
@@ -61,6 +59,34 @@ If pip tries to compile `cryptography` (this happens on Intel Macs), add
      price = (empty)
 
    Body: saved (142 KB)
+   Replay: scrapy blackbox replay shop --url https://shop.example/p/123
+   ```
+
+4. Repair the code, and run it on the saved pages:
+
+   ```sh
+   scrapy blackbox replay shop
+   ```
+
+   ```text
+   Replayed 312 pages of shop, run 20261227-091502-3f2a1c
+     same    270
+     fixed    41
+     broken    1
+
+   broken: 1 page, parse_product: "name" is empty now
+     https://shop.example/p/987
+       name: Relay -> (empty)
+
+   fixed: 41 pages, parse_product: "price" has a value now
+     https://shop.example/p/123
+     https://shop.example/p/124
+     https://shop.example/p/125
+     ... and 38 more
+       price: (empty) -> 9.50
+
+   Selectors that matched nothing on pages with a problem:
+     shop/spiders/shop.py:13  h1.title::text  1 of 312 pages of parse_product
    ```
 
 An empty field only counts as a failure if you say that it is required:
@@ -96,6 +122,7 @@ Request bodies are not saved, and request headers only if the download failed.
 scrapy blackbox why <spider> <url>          # what happened to this page?
 scrapy blackbox show <spider> <url>         # print the saved page
 scrapy blackbox show <spider> <url> --open  # open it in a browser
+scrapy blackbox replay <spider>             # run the current code on saved pages
 scrapy blackbox runs [spider]               # list the recordings
 scrapy blackbox clean [spider]              # show what can be deleted
 scrapy blackbox clean [spider] --yes        # delete it
@@ -112,9 +139,54 @@ stays in the temporary folder of your computer.
 `clean --all --yes` also deletes protected runs, of every spider if you name none.
 A run that is still being recorded is never deleted.
 
-`why`, `runs` and `clean` can print JSON with `--json`. The exit code is 0 if all
-is well, 1 if `why` found a problem, and 2 if there was nothing to work with. If a
+`why`, `replay`, `runs` and `clean` can print JSON with `--json`. The exit code is 0
+if all is well, 1 if `why` or `replay` found a problem, and 2 if there was nothing to
+work with. If a
 spider sets `BLACKBOX_DIR` in its `custom_settings`, tell the commands with `--dir`.
+
+## Replay
+
+A replay calls the callbacks of your current code with the saved pages, and compares
+their items and the requests that they follow with those of the crawl. `start()`, the
+pipelines and the downloads do not run. Your spider middlewares do.
+
+| Result | Meaning |
+|---|---|
+| `same` | No difference. The page can still fail as it did before |
+| `fixed` | A field or an item was missing, or there was an error, and now it is fine |
+| `broken` | A field, an item or a followed request is lost, or there is a new error |
+| `changed` | Another difference, such as another price |
+| `uncertain` | A difference, but the callback used something that is not in the recording |
+| `cannot replay` | The reason is shown, such as a page that was never downloaded |
+
+Choose pages with `--url`, `--request`, `--callback`, `--tag` or `--failed`, and at most
+some with `--limit`. `--field price` compares only that field, and fields in
+`BLACKBOX_IGNORE_FIELDS` never count. The spider gets the `-a` arguments of the crawl,
+which you can replace with `-a`.
+
+If your `start()` prepares something that callbacks need, give the spider a method that
+does the same. It can be `async`:
+
+```python
+def blackbox_replay_setup(self):
+    self.currency = "EUR"
+```
+
+What to know:
+
+- **Only replay recordings that you trust.** They choose which methods of the spider
+  are called, and with which arguments.
+- Connections made by Python code are blocked and listed. Libraries written in C, such
+  as curl and some database drivers, can still connect.
+- Your spider's own code runs, also `closed()`. It can check the setting
+  `BLACKBOX_REPLAY`.
+- State that callbacks build up, such as a set of seen products, can differ, because
+  only the saved pages are replayed.
+- If a script started the crawl, its spider arguments are not saved. Pass them with `-a`.
+- Selectors are found in calls of `css()` and `xpath()`. `re()` alone, `jmespath`, JSON
+  and the declarative fields of web-poet are not tracked.
+- Page objects of scrapy-poet work. An item that a page object builds with a second
+  download, before the callback starts, cannot be replayed.
 
 ## Settings
 
@@ -129,6 +201,7 @@ value that is not allowed stops the spider at the start.
 | `BLACKBOX_SAMPLE` | `0.01` | The share of good pages that `smart` keeps |
 | `BLACKBOX_FIRST_N` | `20` | The first good pages of each callback, which are always kept |
 | `BLACKBOX_REQUIRED_FIELDS` | `{}` | Fields that must not be empty, for each item class or `"*"` |
+| `BLACKBOX_IGNORE_FIELDS` | `[]` | Fields that a replay does not compare, such as a date |
 | `BLACKBOX_EMPTY_IS_FAILURE` | `True` | A callback that yields nothing counts as a failure |
 | `BLACKBOX_DIR` | `"blackbox"` | The folder for recordings, inside `.scrapy` unless it is absolute |
 | `BLACKBOX_KEEP_RUNS` | `10` | How many runs to keep for each spider, besides protected ones |
@@ -139,8 +212,6 @@ value that is not allowed stops the spider at the start.
 | `BLACKBOX_REDACT_HEADERS` | `[]` | More headers to hide |
 | `BLACKBOX_REDACT_PARAMS` | `[]` | More URL parameters to hide |
 | `BLACKBOX_REDACT_META` | `[]` | More keys of `meta` and `cb_kwargs` to hide |
-
-`BLACKBOX_IGNORE_FIELDS` is accepted, but has no effect until replay is available.
 
 The levels of `BLACKBOX_RECORD`:
 

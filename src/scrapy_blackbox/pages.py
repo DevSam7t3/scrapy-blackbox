@@ -68,3 +68,16 @@ class RecordedPage(SavedResponse):
     priority: int = 0
     # What its callback awaited, in the order of the requests.
     answers: list[InlineAnswer] = field(default_factory=list)
+    request_id: str | None = None
+    # The function that parsed the page, as the recording shows it.
+    shown_callback: str = ""
+    # Why the page counts as a failure.
+    reasons: list[str] = field(default_factory=list)
+    # How many requests the callback yielded, if that is known.
+    n_requests: int | None = None
+    # The requests themselves, if the recording has all of them.
+    requests: list[str] | None = None
+
+
+def describe_request(method: str, url: str, callback: str) -> str:
+    return f"{method} {url} for {callback}"

@@ -20,7 +20,8 @@ MEGABYTE = 1024 * 1024
 
 def test_pages_survive_a_round_trip_in_order(tmp_path: Path) -> None:
     path = tmp_path / "new-folder" / "run.db"
-    failed = replace(PAGE, error_type="ValueError", items=[], replay_problem="a lambda")
+    failed = replace(PAGE, error_type="ValueError", items=[], request_id="2")
+    failed = replace(failed, replay_problem="a lambda")
 
     write_pages(path, [PAGE, failed])
 

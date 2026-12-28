@@ -5,12 +5,19 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `scrapy blackbox replay` runs the current callbacks on the saved pages without the
+  network. It shows what is fixed, broken or changed, and which selectors matched
+  nothing.
+- A spider can prepare its state for a replay in `blackbox_replay_setup()`.
+- `why` shows the command that replays the page.
+
 ### Changed
 
 - Page objects that scrapy-poet passes to a callback are no longer saved with its
   arguments. They are made from the saved page.
-- Requests that a callback awaits are saved with their fingerprint. A replay, which
-  is not available yet, needs it.
+- Requests that a callback awaits are saved with their fingerprint.
 
 ### Fixed
 

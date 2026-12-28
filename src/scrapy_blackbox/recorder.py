@@ -25,7 +25,6 @@ from scrapy.exceptions import CloseSpider, IgnoreRequest, NotConfigured
 from scrapy.http import BodyFileResponse, Response, TextResponse
 from scrapy.http.request import NO_CALLBACK
 from scrapy.spidermiddlewares.httperror import HttpError
-from scrapy.spiders import CrawlSpider
 from scrapy.utils.asyncio import is_asyncio_available
 from twisted.internet.defer import Deferred
 from twisted.python.failure import Failure
@@ -40,7 +39,7 @@ from scrapy_blackbox.config import (
 )
 from scrapy_blackbox.error_text import MAX_ERROR_LENGTH, error_message, last_words
 from scrapy_blackbox.fields import FieldStats, is_empty_value
-from scrapy_blackbox.inputs import InputReader, callback_name
+from scrapy_blackbox.inputs import InputReader, callback_name, name_of_callback
 from scrapy_blackbox.journal import Journal
 from scrapy_blackbox.limits import DESCRIPTIONS, LimitStep, limit_step
 from scrapy_blackbox.outcomes import BodyState, ItemOutcome, Kind, Reason, State
@@ -542,7 +541,7 @@ class Recorder:
             decision=self._policy.decide(request.meta.get(META_KEY)),
             url=self._redactor.url(request.url),
             method=request.method,
-            callback=self._callback_name(request),
+            callback=self._name_of_callback(request),
             errback=None if errback is None else callback_name(errback),
             kind=kind,
             attempt=attempt,
@@ -597,16 +596,11 @@ class Recorder:
             return request.callback is NO_CALLBACK
         return request in requests
 
-    def _callback_name(self, request: Request) -> str:
-        """The function of the spider that will parse the response."""
+    def _name_of_callback(self, request: Request) -> str:
         spider = self._crawler.spider
-        rule: Any = request.meta.get("rule")
-        if isinstance(spider, CrawlSpider) and request.callback == spider._callback:
-            # Scrapy uses one callback for all rules, and calls theirs from it.
-            with suppress(IndexError, TypeError):
-                own: Any = spider._rules[rule].callback
-                return callback_name(own) if own else "_callback"
-        return callback_name(request.callback)
+        if spider is None:
+            return callback_name(request.callback)
+        return name_of_callback(request, spider)
 
     def _parent_of(
         self, request: Request, candidate: RequestRecord | None

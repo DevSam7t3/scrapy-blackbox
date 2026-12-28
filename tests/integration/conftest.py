@@ -9,7 +9,7 @@ from scrapy import Spider
 from scrapy.settings import Settings
 
 from scrapy_blackbox import Addon
-from scrapy_blackbox.replay import PageResult, replay
+from scrapy_blackbox.replay import PageResult, ReplayOptions, replay
 from tests.conftest import Crawl
 from tests.crawling import CrawlThread
 from tests.server import Site
@@ -48,10 +48,9 @@ def replay_offline(crawl_thread: CrawlThread, site: Site) -> Replay:
         spider: type[Spider], path: Path, settings: dict[str, Any] | None = None
     ) -> list[PageResult]:
         site.hits.clear()
-        results = crawl_thread.run(
-            replay(spider, path, Settings(settings), {"site": site})
-        )
+        options = ReplayOptions(spider_args={"site": site})
+        report = crawl_thread.run(replay(spider, path, Settings(settings), options))
         assert not site.hits
-        return results
+        return report.pages
 
     return run

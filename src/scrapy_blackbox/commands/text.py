@@ -14,6 +14,7 @@ from datetime import timedelta
 from typing import Any
 
 from scrapy_blackbox.codec import NOT_SAVED, TYPE, VALUE, is_empty
+from scrapy_blackbox.source_code import LIBRARY_FOLDER
 
 MAX_VALUE_LENGTH = 100
 
@@ -95,12 +96,7 @@ def _without_tags(data: Any) -> Any:
     return _without_tags(data[VALUE])
 
 
-# Scrapy and other packages, and Python itself.
-_LIBRARY = re.compile(
-    r'  File "[^"]*[/\\]'
-    r"(site-packages|dist-packages|lib[/\\]python[\d.]+|python\d+[/\\]lib)[/\\]",
-    re.IGNORECASE,
-)
+_LIBRARY = re.compile(rf'  File "[^"]*{LIBRARY_FOLDER}', re.IGNORECASE)
 
 
 def own_frames(traceback: str) -> str:
