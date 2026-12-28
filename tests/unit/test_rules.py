@@ -93,6 +93,7 @@ def test_a_redirect_keeps_the_rule() -> None:
         ([{"url": "/"}, {"url": "("}], "rule 2: '(' is not a regular expression"),
         ([{"url": "a{99999999999999999999}"}], "is not a regular expression"),
         ([{"calback": "parse", "url": "/"}], "unknown name 'calback'"),
+        ([{"domian": "a.example"}], "unknown name 'domian'"),
         ([{"url": "/", "record": "everything"}], "'everything' is not allowed"),
         ([{"url": "/", "redact": ["a"]}], "unknown name 'redact'"),
         ([{"callback": 5}], "'callback' needs a text"),
