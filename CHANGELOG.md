@@ -5,6 +5,10 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0a3] - 2026-12-28
+
+Replay is available.
+
 ### Added
 
 - `scrapy blackbox replay` runs the current callbacks on the saved pages without the
@@ -63,6 +67,7 @@ The first alpha. Replay is not available yet.
   pages of each callback is kept.
 - `meta`, dates, decimals, tuples and item objects are saved with their types.
 
-[Unreleased]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.1.0a2...HEAD
+[Unreleased]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.1.0a3...HEAD
+[0.1.0a3]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.1.0a2...v0.1.0a3
 [0.1.0a2]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.1.0a1...v0.1.0a2
 [0.1.0a1]: https://github.com/DevSam7t3/scrapy-blackbox/releases/tag/v0.1.0a1
