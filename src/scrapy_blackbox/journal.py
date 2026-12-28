@@ -7,8 +7,8 @@ from collections.abc import Callable
 from typing import Any
 
 from scrapy_blackbox.codec import Encoder, JsonObject
-from scrapy_blackbox.config import RecordLevel
 from scrapy_blackbox.inputs import CallbackInput
+from scrapy_blackbox.options import RecordLevel
 from scrapy_blackbox.outcomes import BodyState
 from scrapy_blackbox.records import (
     ErrorText,
@@ -137,7 +137,7 @@ class Journal:
                 "final_json": _json_or_none(item.final) if is_full else None,
                 "outcome": item.outcome,
                 "reason": item.reason,
-                "missing_json": json.dumps(item.missing),
+                "missing_json": json.dumps(sorted({*item.missing, *item.dropped})),
                 "link": "page" if item.position is None else "item",
                 "pipeline_ms": item.pipeline_ms,
             },
@@ -169,7 +169,7 @@ class Journal:
     def _write_page(self, page: Page, row: Row) -> None:
         if page.body_state is BodyState.SAVED and page.body is not None:
             row["body_state"] = BodyState.SAVED
-            if self._writer.write_body(row, page.body):
+            if self._writer.write_body(row, page.body, has_failed=page.has_failed):
                 self._count("bodies_saved")
                 return
             page.body_state = BodyState.BUFFER_FULL

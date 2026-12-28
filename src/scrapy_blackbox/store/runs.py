@@ -18,6 +18,12 @@ from pathlib import Path
 from typing import Any
 
 from scrapy_blackbox.limits import LimitStep
+from scrapy_blackbox.store.baseline import (
+    Baseline,
+    HealthyRun,
+    learn,
+    read_accepted_run,
+)
 from scrapy_blackbox.store.protection import (
     Example,
     FillCounts,
@@ -27,6 +33,10 @@ from scrapy_blackbox.store.protection import (
 from scrapy_blackbox.store.reader import open_recording
 
 logger = logging.getLogger(__name__)
+
+
+# Statistics with this start tell the fill rate of a lost field, in percent.
+DROPPED_FIELD = "blackbox/dropped_field/"
 
 
 class RunInUseError(Exception):
@@ -91,6 +101,21 @@ class Run:
         return self.path.stem
 
     @property
+    def dropped_fields(self) -> list[str]:
+        """The fields that the run warned about."""
+        try:
+            stats = json.loads(self.row["stats_json"] or "{}")
+        except (KeyError, ValueError):
+            return []
+        return sorted(
+            {
+                name[len(DROPPED_FIELD) :]
+                for name in stats
+                if name.startswith(DROPPED_FIELD)
+            }
+        )
+
+    @property
     def can_be_deleted(self) -> bool:
         return self.status in (Status.FINISHED, Status.CRASHED)
 
@@ -130,7 +155,30 @@ def protected_runs(runs: list[Run]) -> set[Path]:
         for run in reversed(runs)
         if run.can_be_deleted
     ]
-    return {run.path for run in runs if run.path in last_good_examples(examples)}
+    needed = last_good_examples(examples) | find_baseline(runs).runs
+    return {run.path for run in runs if run.path in needed}
+
+
+def find_baseline(runs: list[Run]) -> Baseline:
+    """How often the fields of a spider are normally filled.
+
+    ``runs`` must be the newest first, as from ``list_runs``.
+    """
+    if not runs:
+        return Baseline()
+    try:
+        accepted = read_accepted_run(runs[0].path.parent)
+    except (OSError, ValueError) as error:
+        logger.warning("Cannot read which run is normal: %s", error)
+        accepted = ""
+    return learn(
+        HealthyRun(run.path, run.fill_counts)
+        for run in reversed(runs)
+        # The names start with the time, so older runs come first.
+        if run.id >= accepted
+        and run.status is Status.FINISHED
+        and (run.id == accepted or not run.dropped_fields)
+    )
 
 
 def runs_to_delete(runs: list[Run], keep: int) -> list[Run]:

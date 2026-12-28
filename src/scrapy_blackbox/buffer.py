@@ -7,7 +7,11 @@ from scrapy_blackbox.records import Page
 
 
 class BodyBuffer:
-    """Drops the oldest bodies when the waiting ones take too much memory."""
+    """Drops bodies when the waiting ones take too much memory.
+
+    The oldest ones go first, but those of pages that are known to have failed only if
+    there are no others.
+    """
 
     def __init__(self, max_bytes: int) -> None:
         self._max_bytes = max_bytes
@@ -25,12 +29,16 @@ class BodyBuffer:
         self._waiting_bytes += len(page.body)
         dropped = 0
         while self._sizes and self._waiting_bytes + bytes_elsewhere > self._max_bytes:
-            oldest = next(iter(self._sizes))
-            self.release(oldest)
-            oldest.body = None
-            oldest.body_state = BodyState.BUFFER_FULL
+            page = self._least_important()
+            self.release(page)
+            page.body = None
+            page.body_state = BodyState.BUFFER_FULL
             dropped += 1
         return dropped
+
+    def _least_important(self) -> Page:
+        others = (page for page in self._sizes if not page.has_failed)
+        return next(others, None) or next(iter(self._sizes))
 
     def release(self, page: Page) -> None:
         self._waiting_bytes -= self._sizes.pop(page, 0)

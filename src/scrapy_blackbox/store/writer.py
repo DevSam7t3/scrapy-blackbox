@@ -65,7 +65,8 @@ class RunWriter:
     """Owns the file of one run.
 
     Rows wait in a queue. When they take more memory than ``max_queued_bytes``,
-    bodies are refused. At twice that size, rows are refused too.
+    bodies are refused, those of failed pages a little later. At twice that size, rows
+    are refused too.
     """
 
     def __init__(self, path: Path, max_queued_bytes: int) -> None:
@@ -114,10 +115,16 @@ class RunWriter:
         limit = None if is_essential else 2 * self._max_queued_bytes
         return self._put(_Entry(table, row, size), limit)
 
-    def write_body(self, page: Row, body: bytes) -> bool:
-        """Queue a page row together with its body. False if it was refused."""
+    def write_body(self, page: Row, body: bytes, *, has_failed: bool = False) -> bool:
+        """Queue a page row together with its body. False if it was refused.
+
+        There is some more room for the bodies of failed pages.
+        """
         size = ROW_COST + len(body)
-        return self._put(_Entry("pages", page, size, body), self._max_queued_bytes)
+        limit = self._max_queued_bytes
+        if has_failed:
+            limit += limit // 2
+        return self._put(_Entry("pages", page, size, body), limit)
 
     def close(self) -> bool:
         """Save what is queued. Return whether the recording is complete.

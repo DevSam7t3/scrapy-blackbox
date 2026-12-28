@@ -116,7 +116,10 @@ class ItemRecord:
     position: int | None
     item_class: str
     data: JsonObject | None
+    # Required fields without a value.
     missing: list[str]
+    # Fields without a value that are normally filled.
+    dropped: list[str]
     outcome: ItemOutcome | None = None
     reason: str | None = None
     final: JsonObject | None = None
@@ -162,6 +165,12 @@ class Page:
     has_inline_requests: bool = False
     error: ErrorText | None = None
     reasons: set[Reason] = field(default_factory=set)
+
+    @property
+    def has_failed(self) -> bool:
+        """Whether it is already known that something went wrong."""
+        has_problem = any(item.missing or item.dropped for item in self.items)
+        return bool(self.reasons or self.error is not None or has_problem)
 
 
 @dataclass(frozen=True, slots=True)

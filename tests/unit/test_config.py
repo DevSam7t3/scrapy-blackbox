@@ -8,13 +8,12 @@ import pytest
 from scrapy.settings import Settings
 
 from scrapy_blackbox.config import (
-    BodyMode,
     Config,
-    RecordLevel,
     is_enabled,
     recordings_folder,
     warn_about_unknown_settings,
 )
+from scrapy_blackbox.options import BodyMode, RecordLevel
 
 
 def test_defaults_apply_without_settings() -> None:
@@ -141,7 +140,7 @@ def test_several_spiders_can_start_at_once_in_a_new_project(
 
 def test_unknown_settings_are_named(caplog: pytest.LogCaptureFixture) -> None:
     settings = {
-        "BLACKBOX_RULES": [],
+        "BLACKBOX_REPORT_AUTO": [],
         "BLACKBOX_RECORD": "full",
         "BLACKBOX_REPLAY": True,
         "OTHER": 1,
@@ -151,5 +150,5 @@ def test_unknown_settings_are_named(caplog: pytest.LogCaptureFixture) -> None:
         warn_about_unknown_settings(Settings(settings))
 
     assert [record.getMessage() for record in caplog.records] == [
-        "Unknown setting BLACKBOX_RULES. It has no effect."
+        "Unknown setting BLACKBOX_REPORT_AUTO. It has no effect."
     ]

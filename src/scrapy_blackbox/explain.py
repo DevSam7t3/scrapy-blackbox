@@ -255,6 +255,12 @@ def _explain_page(
         return Answer.UNFINISHED, "an item was still in the pipelines at the end"
     if Reason.MISSING_FIELD in reasons:
         return Answer.MISSING_FIELD, _describe_missing(items)
+    if Reason.FIELD_DROP in reasons:
+        text = _describe_missing(items)
+        return (
+            Answer.MISSING_FIELD,
+            f"{text}, although earlier runs nearly always had it",
+        )
     return Answer.WORKED, f"everything worked. {callback} yielded {output_text(page)}"
 
 

@@ -69,6 +69,14 @@ def test_more_rows_than_fit_in_one_commit_are_all_saved(tmp_path: Path) -> None:
     assert query(path, "SELECT COUNT(*) AS n FROM requests") == [{"n": count}]
 
 
+def test_bodies_of_failed_pages_have_more_room(tmp_path: Path) -> None:
+    writer = RunWriter(tmp_path / "run.db", max_queued_bytes=1_000)
+
+    assert not writer.write_body({"id": 1}, b"a" * 900)
+    assert writer.write_body({"id": 1}, b"a" * 900, has_failed=True)
+    assert writer.close()
+
+
 def test_a_full_queue_refuses_bodies_first_and_then_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
