@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import stat
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -13,11 +14,15 @@ import pytest
 from scrapy import Request
 from scrapy.exceptions import NotConfigured
 from scrapy.http import Response
+from scrapy.settings import Settings
 
+from scrapy_blackbox.config import Config
+from scrapy_blackbox.redact import Redactor
 from scrapy_blackbox.replay import ReplayOptions, replay
 from scrapy_blackbox.replay.compare import Outcome
 from scrapy_blackbox.store.export import ExportError, export
 from scrapy_blackbox.store.reader import PageChoice, load_pages
+from scrapy_blackbox.upload import Uploader
 from tests.commands import execute
 from tests.conftest import Crawl
 from tests.crawling import CrawlThread, SiteSpider
@@ -244,7 +249,7 @@ def test_the_recording_is_uploaded(crawl: Crawl, tmp_path: Path) -> None:
     (local,) = recordings(tmp_path / "local")
 
     uploaded = target / "site" / f"{local.stem}.db"
-    assert uploaded.read_bytes() == local.read_bytes()
+    assert load_pages(uploaded) == load_pages(local)
     assert result.stats["blackbox/uploads"] == 1
 
 
@@ -295,6 +300,91 @@ def test_a_failed_upload_keeps_the_file_and_the_items(
     assert message in caplog.text
     assert "made-up-password" not in caplog.text
     assert b"made-up-password" not in path.read_bytes()
+
+
+def test_the_recording_is_never_replaced_by_its_own_upload(
+    crawl: Crawl, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    folder = tmp_path / "recordings"
+    uri = f"{folder}/%(spider)s/%(run_id)s.db"
+    result = crawl(ShopSpider, upload_settings(folder, uri))
+    (path,) = recordings(folder)
+
+    assert len(load_pages(path)) == 7
+    assert result.stats["blackbox/uploads_failed"] == 1
+    assert "this is the recording itself" in caplog.text
+
+
+def test_an_upload_is_complete_while_somebody_reads_the_recording(
+    crawl: Crawl, tmp_path: Path
+) -> None:
+    readers: list[sqlite3.Connection] = []
+
+    class ReadingSpider(ShopSpider):
+        def parse_next(self, response: Response) -> Iterator[Any]:
+            (path,) = recordings(tmp_path / "local")
+            # Keeps the journal, so the file alone does not have everything.
+            readers.append(sqlite3.connect(path, check_same_thread=False))
+            readers[-1].execute("BEGIN")
+            readers[-1].execute("SELECT COUNT(*) FROM run").fetchone()
+            yield {"price": 5}
+
+    uri = f"{tmp_path}/uploads/%(run_id)s.db"
+    crawl(ReadingSpider, upload_settings(tmp_path / "local", uri))
+    (local,) = recordings(tmp_path / "local")
+    (uploaded,) = (tmp_path / "uploads").iterdir()
+
+    everything = "SELECT * FROM requests ORDER BY id"
+    assert query(uploaded, everything) == query(local, everything)
+    assert len(load_pages(uploaded)) == 7
+    for reader in readers:
+        reader.close()
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "ftp://us%40er:S3CRET%2Fp%40ss@host/x.db",
+        "ftp://us@er:S3CRET/p@ss@host/x.db",
+        "s3://bucket/x.db?a=1&sig=S3CRET%2Fp",
+    ],
+)
+def test_no_part_of_a_login_is_shown(tmp_path: Path, uri: str) -> None:
+    uploader = Uploader(tmp_path / "a.db", uri, "site", Redactor())
+    login = "S3CRET%2Fp" if "sig" in uri else "us@er:S3CRET/p@ss, S3CRET%2Fp%40ss"
+    error = OSError(f"530 login {login} refused for {uri}")
+
+    for text in (uploader.target, uploader.describe(error)):
+        assert "S3CRET" not in text
+    assert uploader.target.endswith(("@host/x.db", "x.db?[redacted]"))
+
+
+@pytest.mark.parametrize("uri", ["a/%(spidr)s.db", "a/%(spider)d", "a/%(run-id)s"])
+def test_an_unknown_placeholder_stops_the_spider(uri: str) -> None:
+    with pytest.raises(ValueError, match="BLACKBOX_EXPORT_URI must be"):
+        Config.from_settings(Settings({"BLACKBOX_EXPORT_URI": uri}))
+
+
+def test_a_limit_only_counts_pages_of_callbacks(
+    recording: Path, tmp_path: Path
+) -> None:
+    good = tmp_path / "good.db"
+    export(recording, good, PageChoice(callback="parse_product", limit=4))
+
+    # One failed download, one failed page, and two good ones with what they awaited.
+    assert len(load_pages(good)) == 3
+
+
+@pytest.mark.parametrize("name", ["", "file:a?mode=memory&b/shop.db"])
+def test_an_odd_target(recording: Path, tmp_path: Path, name: str) -> None:
+    target = tmp_path / name
+    target.parent.mkdir(exist_ok=True, parents=True)
+    if not name:
+        with pytest.raises(ExportError, match="is a folder"):
+            export(recording, target)
+        return
+    export(recording, target, PageChoice(only_failed=True))
+    assert load_pages(target)
 
 
 def test_an_export_moves_to_another_folder(recording: Path, tmp_path: Path) -> None:

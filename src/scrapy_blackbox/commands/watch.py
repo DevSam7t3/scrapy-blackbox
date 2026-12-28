@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -18,18 +21,25 @@ from scrapy.utils.conf import closest_scrapy_cfg
 from scrapy_blackbox.commands.common import FINE
 from scrapy_blackbox.commands.text import columns, one_line, printable, shorten
 from scrapy_blackbox.replay.compare import Outcome
+from scrapy_blackbox.source_code import is_library_file
 
-# Tells the command that it was started by a watching one. It then prints JSON for it.
-STARTED_BY_WATCH = "SCRAPY_BLACKBOX_STARTED_BY_WATCH"
+# Tells the command that a watching one started it, and where to write its result. Not
+# to the standard output, because the spider can use that too.
+RESULT_FILE = "SCRAPY_BLACKBOX_RESULT_FILE"
 
 DEFAULT_LIMIT = 20
 
 SECONDS_BETWEEN_CHECKS = 0.2
 
 # Folders that never hold the code of the project.
-SKIPPED_FOLDERS = frozenset(
-    {"__pycache__", "build", "dist", "env", "node_modules", "site-packages", "venv"}
-)
+SKIPPED_FOLDERS = frozenset({"__pycache__", "node_modules", "site-packages"})
+
+# How often a replay starts again because a file changed meanwhile. After that, it runs
+# to its end, because the project itself could write the file each time.
+MAX_RESTARTS = 2
+
+# A replay has nothing to save, so it does not get much time to stop.
+SECONDS_TO_STOP = 0.5
 
 MAX_CHANGES = 5
 MAX_URLS = 3
@@ -42,7 +52,11 @@ Snapshot = dict[str, tuple[int, int]]
 def watch() -> int:
     """Run until the user stops it."""
     watcher = _Watcher(_project_folder())
-    print("Watching the Python files of the project. Stop with Ctrl-C.\n")
+    # A closed terminal, or "kill". The replay must end as well.
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), lambda *_: sys.exit(1))
+    print("Watching the Python files of the project. Stop with Ctrl-C.\n", flush=True)
     try:
         while True:
             watcher.replay()
@@ -71,55 +85,79 @@ class _Watcher:
         Python cannot load changed modules again reliably, and a Twisted reactor
         cannot run twice.
         """
-        while True:
-            self._seen = self._snapshot()
-            started_at = time.monotonic()
-            # A file, because a full pipe would stop the other process.
-            with tempfile.TemporaryFile("w+", encoding="utf-8") as output:
+        restarts = 0
+        with tempfile.TemporaryDirectory(prefix="scrapy-blackbox-") as folder:
+            while True:
+                self._seen = self._snapshot()
+                started_at = time.monotonic()
+                result_file = Path(folder) / f"{restarts}.json"
                 process = subprocess.Popen(
                     self._command(),
-                    stdout=output,
+                    # What the spider prints goes to the terminal, but not to a program
+                    # that reads our output.
+                    stdout=sys.stderr.fileno(),
                     env=os.environ
                     | {
-                        STARTED_BY_WATCH: "1",
+                        RESULT_FILE: str(result_file),
                         # Compiled files are only as exact as one second, so a quick
                         # second change could go unnoticed.
                         "PYTHONDONTWRITEBYTECODE": "1",
-                        "PYTHONIOENCODING": "utf-8",
                     },
                 )
                 try:
-                    has_changed = self._wait_for_process(process)
+                    has_changed = self._wait_for_process(
+                        process, may_restart=restarts < MAX_RESTARTS
+                    )
                 finally:
                     _stop(process)
-                if has_changed:
-                    continue
-                output.seek(0)
-                text = output.read()
-            self._report(text, process.returncode, time.monotonic() - started_at)
-            return
+                if not has_changed:
+                    break
+                restarts += 1
+            seconds = time.monotonic() - started_at
+            self._report(_read_result(result_file), process.returncode, seconds)
+        if restarts == MAX_RESTARTS and (changed := self._changed_files()):
+            names = ", ".join(sorted(map(_short_path, changed)))
+            text = (
+                f"{names} changed again during the replay. Save a file to replay again."
+            )
+            print(f"{one_line(text)}\n", flush=True)
+            self._seen = self._snapshot()
 
     def _command(self) -> list[str]:
         # Scrapy removes the name of the command from sys.argv.
         command = [sys.executable, *sys.orig_argv[1:]]
-        if self._last is not None:
-            # A crawl in the meantime must not change what is compared.
-            command += ["--run", self._last["run"]]
-        return command
+        if self._last is None:
+            return command
+        if not os.path.exists(self._last["recording"]):
+            print("The recording was deleted, so the newest one is used from now on.")
+            self._last = None
+            return command
+        # A crawl in the meantime must not change what is compared.
+        return [*command, "--run", self._last["run"]]
 
-    def _wait_for_process(self, process: subprocess.Popen[Any]) -> bool:
+    def _wait_for_process(
+        self, process: subprocess.Popen[Any], *, may_restart: bool
+    ) -> bool:
         """Return whether a file changed before the process ended."""
         while process.poll() is None:
             time.sleep(SECONDS_BETWEEN_CHECKS)
-            if self._snapshot() != self._seen:
+            if may_restart and self._changed_files():
                 self._wait_until_quiet()
                 return True
         return False
 
     def wait_for_change(self) -> None:
-        while self._snapshot() == self._seen:
+        while not self._changed_files():
             time.sleep(SECONDS_BETWEEN_CHECKS)
         self._wait_until_quiet()
+
+    def _changed_files(self) -> set[str]:
+        now = self._snapshot()
+        return {
+            path
+            for path in now.keys() | self._seen.keys()
+            if now.get(path) != self._seen.get(path)
+        }
 
     def _wait_until_quiet(self) -> None:
         """An editor or a tool can save several files one after another."""
@@ -133,41 +171,114 @@ class _Watcher:
 
     def _snapshot(self) -> Snapshot:
         found: Snapshot = {}
-        for path in (*python_files(self._folder), *self._other_files):
-            try:
-                status = os.stat(path)
-            except OSError:
-                # Deleted, or being replaced by an editor.
-                continue
-            found[path] = (status.st_mtime_ns, status.st_size)
+        for path in {*python_files(self._folder), *self._other_files}:
+            if (state := _state_of(path)) is not None:
+                found[path] = state
         return found
 
-    def _report(self, text: str, exit_code: int, seconds: float) -> None:
+    def _report(
+        self, data: dict[str, Any] | None, exit_code: int, seconds: float
+    ) -> None:
         clock = time.strftime("%H:%M:%S")
-        try:
-            data = json.loads(text)
-        except ValueError:
-            print(f"{clock}  The replay ended with code {exit_code}.")
-            print(printable(text).rstrip(), flush=True)
+        if data is None:
+            text = f"The replay ended with code {exit_code}, and without a result."
+            print(f"{clock}  {text}\n", flush=True)
             return
+        self._watch_also(data.pop("files"))
         if "error" in data:
             print(f"{clock}  {printable(data['error']).rstrip()}\n", flush=True)
             return
-        self._other_files = set(data.pop("files"))
         print(f"{clock}  {summary(data)}  ({seconds:.1f} s)")
         lines = [*changes(self._last, data), *selectors(data)]
         print(printable("\n".join([*lines, ""])), flush=True)
         self._last = data
 
+    def _watch_also(self, files: list[str]) -> None:
+        for path in {*files} - self._other_files - self._seen.keys():
+            self._other_files.add(path)
+            if (state := _state_of(path)) is not None:
+                self._seen[path] = state
+
+
+def _state_of(path: str) -> tuple[int, int] | None:
+    try:
+        status = os.stat(path)
+    except OSError:
+        # Deleted, or being replaced by an editor.
+        return None
+    return status.st_mtime_ns, status.st_size
+
 
 def _stop(process: subprocess.Popen[Any]) -> None:
-    if process.poll() is None:
+    if process.poll() is not None:
+        return
+    try:
         process.terminate()
-        try:
-            process.wait(5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        process.wait(SECONDS_TO_STOP)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        # Also after a second Ctrl-C.
+        process.kill()
+        process.wait()
+
+
+def _read_result(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# In the process that was started
+
+
+def end_with_parent() -> None:
+    """End this process if the watching one is gone, however it ended."""
+    parent = os.getppid()
+
+    def check() -> None:
+        while os.getppid() == parent:
+            time.sleep(1)
+        os._exit(1)
+
+    threading.Thread(target=check, daemon=True).start()
+
+
+def write_result(
+    path: Path, data: dict[str, Any], error: BaseException | None = None
+) -> None:
+    files = {*_own_files(), *_files_in(error)}
+    unfinished = path.with_suffix(".part")
+    text = json.dumps(data | {"files": sorted(files)})
+    unfinished.write_text(text, encoding="utf-8")
+    unfinished.replace(path)
+
+
+def _own_files() -> Iterator[str]:
+    """The files of the project that are loaded."""
+    for module in [*sys.modules.values()]:
+        file = getattr(module, "__file__", None)
+        if isinstance(file, str) and file.endswith(".py") and _is_own(file):
+            yield file
+
+
+def _files_in(error: BaseException | None) -> Iterator[str]:
+    """The files of the project that an error names. They were not loaded."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        files = [frame.filename for frame in traceback.extract_tb(error.__traceback__)]
+        if isinstance(error, SyntaxError) and error.filename:
+            files.append(error.filename)
+        yield from filter(_is_own, files)
+        error = error.__cause__ or error.__context__
+
+
+def _is_own(file: str) -> bool:
+    package = str(Path(__file__).parents[1])
+    return not is_library_file(file) and not file.startswith(package)
 
 
 def python_files(folder: Path) -> Iterator[str]:

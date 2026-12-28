@@ -175,7 +175,9 @@ def _explain_request(
         return Answer.IGNORED, f"not downloaded: {request['error_text']}"
     if state == State.DROPPED:
         earlier = recording.earlier_with_same_fingerprint(request)
-        if earlier is None:
+        if earlier is None and _count(run, "exported_requests"):
+            notes += gaps(run)
+        elif earlier is None:
             notes.append(
                 "The first one is not in this run. With JOBDIR it can be in an "
                 "earlier one."

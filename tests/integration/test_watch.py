@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import queue
 import signal
 import subprocess
@@ -84,6 +85,7 @@ class Watching:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            errors="replace",
         )
         self._lines: queue.Queue[str] = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
@@ -92,6 +94,13 @@ class Watching:
         assert self.process.stdout is not None
         for line in self.process.stdout:
             self._lines.put(line)
+
+    def wait_until_callback_runs(self) -> None:
+        started = self.spider.with_name("started")
+        deadline = time.monotonic() + 30
+        while not started.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
 
     def wait_for(self, text: str) -> str:
         """The output until this text."""
@@ -119,6 +128,66 @@ def watching(crawl: Crawl, tmp_path: Path) -> Iterator[Watching]:
     if command.process.poll() is None:
         command.process.kill()
     command.process.wait()
+
+
+NOISY = """
+import atexit, os, subprocess
+atexit.register(print, "the end")
+os.write(1, b"\\xff\\xfe5")
+subprocess.run(["/bin/echo", "from another program"])
+"""
+
+WRITES_CODE = """
+import pathlib, time
+pathlib.Path(__file__).with_name("made.py").write_text(f"made_at = {time.time()}")
+"""
+
+HANGS = SPIDER.replace(
+    'yield {"number"',
+    'open("started", "w").close(); import time; time.sleep(60); yield {"number"',
+)
+
+
+def test_what_a_project_does_cannot_disturb_the_watching(watching: Watching) -> None:
+    watching.wait_for("shop.py:")
+
+    # A slow callback is stopped at once when the file is saved again.
+    watching.spider.write_text(HANGS)
+    watching.wait_until_callback_runs()
+    saved_at = time.monotonic()
+    watching.spider.write_text(SPIDER + NOISY)
+    assert "6 pages: 5 same, 1 fixed" in watching.wait_for("now fixed: 1 page")
+    assert time.monotonic() - saved_at < 5
+
+    watching.spider.write_text(SPIDER + WRITES_CODE)
+    assert "made.py changed again" in watching.wait_for("Save a file to replay again")
+
+
+def test_a_replay_ends_with_the_watching_command(watching: Watching) -> None:
+    watching.wait_for("shop.py:")
+    watching.spider.write_text(HANGS)
+    watching.wait_until_callback_runs()
+    children = subprocess.run(
+        ["/usr/bin/pgrep", "-P", str(watching.process.pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    watching.process.kill()
+
+    assert len(children) == 1
+    deadline = time.monotonic() + 10
+    while _is_running(int(children[0])) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _is_running(int(children[0]))
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def test_saving_a_fix_refreshes_the_result(watching: Watching) -> None:

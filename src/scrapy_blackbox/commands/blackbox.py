@@ -29,7 +29,11 @@ from scrapy_blackbox.commands.replay import (
 from scrapy_blackbox.commands.runs import runs
 from scrapy_blackbox.commands.show import show
 from scrapy_blackbox.commands.text import json_text, printable
-from scrapy_blackbox.commands.watch import STARTED_BY_WATCH
+from scrapy_blackbox.commands.watch import (
+    RESULT_FILE,
+    end_with_parent,
+    write_result,
+)
 from scrapy_blackbox.commands.why import why
 from scrapy_blackbox.config import Config, recordings_folder
 from scrapy_blackbox.store.reader import RecordingError
@@ -178,7 +182,17 @@ class BlackboxCommand(ScrapyCommand):
         if opts.file and name in ONLY_WITH_FOLDER:
             raise UsageError(f"{name} does not work with --file", print_help=False)
         folder = Path(opts.dir) if opts.dir else recordings_folder(config)
-        context = Context(self.settings, config, opts, folder)
+        # Removed, so that programs which the spider starts do not see it.
+        result_file = os.environ.pop(RESULT_FILE, None)
+        if result_file is not None:
+            end_with_parent()
+        context = Context(
+            self.settings,
+            config,
+            opts,
+            folder,
+            None if result_file is None else Path(result_file),
+        )
         if isinstance(sys.stdout, TextIOWrapper):
             # Not every terminal can show every character.
             sys.stdout.reconfigure(errors="replace")
@@ -195,7 +209,9 @@ def _call(subcommand: Subcommand, context: Context, arguments: list[str]) -> int
     try:
         return subcommand(context, arguments)
     except (CommandError, RecordingError) as error:
-        if context.options.json or STARTED_BY_WATCH in os.environ:
+        if context.result_file is not None:
+            write_result(context.result_file, {"error": str(error)}, error)
+        elif context.options.json:
             details = error.details if isinstance(error, CommandError) else {}
             print(json_text({"error": str(error)} | details))
         else:

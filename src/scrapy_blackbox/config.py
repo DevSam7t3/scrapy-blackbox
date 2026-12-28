@@ -229,8 +229,8 @@ def _export_uri(settings: BaseSettings, name: str) -> str | None:
     if not value.strip():
         # Such as a variable of the environment that is not set.
         return None
-    unknown = set(re.findall(r"%\((\w*)\)", value)) - {"spider", "run_id", "time"}
-    if unknown:
+    known = ("%(spider)s", "%(run_id)s", "%(time)s")
+    if any(text not in known for text in re.findall(r"%\([^)]*\).?", value)):
         raise ValueError(
             "a URI with no placeholders but %(spider)s, %(run_id)s and %(time)s"
         )

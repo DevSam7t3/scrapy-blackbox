@@ -39,6 +39,8 @@ class Context:
     options: Namespace
     # The folder with one folder for each spider.
     folder: Path
+    # Where to write the result, if ``replay --watch`` started this command.
+    result_file: Path | None = None
 
     def runs_by_spider(self, spider: str | None = None) -> list[list[Run]]:
         """The runs of one spider, or of all, for each the newest first."""
@@ -66,7 +68,8 @@ class Context:
         recorded = run.row.get("spider")
         if spider not in (None, recorded):
             raise CommandError(f"{path} is a recording of {recorded}, not of {spider}")
-        return replace(run, original_id=run.row.get("run_id"))
+        run_id = run.row.get("run_id")
+        return replace(run, original_id=run_id if isinstance(run_id, str) else None)
 
     def runs_from_chosen(self, spider: str) -> list[Run]:
         """The run that the user chose, or else the newest, and all older ones."""

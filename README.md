@@ -148,7 +148,7 @@ folder: `--file shop.db`.
 `clean --all --yes` also deletes protected runs, of every spider if you name none.
 A run that is still being recorded is never deleted.
 
-`why`, `replay`, `runs` and `clean` can print JSON with `--json`. The exit code is 0
+The commands can print JSON with `--json`. The exit code is 0
 if all is well, 1 if `why` or `replay` found a problem, and 2 if there was nothing to
 work with. A page that fails as in the crawl is a problem too. If a
 spider sets `BLACKBOX_DIR` in its `custom_settings`, tell the commands with `--dir`.
@@ -192,8 +192,10 @@ scrapy blackbox replay shop --watch
 ```
 
 It replays 20 pages, failed ones first, unless you give another `--limit`. After the first
-time it shows only what is different from the last one. A mistake in the code is shown,
-and it goes on watching. All Python files of the project are watched.
+time it shows only which results are different, and the selectors that still match nothing.
+A mistake in the code is shown, and it goes on watching. It watches the Python files in the
+folder of `scrapy.cfg`, except in hidden folders, and those that the spider loads from
+elsewhere. It keeps using the same recording until you start it again.
 
 ### What to know
 
@@ -295,7 +297,8 @@ If this is right, tell the recorder: scrapy blackbox accept shop
 
 `scrapy blackbox export shop` writes the newest recording to one file, also while the crawl
 is running. With `--failed`, `--url`, `--callback`, `--tag` or `--limit` it only holds these
-pages, the pages that their callbacks awaited, and the requests that led to them. Copy the
+pages and failed downloads, the pages that their callbacks awaited, and the requests that
+led to them. Copy the
 file to your computer, and use it there:
 
 ```sh
@@ -312,8 +315,10 @@ BLACKBOX_EXPORT_URI = "s3://my-bucket/recordings/%(spider)s/%(run_id)s.db"
 - It uses the storages of Scrapy's feed exports, with their settings and requirements: S3,
   Google Cloud Storage, FTP, local folders, and those in `FEED_STORAGES`.
 - `%(spider)s`, `%(run_id)s` and `%(time)s` are filled in.
-- If the upload fails, that is logged and counted in `blackbox/uploads_failed`. The crawl
-  is not affected, and the local file stays.
+- If the upload fails, that is logged and counted in `blackbox/uploads_failed`. The items
+  are not affected, and the local file stays.
+- The spider ends after the upload. Set Scrapy's `UPLOAD_TIMEOUT` to limit how long a
+  server that does not answer can delay it.
 
 An export holds the same private data as the recording. Read [Privacy](#privacy) before you
 send it to somebody.

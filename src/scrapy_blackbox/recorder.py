@@ -206,7 +206,7 @@ class Recorder:
             logger.exception("Cannot start a recording. This run is not recorded.")
             return
         self.is_on = True
-        self._prepare_upload(run_id)
+        self._prepare_upload(spider, path)
         self._connect_to_engine()
         # In a thread, because this can read and delete large files.
         self._cleaner = Thread(
@@ -214,7 +214,7 @@ class Recorder:
         )
         self._cleaner.start()
 
-    async def spider_closed(self, reason: str) -> None:
+    async def spider_closed(self, spider: Spider, reason: str) -> None:
         if self._writer is None:
             return
         for record in list(self._open.values()):
@@ -231,35 +231,38 @@ class Recorder:
         if is_complete:
             logger.info("Saved the recording %s", self._writer.path)
         if self._uploader is not None:
-            await self._upload(self._uploader, self._writer.path)
+            await self._upload(self._uploader, spider)
 
-    def _prepare_upload(self, run_id: str) -> None:
+    def _prepare_upload(self, spider: Spider, path: Path) -> None:
         """Find mistakes now, and not after hours of crawling."""
-        uri = self._config.export_uri
-        if uri is None:
+        if self._config.export_uri is None:
             return
+        uploader = Uploader(path, self._config.export_uri, spider.name, self._redactor)
         try:
-            self._uploader = Uploader(self._crawler, uri, run_id, self._redactor)
+            uploader.prepare(self._crawler)
         except Exception as error:
             self._count("uploads_failed")
             logger.error(
                 "The recording of this run will not be uploaded. "
                 "BLACKBOX_EXPORT_URI does not work: %s",
-                self._message_of(error),
-            )
-
-    async def _upload(self, uploader: Uploader, path: Path) -> None:
-        """Send the recording away. The local file stays, whatever happens."""
-        try:
-            await uploader.upload(path)
-        except Exception as error:
-            self._count("uploads_failed")
-            logger.error(
-                "Cannot upload the recording to %s. It is still in %s. %s",
-                uploader.target,
-                path,
                 uploader.describe(error),
             )
+        else:
+            self._uploader = uploader
+
+    async def _upload(self, uploader: Uploader, spider: Spider) -> None:
+        """Send the recording away. The local file stays, whatever happens."""
+        try:
+            await uploader.upload(spider)
+        except (Exception, asyncio.CancelledError) as error:
+            self._count("uploads_failed")
+            logger.error(
+                "Cannot upload the recording to %s. The local file stays. %s",
+                uploader.target,
+                uploader.describe(error),
+            )
+            if isinstance(error, asyncio.CancelledError):
+                raise
         else:
             self._count("uploads")
             logger.info("Uploaded the recording to %s", uploader.target)

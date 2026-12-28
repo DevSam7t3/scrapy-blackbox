@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 from scrapy_blackbox.commands.common import FINE, CommandError, Context
@@ -38,5 +39,8 @@ def export(context: Context, arguments: list[str]) -> int:
     if run.status is Status.RUNNING:
         print("The crawl is still running, so this is what it saved until now.")
     print("It can hold private data, so be careful where you send it.")
-    print(one_line(f"Use it with: scrapy blackbox replay {spider} --file {target}"))
+    # A name that starts with "-" would be taken for an option.
+    file = f"./{target}" if str(target).startswith("-") else str(target)
+    command = ["scrapy", "blackbox", "replay", spider, "--file", file]
+    print(one_line(f"Use it with: {shlex.join(command)}"))
     return FINE

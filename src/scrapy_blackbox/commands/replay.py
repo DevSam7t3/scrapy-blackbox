@@ -39,12 +39,11 @@ from scrapy_blackbox.commands.text import (
     shorten,
     value_text,
 )
-from scrapy_blackbox.commands.watch import DEFAULT_LIMIT, STARTED_BY_WATCH, watch
+from scrapy_blackbox.commands.watch import DEFAULT_LIMIT, watch, write_result
 from scrapy_blackbox.redact import REDACTED, is_redacted
 from scrapy_blackbox.replay import PageResult, ReplayOptions, ReplayReport, replay
 from scrapy_blackbox.replay.compare import Comparison, ItemPair, Outcome
 from scrapy_blackbox.replay.report import EmptySelector
-from scrapy_blackbox.source_code import is_library_file
 from scrapy_blackbox.store.reader import RecordingError, count_pages
 from scrapy_blackbox.store.runs import Run
 
@@ -91,8 +90,7 @@ def argument(text: str) -> tuple[str, str]:
 
 def replay_command(context: Context, arguments: list[str]) -> int:
     (spider_name,) = arguments
-    is_started_by_watch = STARTED_BY_WATCH in os.environ
-    if context.options.watch and not is_started_by_watch:
+    if context.options.watch and context.result_file is None:
         if context.options.json:
             raise CommandError("--watch has no JSON output")
         # Mistakes such as a missing recording end the command.
@@ -100,7 +98,7 @@ def replay_command(context: Context, arguments: list[str]) -> int:
         return watch()
     run, *_ = context.runs_from_chosen(spider_name)
     pages = choose_pages(context, run, spider_name)
-    if is_started_by_watch and pages.limit is None:
+    if context.result_file is not None and pages.limit is None:
         pages = replace(pages, limit=DEFAULT_LIMIT)
     options = ReplayOptions(
         pages=pages,
@@ -124,8 +122,9 @@ def replay_command(context: Context, arguments: list[str]) -> int:
             f"{hidden} more {_plural('page', hidden)} cannot be replayed, because the "
             "recording does not have the body or the input."
         )
-    if is_started_by_watch:
-        print(json_text(_to_json(run, spider_name, report) | {"files": own_files()}))
+    if context.result_file is not None:
+        result = _to_json(run, spider_name, report) | {"recording": str(run.path)}
+        write_result(context.result_file, result)
         return FINE
     print(
         json_text(_to_json(run, spider_name, report))
@@ -458,20 +457,6 @@ def _plural(word: str, count: int) -> str:
 
 
 # JSON
-
-
-def own_files() -> list[str]:
-    """The files of the project that are loaded."""
-    files = (getattr(module, "__file__", None) for module in [*sys.modules.values()])
-    package = str(Path(__file__).parents[1])
-    return sorted(
-        file
-        for file in files
-        if isinstance(file, str)
-        and file.endswith(".py")
-        and not is_library_file(file)
-        and not file.startswith(package)
-    )
 
 
 def _to_json(run: Run, spider: str, report: ReplayReport) -> dict[str, Any]:

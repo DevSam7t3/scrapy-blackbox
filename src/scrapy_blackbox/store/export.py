@@ -30,7 +30,7 @@ SELECT requests.id, requests.id AS request_id, requests.callback, requests.tags_
         ELSE '[]'
     END AS reasons_json
 FROM requests LEFT JOIN pages ON pages.request_id = requests.id
-WHERE requests.kind != 'inline'
+GROUP BY requests.id
 ORDER BY requests.t_yielded, requests.id
 """
 
@@ -81,6 +81,10 @@ NOT_DOWNLOADED = (State.YIELDED, State.SCHEDULED, State.DROPPED, State.OFFSITE)
 EXPORTED_REQUESTS = "blackbox/exported_requests"
 
 
+# Requests that a callback awaited, or that Scrapy made for itself, such as robots.txt.
+WITHOUT_CALLBACK = "NO_CALLBACK"
+
+
 class ExportError(Exception):
     """The new file cannot be written."""
 
@@ -91,6 +95,9 @@ def export(source: Path, target: Path, choice: PageChoice = ALL_PAGES) -> int:
     Returns the number of chosen requests. If that is 0, no file is written.
     """
     # The final name only appears when the file is complete.
+    target = target.absolute()
+    if target.is_dir():
+        raise ExportError(f"{target} is a folder")
     unfinished = target.with_name(f".{target.name}.{uuid4().hex[:8]}.part")
     try:
         # Recordings can hold private data, so only their owner may read them.
@@ -112,7 +119,8 @@ def export(source: Path, target: Path, choice: PageChoice = ALL_PAGES) -> int:
             _publish(unfinished, target)
         return len(ids)
     finally:
-        unfinished.unlink(missing_ok=True)
+        for suffix in ("", "-journal"):
+            Path(f"{unfinished}{suffix}").unlink(missing_ok=True)
 
 
 def _publish(unfinished: Path, target: Path) -> None:
@@ -134,7 +142,8 @@ def _choose(connection: sqlite3.Connection, choice: PageChoice) -> list[str]:
         rows = [
             row
             for row in rows
-            if row["page_id"] is not None or row["state"] not in NOT_DOWNLOADED
+            if row["callback"] != WITHOUT_CALLBACK
+            and (row["page_id"] is not None or row["state"] not in NOT_DOWNLOADED)
         ]
     return choice.select(rows)
 
@@ -164,7 +173,8 @@ def _copy(connection: sqlite3.Connection, target: Path, ids: Iterable[str]) -> N
     )
     connection.execute(
         "UPDATE export.run SET stats_json = "
-        "json_set(coalesce(stats_json, '{}'), ?, (SELECT COUNT(*) FROM chosen))",
+        "json_set(CASE WHEN json_valid(stats_json) THEN stats_json ELSE '{}' END, "
+        "?, (SELECT COUNT(*) FROM chosen))",
         [f'$."{EXPORTED_REQUESTS}"'],
     )
     connection.commit()
