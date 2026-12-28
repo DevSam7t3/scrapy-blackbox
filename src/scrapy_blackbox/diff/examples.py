@@ -1,0 +1,255 @@
+"""Chooses a page that lacks a field, and one that has it."""
+
+from __future__ import annotations
+
+import json
+import zlib
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, replace
+from typing import Any
+
+from scrapy_blackbox.codec import TYPE, is_empty
+from scrapy_blackbox.inputs import callback_text
+from scrapy_blackbox.outcomes import Reason
+from scrapy_blackbox.store.queries import Recording, Row
+from scrapy_blackbox.store.reader import RecordingError, open_recording
+from scrapy_blackbox.store.runs import Run
+from scrapy_blackbox.text import decode_body
+
+# Newer pages first. The last attempt of a request is the one with a page.
+PAGES = """
+SELECT pages.*, requests.callback, requests.key
+FROM pages JOIN requests ON requests.id = pages.request_id
+WHERE pages.is_finished AND pages.callback_ms IS NOT NULL
+ORDER BY pages.id DESC
+"""
+
+# (callback, item class)
+Kind = tuple[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class Example:
+    """A page, and the item from it that has the field or lacks it."""
+
+    run: Run
+    # The row of the page, with the callback and the key of its request
+    page: Row
+    field: str
+    # None if the callback yielded no such item
+    item_class: str | None
+    position: int | None = None
+    # As the codec wrote it
+    value: Any = None
+    # How many items of the page lack the field, and how many there are
+    n_lacking: int = 0
+    n_items: int = 0
+    body: str | None = None
+
+    @property
+    def address(self) -> str:
+        """What makes it the same page in another run."""
+        return str(self.page["key"] or self.page["url"])
+
+
+def find_bad(
+    run: Run,
+    earlier_runs: list[Run],
+    *,
+    field: str | None = None,
+    callback: str | None = None,
+    request_id: str | None = None,
+) -> Example | None:
+    """The newest page in the run whose item lacks the field.
+
+    Without a field it is one that must not be empty, or that the run lost. A page
+    with a saved body is preferred, and one where every item lacks the field.
+    """
+    known = _fields_of_kinds([run, *earlier_runs])
+    fields = [field] if field else [n.rpartition("/")[2] for n in run.dropped_fields]
+    best: Example | None = None
+    with open_recording(run.path) as connection:
+        recording = Recording(connection)
+        for page in map(dict, connection.execute(PAGES)):
+            if request_id not in (None, page["request_id"]):
+                continue
+            names = (None, page["callback"], callback_text(page["callback"]))
+            if callback not in names:
+                continue
+            items = _items(recording, page)
+            required = [name for item in items for name in item.missing]
+            for name in fields or required[:1]:
+                example = _lacking(run, page, items, name, known)
+                if example is None:
+                    continue
+                example = _with_body(recording, example)
+                if _is_best(example):
+                    return example
+                if best is None or _usefulness(example) > _usefulness(best):
+                    best = example
+    return best
+
+
+def find_good(bad: Example, earlier_runs: list[Run]) -> tuple[Example | None, bool]:
+    """A page with the field, and whether it is the same page in an earlier run.
+
+    Any other page of the callback will do, if there is none. The one from the same
+    run is best, since the site was the same then.
+    """
+    for run in earlier_runs:
+        if (example := _same_page(run, bad)) is not None:
+            return example, True
+    for run in (bad.run, *earlier_runs):
+        if (example := _similar_page(run, bad)) is not None:
+            return example, False
+    return None, False
+
+
+@dataclass(frozen=True, slots=True)
+class _Item:
+    item_class: str
+    position: int
+    data: dict[str, Any]
+    missing: list[str]
+
+
+def _items(recording: Recording, page: Row) -> list[_Item]:
+    """The items that the callback yielded, if their values were saved."""
+    found = []
+    for row in recording.items({"id": page["request_id"]}, page):
+        if row["position"] is None or row["data_json"] is None:
+            continue
+        data = json.loads(row["data_json"])
+        # Without this it is another object than an item.
+        if isinstance(data, dict) and TYPE not in data:
+            missing = json.loads(row["missing_json"] or "[]")
+            found.append(_Item(row["item_class"], row["position"], data, missing))
+    return found
+
+
+def _fields_of_kinds(runs: Iterable[Run]) -> dict[Kind, set[str]]:
+    """The fields that were ever filled, for each callback and item class."""
+    known: dict[Kind, set[str]] = {}
+    for run in runs:
+        for kind, counts in run.fill_counts.items():
+            filled = {name for name, count in counts.filled.items() if count}
+            known.setdefault(kind, set()).update(filled)
+    return known
+
+
+def _lacking(
+    run: Run, page: Row, items: list[_Item], field: str, known: dict[Kind, set[str]]
+) -> Example | None:
+    """The page as an example, if an item lacks the field.
+
+    Other kinds of items never have it, and that is no problem.
+    """
+
+    def should_have(item: _Item) -> bool:
+        usual = known.get((page["callback"], item.item_class), set())
+        return field in {*item.data, *item.missing, *usual}
+
+    candidates = [item for item in items if should_have(item)]
+    lacking = [item for item in candidates if is_empty(item.data.get(field))]
+    if lacking:
+        first = lacking[0]
+        return Example(
+            run,
+            page,
+            field,
+            first.item_class,
+            first.position,
+            n_lacking=len(lacking),
+            n_items=len(candidates),
+        )
+    yields_field = any(
+        name == page["callback"] and field in fields
+        for (name, _), fields in known.items()
+    )
+    has_no_item = bool(
+        {Reason.EMPTY_OUTPUT, Reason.CALLBACK_ERROR}
+        & set(json.loads(page["reasons_json"] or "[]"))
+    )
+    if not items and yields_field and has_no_item:
+        return Example(run, page, field, None)
+    return None
+
+
+def _usefulness(example: Example) -> tuple[bool, bool]:
+    return example.body is not None, example.n_lacking == example.n_items
+
+
+def _is_best(example: Example) -> bool:
+    return all(_usefulness(example)) and example.item_class is not None
+
+
+def _with_body(recording: Recording, example: Example) -> Example:
+    compressed = recording.body(example.page)
+    if compressed is None:
+        return example
+    text = decode_body(zlib.decompress(compressed), example.page["encoding"])
+    return replace(example, body=text)
+
+
+def _same_page(run: Run, bad: Example) -> Example | None:
+    try:
+        with open_recording(run.path) as connection:
+            recording = Recording(connection)
+            requests, is_same_page = recording.find([bad.address])
+            if not is_same_page:
+                return None
+            for request in reversed(requests):
+                page = recording.page(recording.last_attempt(request))
+                if page is None:
+                    continue
+                page |= {"callback": request["callback"], "key": request["key"]}
+                if (example := _filled(recording, run, page, bad)) is not None:
+                    return example
+    except RecordingError:
+        # A damaged recording must not hide the others.
+        pass
+    return None
+
+
+def _similar_page(run: Run, bad: Example) -> Example | None:
+    try:
+        with open_recording(run.path) as connection:
+            recording = Recording(connection)
+            for page in _other_pages(connection.execute(PAGES), bad):
+                if (example := _filled(recording, run, page, bad)) is not None:
+                    return example
+    except RecordingError:
+        pass
+    return None
+
+
+def _other_pages(rows: Iterable[Any], bad: Example) -> Iterator[Row]:
+    for page in map(dict, rows):
+        is_bad_page = page["request_id"] == bad.page["request_id"]
+        if page["callback"] == bad.page["callback"] and not is_bad_page:
+            yield page
+
+
+def _filled(recording: Recording, run: Run, page: Row, bad: Example) -> Example | None:
+    """The page as an example, if an item has the field and the body is saved."""
+    items = [
+        item
+        for item in _items(recording, page)
+        if bad.item_class in (None, item.item_class)
+        and not is_empty(item.data.get(bad.field))
+    ]
+    if not items:
+        return None
+    # On a list, the item at the same place.
+    item = next((each for each in items if each.position == bad.position), items[0])
+    example = Example(
+        run,
+        page,
+        bad.field,
+        item.item_class,
+        item.position,
+        value=item.data[bad.field],
+        n_items=len(items),
+    )
+    example = _with_body(recording, example)
+    return None if example.body is None else example

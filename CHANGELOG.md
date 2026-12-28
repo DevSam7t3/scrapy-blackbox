@@ -5,6 +5,12 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `scrapy blackbox diff` compares a page on which a field is empty with one that has it. It
+  shows where the value was, what changed around it, and the likely cause.
+- `scrapy blackbox slow` shows where the time of a crawl went, and what limits its speed.
+
 ## [0.3.0a1] - 2026-12-28
 
 ### Added
