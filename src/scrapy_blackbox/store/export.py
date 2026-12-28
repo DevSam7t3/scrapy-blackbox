@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from collections.abc import Iterable
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -111,6 +112,7 @@ def export(source: Path, target: Path, choice: PageChoice = ALL_PAGES) -> int:
                 try:
                     if choice == ALL_PAGES:
                         connection.execute("VACUUM INTO ?", [str(unfinished)])
+                        _remove_code(unfinished)
                     else:
                         _copy(connection, unfinished, ids)
                 except sqlite3.OperationalError as error:
@@ -146,6 +148,17 @@ def _choose(connection: sqlite3.Connection, choice: PageChoice) -> list[str]:
             and (row["page_id"] is not None or row["state"] not in NOT_DOWNLOADED)
         ]
     return choice.select(rows)
+
+
+def _remove_code(path: Path) -> None:
+    """Remove triggers and views, which only a manipulated recording has."""
+    with closing(sqlite3.connect(path)) as connection, connection:
+        found = connection.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')"
+        ).fetchall()
+        for kind, name in found:
+            quoted = name.replace('"', '""')
+            connection.execute(f'DROP {kind} IF EXISTS "{quoted}"')
 
 
 def _copy(connection: sqlite3.Connection, target: Path, ids: Iterable[str]) -> None:

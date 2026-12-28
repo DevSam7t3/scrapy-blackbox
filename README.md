@@ -317,8 +317,8 @@ BLACKBOX_EXPORT_URI = "s3://my-bucket/recordings/%(spider)s/%(run_id)s.db"
 - `%(spider)s`, `%(run_id)s` and `%(time)s` are filled in.
 - If the upload fails, that is logged and counted in `blackbox/uploads_failed`. The items
   are not affected, and the local file stays.
-- The spider ends after the upload. Set Scrapy's `UPLOAD_TIMEOUT` to limit how long a
-  server that does not answer can delay it.
+- The spider ends after the upload. An FTP server that does not answer delays it by a
+  minute at most, or by the seconds in Scrapy's `UPLOAD_TIMEOUT`.
 
 An export holds the same private data as the recording. Read [Privacy](#privacy) before you
 send it to somebody.

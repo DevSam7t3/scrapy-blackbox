@@ -13,6 +13,7 @@ from typing import IO, Any
 import pytest
 from scrapy import Request
 from scrapy.exceptions import NotConfigured
+from scrapy.extensions.feedexport import FTPFeedStorage
 from scrapy.http import Response
 from scrapy.settings import Settings
 
@@ -250,6 +251,7 @@ def test_the_recording_is_uploaded(crawl: Crawl, tmp_path: Path) -> None:
 
     uploaded = target / "site" / f"{local.stem}.db"
     assert load_pages(uploaded) == load_pages(local)
+    assert stat.S_IMODE(uploaded.stat().st_mode) == 0o600
     assert result.stats["blackbox/uploads"] == 1
 
 
@@ -385,6 +387,36 @@ def test_an_odd_target(recording: Path, tmp_path: Path, name: str) -> None:
         return
     export(recording, target, PageChoice(only_failed=True))
     assert load_pages(target)
+
+
+def test_an_export_has_no_code_of_a_stranger(recording: Path, tmp_path: Path) -> None:
+    with sqlite3.connect(recording) as connection:
+        connection.execute('CREATE VIEW "a ""b" AS SELECT 1')
+        connection.execute(
+            "CREATE TRIGGER t AFTER INSERT ON pages BEGIN DELETE FROM items; END"
+        )
+
+    export(recording, tmp_path / "shop.db")
+
+    kinds = query(tmp_path / "shop.db", "SELECT DISTINCT type FROM sqlite_master")
+    assert {row["type"] for row in kinds} == {"table", "index"}
+
+
+@pytest.mark.parametrize(("setting", "timeout"), [(0, 60), (5, 5)])
+def test_a_silent_ftp_server_does_not_wait_for_ever(
+    crawl: Crawl, tmp_path: Path, monkeypatch: Any, setting: int, timeout: int
+) -> None:
+    timeouts: list[Any] = []
+
+    def store(storage: Any, file: IO[bytes]) -> None:
+        timeouts.append(storage.timeout)
+        file.close()
+
+    monkeypatch.setattr(FTPFeedStorage, "store", store)
+    uri = "ftp://user:pw@127.0.0.1:1/shop.db"
+    crawl(SiteSpider, upload_settings(tmp_path, uri, UPLOAD_TIMEOUT=setting))
+
+    assert timeouts == [timeout]
 
 
 def test_an_export_moves_to_another_folder(recording: Path, tmp_path: Path) -> None:

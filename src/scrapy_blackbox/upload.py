@@ -13,7 +13,7 @@ from urllib.parse import quote, unquote, urlsplit
 from scrapy import Spider
 from scrapy.crawler import Crawler
 from scrapy.exceptions import NotConfigured
-from scrapy.extensions.feedexport import FileFeedStorage
+from scrapy.extensions.feedexport import FileFeedStorage, FTPFeedStorage
 from scrapy.utils.asyncio import run_in_thread
 from scrapy.utils.defer import ensure_awaitable
 from scrapy.utils.misc import build_from_crawler, load_object
@@ -29,6 +29,10 @@ FEED_OPTIONS = {"overwrite": True}
 
 # A shorter text is probably no secret, and also part of other words.
 MIN_SECRET_LENGTH = 3
+
+# An FTP server that does not answer would otherwise stop the end of a crawl for ever.
+# The setting UPLOAD_TIMEOUT wins.
+FTP_TIMEOUT = 60
 
 
 class Uploader:
@@ -48,6 +52,8 @@ class Uploader:
     def prepare(self, crawler: Crawler) -> None:
         """Find every mistake that can be found without a connection."""
         self._storage = _create_storage(crawler, self._uri)
+        if isinstance(self._storage, FTPFeedStorage) and self._storage.timeout is None:
+            self._storage.timeout = FTP_TIMEOUT
         self._refuse_own_file()
 
     async def upload(self, spider: Spider) -> None:
@@ -59,6 +65,9 @@ class Uploader:
             self._refuse_own_file()
             file: IO[bytes] = await ensure_awaitable(self._storage.open(spider))
             try:
+                if isinstance(self._storage, FileFeedStorage):
+                    # As private as the recording itself.
+                    os.chmod(self._storage.path, 0o600)
                 await run_in_thread(_copy, copy, file)
             except BaseException:
                 file.close()

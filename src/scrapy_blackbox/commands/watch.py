@@ -31,6 +31,9 @@ DEFAULT_LIMIT = 20
 
 SECONDS_BETWEEN_CHECKS = 0.2
 
+# In a very large project, looking at all files takes at most this share of the time.
+MAX_SHARE_OF_TIME = 0.1
+
 # Folders that never hold the code of the project.
 SKIPPED_FOLDERS = frozenset({"__pycache__", "node_modules", "site-packages"})
 
@@ -83,11 +86,11 @@ def _stop_now(number: int, _: object = None) -> None:
     sys.exit(1)
 
 
-def _pause() -> None:
+def _pause(seconds: float = SECONDS_BETWEEN_CHECKS) -> None:
     if _received:
         # Python drops an exception that is raised while it deletes an object.
         _stop_now(_received[0])
-    time.sleep(SECONDS_BETWEEN_CHECKS)
+    time.sleep(seconds)
 
 
 def _project_folder() -> Path:
@@ -101,6 +104,8 @@ class _Watcher:
         # Code of the project that lies in another folder.
         self._other_files: set[str] = set()
         self._seen: Snapshot = {}
+        # How long the last look at all files took.
+        self._check_seconds = 0.0
         self._last: dict[str, Any] | None = None
 
     def replay(self) -> None:
@@ -172,11 +177,13 @@ class _Watcher:
 
     def wait_for_change(self) -> None:
         while not self._changed_files():
-            _pause()
+            _pause(max(SECONDS_BETWEEN_CHECKS, self._check_seconds / MAX_SHARE_OF_TIME))
         self._wait_until_quiet()
 
     def _changed_files(self) -> set[str]:
+        started_at = time.monotonic()
         now = self._snapshot()
+        self._check_seconds = time.monotonic() - started_at
         return {
             path
             for path in now.keys() | self._seen.keys()
