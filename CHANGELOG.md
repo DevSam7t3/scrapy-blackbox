@@ -5,6 +5,13 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- An FTP server that does not answer no longer keeps a spider from ending.
+- An upload to a local folder is as private as the recording: only its owner can read it.
+- `replay --watch` uses less processor time in projects with thousands of files.
+- A complete export leaves out triggers and views, which only a manipulated file has.
+
 ## [0.2.0a2] - 2026-12-28
 
 ### Added
