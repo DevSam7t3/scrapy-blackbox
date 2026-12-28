@@ -17,7 +17,7 @@ from scrapy_blackbox.explain import gaps
 from scrapy_blackbox.outcomes import State
 from scrapy_blackbox.redact import Redactor
 from scrapy_blackbox.store.queries import Recording, Row
-from scrapy_blackbox.store.reader import RecordingError, open_recording
+from scrapy_blackbox.store.reader import PageChoice, RecordingError, open_recording
 from scrapy_blackbox.store.runs import Run
 
 # How many earlier runs are searched for a request.
@@ -93,6 +93,22 @@ def find_attempts(context: Context, arguments: list[str]) -> list[str]:
             if not rows:
                 raise _never_seen(run, earlier_runs, spellings)
         return [recording.last_attempt(row)["id"] for row in rows]
+
+
+def choose_pages(context: Context, run: Run, spider: str) -> PageChoice:
+    """The pages that the options of the command ask for."""
+    options = context.options
+    request_ids = None
+    if options.url or options.request:
+        arguments = [spider, options.url] if options.url else [spider]
+        request_ids = frozenset(find_attempts(context, arguments))
+    return PageChoice(
+        request_ids=request_ids,
+        callback=options.callback,
+        tag=options.tag,
+        only_failed=options.failed,
+        limit=options.limit,
+    )
 
 
 def _spellings(url: str, redactor: Redactor) -> list[str]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -62,6 +63,7 @@ class Config:
     ignore_fields: tuple[str, ...] = ()
     empty_is_failure: bool = True
     dir: str = "blackbox"
+    export_uri: str | None = None
     keep_runs: int = 10
     max_body_kb: int = 5120
     max_run_mb: int = 500
@@ -85,8 +87,9 @@ class Config:
             try:
                 values[name] = parse(settings, setting)
             except (TypeError, ValueError) as error:
-                # A mistake in a rule is described, and the others can be long.
-                given = "" if name == "rules" else f", not {settings.get(setting)!r}"
+                # A list of rules can be long, and a URI can have a login.
+                is_private = name in ("rules", "export_uri")
+                given = "" if is_private else f", not {settings.get(setting)!r}"
                 raise ValueError(f"{setting} must be {error}{given}") from None
         return cls(**values)
 
@@ -217,6 +220,23 @@ def _rules(settings: BaseSettings, name: str) -> tuple[Rule, ...]:
     return read_rules(value)
 
 
+def _export_uri(settings: BaseSettings, name: str) -> str | None:
+    value = settings.get(name)
+    if isinstance(value, Path):
+        value = str(value)
+    if not isinstance(value, str):
+        raise ValueError("the URI or path of a file")
+    if not value.strip():
+        # Such as a variable of the environment that is not set.
+        return None
+    known = ("%(spider)s", "%(run_id)s", "%(time)s")
+    if any(text not in known for text in re.findall(r"%\([^)]*\).?", value)):
+        raise ValueError(
+            "a URI with no placeholders but %(spider)s, %(run_id)s and %(time)s"
+        )
+    return value.strip()
+
+
 _PARSERS: dict[str, Parser] = {
     "record": _choice(RecordLevel),
     "body": _choice(BodyMode),
@@ -228,6 +248,7 @@ _PARSERS: dict[str, Parser] = {
     "ignore_fields": _names,
     "empty_is_failure": _boolean,
     "dir": _folder,
+    "export_uri": _export_uri,
     "keep_runs": _whole_number(1),
     "max_body_kb": _whole_number(0),
     "max_run_mb": _whole_number(1),

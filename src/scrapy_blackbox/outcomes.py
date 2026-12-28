@@ -65,3 +65,5 @@ class BodyState(StrEnum):
     BUFFER_FULL = "buffer_full"
     CAP_REACHED = "cap_reached"
     OFF = "off"
+    # Its page is only in the export because it led to another one.
+    NOT_EXPORTED = "not_exported"

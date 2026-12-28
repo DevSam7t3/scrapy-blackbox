@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from argparse import Namespace
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from scrapy.settings import BaseSettings
 
 from scrapy_blackbox.config import Config
-from scrapy_blackbox.store.runs import Run, Status, folder_name, list_runs
+from scrapy_blackbox.store.reader import open_recording
+from scrapy_blackbox.store.runs import Run, Status, folder_name, list_runs, read_run
 
 # Exit codes
 FINE = 0
@@ -38,9 +39,13 @@ class Context:
     options: Namespace
     # The folder with one folder for each spider.
     folder: Path
+    # Where to write the result, if ``replay --watch`` started this command.
+    result_file: Path | None = None
 
     def runs_by_spider(self, spider: str | None = None) -> list[list[Run]]:
         """The runs of one spider, or of all, for each the newest first."""
+        if self.options.file:
+            return [[self._run_in_file(spider)]]
         if spider is not None:
             folders = [self.folder / folder_name(spider)]
         else:
@@ -49,6 +54,22 @@ class Context:
         if not found:
             raise CommandError(f"No recordings in {self.folder}")
         return found
+
+    def _run_in_file(self, spider: str | None) -> Run:
+        path = Path(self.options.file).expanduser()
+        if not path.is_file():
+            raise CommandError(f"There is no file {path}")
+        run = read_run(path)
+        if run.status is Status.UNREADABLE:
+            # Raises the reason.
+            with open_recording(path) as connection:
+                connection.execute("SELECT * FROM run").fetchall()
+            raise CommandError(f"{path} is not a complete recording")
+        recorded = run.row.get("spider")
+        if spider not in (None, recorded):
+            raise CommandError(f"{path} is a recording of {recorded}, not of {spider}")
+        run_id = run.row.get("run_id")
+        return replace(run, original_id=run_id if isinstance(run_id, str) else None)
 
     def runs_from_chosen(self, spider: str) -> list[Run]:
         """The run that the user chose, or else the newest, and all older ones."""

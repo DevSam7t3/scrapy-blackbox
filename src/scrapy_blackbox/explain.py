@@ -118,6 +118,8 @@ def _is_without_callback(first_attempt: Row, page: Row) -> bool:
 
 def gaps(run: Run) -> list[str]:
     """Why a request can be missing in a recording, although it took place."""
+    if _count(run, "exported_requests"):
+        return ["This export only has some pages. See the complete recording."]
     settings = json.loads(run.row["settings_json"] or "{}")
     found: list[str] = []
     if run.status is Status.RUNNING:
@@ -173,7 +175,9 @@ def _explain_request(
         return Answer.IGNORED, f"not downloaded: {request['error_text']}"
     if state == State.DROPPED:
         earlier = recording.earlier_with_same_fingerprint(request)
-        if earlier is None:
+        if earlier is None and _count(run, "exported_requests"):
+            notes += gaps(run)
+        elif earlier is None:
             notes.append(
                 "The first one is not in this run. With JOBDIR it can be in an "
                 "earlier one."

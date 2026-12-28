@@ -19,6 +19,7 @@ from scrapy_blackbox.commands.common import (
     CommandError,
     Context,
 )
+from scrapy_blackbox.commands.export import export
 from scrapy_blackbox.commands.replay import (
     argument,
     not_empty,
@@ -28,6 +29,11 @@ from scrapy_blackbox.commands.replay import (
 from scrapy_blackbox.commands.runs import runs
 from scrapy_blackbox.commands.show import show
 from scrapy_blackbox.commands.text import json_text, printable
+from scrapy_blackbox.commands.watch import (
+    RESULT_FILE,
+    end_with_parent,
+    write_result,
+)
 from scrapy_blackbox.commands.why import why
 from scrapy_blackbox.config import Config, recordings_folder
 from scrapy_blackbox.store.reader import RecordingError
@@ -42,7 +48,11 @@ SUBCOMMANDS: dict[str, tuple[Subcommand, range]] = {
     "show": (show, range(1, 3)),
     "replay": (replay_command, range(1, 2)),
     "accept": (accept, range(1, 2)),
+    "export": (export, range(1, 2)),
 }
+
+# These work on all recordings of a spider.
+ONLY_WITH_FOLDER = ("clean", "accept")
 
 DESCRIPTION = """
 runs [spider]: list the recordings.
@@ -53,6 +63,8 @@ replay <spider>: run the current code on the saved pages, without the network, a
     show what is different.
 accept <spider>: the site really changed, so make the newest run the new normal for
     warnings about empty fields.
+export <spider>: write the recording to one file, for another computer. With options
+    such as --failed, only these pages and what belongs to them.
 """
 
 
@@ -78,6 +90,18 @@ class BlackboxCommand(ScrapyCommand):
         super().add_options(parser)
         group = parser.add_argument_group(title="Recordings")
         group.add_argument("--dir", help="folder with the recordings")
+        group.add_argument(
+            "--file",
+            type=not_empty,
+            help="one recording, such as an export, instead of the folder",
+        )
+        group.add_argument(
+            "-o",
+            "--output",
+            metavar="FILE",
+            type=not_empty,
+            help="export: the new file",
+        )
         group.add_argument("--json", action="store_true", help="print JSON")
         group.add_argument(
             "--run",
@@ -100,7 +124,7 @@ class BlackboxCommand(ScrapyCommand):
             help="clean: delete every run that has ended, also protected ones",
         )
 
-        group = parser.add_argument_group(title="Which pages to replay, and how")
+        group = parser.add_argument_group(title="Pages to replay or export")
         group.add_argument("--url", type=not_empty, help="only this page")
         group.add_argument(
             "--callback", metavar="NAME", type=not_empty, help="only its pages"
@@ -130,6 +154,11 @@ class BlackboxCommand(ScrapyCommand):
             help="replace an argument of the recorded spider",
         )
         group.add_argument(
+            "--watch",
+            action="store_true",
+            help="replay again each time you save the code, at most 20 pages",
+        )
+        group.add_argument(
             "--no-spider-middlewares",
             action="store_true",
             help="without the spider middlewares of the project",
@@ -150,8 +179,20 @@ class BlackboxCommand(ScrapyCommand):
             config = Config.from_settings(self.settings)
         except ValueError as error:
             raise UsageError(str(error), print_help=False) from error
+        if opts.file and name in ONLY_WITH_FOLDER:
+            raise UsageError(f"{name} does not work with --file", print_help=False)
         folder = Path(opts.dir) if opts.dir else recordings_folder(config)
-        context = Context(self.settings, config, opts, folder)
+        # Removed, so that programs which the spider starts do not see it.
+        result_file = os.environ.pop(RESULT_FILE, None)
+        if result_file is not None:
+            end_with_parent()
+        context = Context(
+            self.settings,
+            config,
+            opts,
+            folder,
+            None if result_file is None else Path(result_file),
+        )
         if isinstance(sys.stdout, TextIOWrapper):
             # Not every terminal can show every character.
             sys.stdout.reconfigure(errors="replace")
@@ -168,7 +209,9 @@ def _call(subcommand: Subcommand, context: Context, arguments: list[str]) -> int
     try:
         return subcommand(context, arguments)
     except (CommandError, RecordingError) as error:
-        if context.options.json:
+        if context.result_file is not None:
+            write_result(context.result_file, {"error": str(error)}, error)
+        elif context.options.json:
             details = error.details if isinstance(error, CommandError) else {}
             print(json_text({"error": str(error)} | details))
         else:

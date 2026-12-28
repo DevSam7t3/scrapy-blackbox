@@ -91,10 +91,12 @@ class Run:
     # Callbacks with at least one good page that a replay can use.
     good_callbacks: frozenset[str] = frozenset()
     fill_counts: dict[ItemKind, FillCounts] = field(default_factory=dict)
+    # Set if the file has another name than the run, such as an export.
+    original_id: str | None = None
 
     @property
     def id(self) -> str:
-        return self.path.stem
+        return self.original_id or self.path.stem
 
     @property
     def dropped_fields(self) -> list[str]:
@@ -132,7 +134,7 @@ def folder_name(spider_name: str) -> str:
 def list_runs(folder: Path) -> list[Run]:
     """The recordings in the folder of a spider, the newest first."""
     # The names start with the time in UTC.
-    return [_read_run(path) for path in sorted(folder.glob("*.db"), reverse=True)]
+    return [read_run(path) for path in sorted(folder.glob("*.db"), reverse=True)]
 
 
 def list_finished_runs(folder: Path) -> list[Run]:
@@ -142,7 +144,7 @@ def list_finished_runs(folder: Path) -> list[Run]:
     """
     paths = sorted(folder.glob("*.db"), reverse=True)
     has_ended = (path for path in paths if not Path(f"{path}-wal").exists())
-    runs = (_read_run(path, only_counts=True) for path in has_ended)
+    runs = (read_run(path, only_counts=True) for path in has_ended)
     return [run for run in runs if run.status is Status.FINISHED]
 
 
@@ -254,7 +256,8 @@ def clean_folder(folder: Path, keep: int) -> None:
             logger.info("Deleted the old recording %s", run.path)
 
 
-def _read_run(path: Path, *, only_counts: bool = False) -> Run:
+def read_run(path: Path, *, only_counts: bool = False) -> Run:
+    """Read a recording. A damaged one has the status ``UNREADABLE``."""
     size = 0
     try:
         size = path.stat().st_size

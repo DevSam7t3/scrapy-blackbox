@@ -52,6 +52,7 @@ BODY_TEXTS = {
         "not saved, because the recording is too large. See BLACKBOX_MAX_RUN_MB"
     ),
     BodyState.OFF: "not saved, because the settings or the request asked for that",
+    BodyState.NOT_EXPORTED: "not in this export, and neither are its items",
 }
 
 
@@ -90,7 +91,8 @@ def _replay_command(context: Context, spider: str, explanation: Explanation) -> 
         words += ["--request", explanation.request["id"]]
     else:
         words += ["--url", explanation.request["url"]]
-    for name, value in (("--run", options.run), ("--dir", options.dir)):
+    names = ("run", "dir", "file")
+    for name, value in ((f"--{name}", getattr(options, name)) for name in names):
         words += [name, value] if value else []
     return one_line(shlex.join(words))
 
