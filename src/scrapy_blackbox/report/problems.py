@@ -8,6 +8,7 @@ from enum import StrEnum
 from scrapy_blackbox.explain import Answer, Result
 from scrapy_blackbox.inputs import callback_text
 from scrapy_blackbox.outcomes import ItemOutcome, State
+from scrapy_blackbox.store.queries import Row
 
 
 class Tone(StrEnum):
@@ -17,25 +18,33 @@ class Tone(StrEnum):
     GOOD = "good"
     # Scrapy left it out on purpose, such as a duplicate.
     SKIPPED = "skipped"
-    # The recording does not say how it ended.
+    # It did not get to its end, for example because the crawl was stopped.
     OPEN = "open"
 
 
-TONES = {
-    Answer.WORKED: Tone.GOOD,
-    Answer.CONTINUED: Tone.GOOD,
-    Answer.FILTERED: Tone.SKIPPED,
-    Answer.OFFSITE: Tone.SKIPPED,
-    Answer.DUPLICATE: Tone.SKIPPED,
-    Answer.IGNORED: Tone.SKIPPED,
-    Answer.NOT_DOWNLOADED: Tone.OPEN,
-    Answer.UNFINISHED: Tone.OPEN,
-    Answer.UNKNOWN: Tone.OPEN,
-}
+# The callback of requests that a callback awaited, or that Scrapy made for itself, such
+# as robots.txt.
+WITHOUT_CALLBACK = "NO_CALLBACK"
 
 
-def tone_of(result: Result) -> Tone:
-    return TONES.get(result.answer, Tone.BAD)
+def tone_of(row: Row, *, is_continued: bool = False) -> Tone:
+    """How a request went, by its saved columns and those of its page.
+
+    The whole report uses this one answer, so that its numbers always agree.
+    """
+    if row["reasons_json"] is not None:
+        if row["reasons_json"] != "[]":
+            return Tone.BAD
+        return Tone.GOOD if row["is_finished"] else Tone.OPEN
+    match row["state"]:
+        case State.DROPPED | State.OFFSITE | State.YIELDED:
+            return Tone.SKIPPED
+        case State.SCHEDULED | State.DOWNLOADING:
+            return Tone.OPEN
+        case State.FAILED if not is_continued:
+            return Tone.BAD
+        case _:
+            return Tone.GOOD
 
 
 def problem_title(result: Result) -> str:
@@ -81,15 +90,3 @@ def _lost_title(result: Result) -> str:
     if ItemOutcome.DROPPED in outcomes:
         return "A pipeline dropped items"
     return "A middleware removed items"
-
-
-def is_awaited_or_internal(callback: str | None) -> bool:
-    """Requests that no callback of their own parses, such as robots.txt."""
-    return callback == "NO_CALLBACK"
-
-
-def is_failure(state: str, reasons: str | None, *, is_continued: bool) -> bool:
-    """A quick look at the saved columns, for choosing what goes into a report."""
-    if reasons is not None:
-        return reasons != "[]"
-    return state == State.FAILED and not is_continued

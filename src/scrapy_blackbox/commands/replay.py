@@ -30,7 +30,7 @@ from scrapy_blackbox.commands.common import (
     Context,
 )
 from scrapy_blackbox.commands.find import choose_pages
-from scrapy_blackbox.commands.report import create_report
+from scrapy_blackbox.commands.report import check_target, create_report
 from scrapy_blackbox.commands.watch import DEFAULT_LIMIT, watch, write_result
 from scrapy_blackbox.redact import REDACTED, is_redacted
 from scrapy_blackbox.replay import PageResult, ReplayOptions, ReplayReport, replay
@@ -98,6 +98,8 @@ def replay_command(context: Context, arguments: list[str]) -> int:
         context.runs_from_chosen(spider_name)
         return watch()
     run, *_ = context.runs_from_chosen(spider_name)
+    if context.options.html:
+        check_target(context)
     pages = choose_pages(context, run, spider_name)
     if context.result_file is not None and pages.limit is None:
         pages = replace(pages, limit=DEFAULT_LIMIT)

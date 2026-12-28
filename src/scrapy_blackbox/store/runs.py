@@ -71,6 +71,17 @@ SELECT
 """
 
 
+HAS_FAILURES = """
+SELECT EXISTS (
+    SELECT 1 FROM requests LEFT JOIN pages ON pages.request_id = requests.id
+    WHERE requests.callback != 'NO_CALLBACK' AND (
+        pages.reasons_json != '[]'
+        OR pages.id IS NULL AND requests.state = 'failed' AND requests.id NOT IN (
+            SELECT parent_id FROM requests
+            WHERE kind = 'retry' AND parent_id IS NOT NULL)))
+"""
+
+
 class Status(StrEnum):
     RUNNING = "running"
     FINISHED = "finished"
@@ -156,7 +167,10 @@ def count_rows(run: Run) -> dict[str, int]:
 
 
 def has_failures(run: Run) -> bool:
-    return count_rows(run)["failures"] > 0 or bool(run.dropped_fields)
+    """Whether a page of a callback failed, or a field was lost."""
+    with open_recording(run.path) as connection:
+        (has_failed,) = connection.execute(HAS_FAILURES).fetchone()
+    return bool(has_failed or run.dropped_fields)
 
 
 def protected_runs(runs: list[Run]) -> set[Path]:
@@ -243,6 +257,8 @@ def delete_run(run: Run) -> None:
         raise
     for suffix in ("", "-wal", "-shm"):
         run.path.with_name(run.path.name + suffix).unlink(missing_ok=True)
+    for unfinished in run.path.parent.glob(f".{run.path.stem}*.part"):
+        unfinished.unlink(missing_ok=True)
     for suffix in (".html", "-replay.html"):
         # Its reports are of no use without it.
         run.path.with_name(run.path.stem + suffix).unlink(missing_ok=True)

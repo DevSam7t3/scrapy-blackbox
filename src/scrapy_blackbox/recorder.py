@@ -233,13 +233,13 @@ class Recorder:
             self._count("rows_lost", self._writer.lost_rows)
         if is_complete:
             logger.info("Saved the recording %s", self._writer.path)
+        if self._uploader is not None:
+            await self._upload(self._uploader, spider)
         if self._config.report is not ReportMode.OFF:
             if is_asyncio_available():
                 await asyncio.to_thread(self._write_report, self._writer.path)
             else:
                 self._write_report(self._writer.path)
-        if self._uploader is not None:
-            await self._upload(self._uploader, spider)
 
     def _write_report(self, path: Path) -> None:
         """Write the HTML report next to the recording. Never raises an error."""

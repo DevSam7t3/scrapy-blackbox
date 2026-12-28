@@ -59,6 +59,8 @@ class Recording:
         """The requests that this one continues, the first one first, and itself."""
         attempts = [request]
         while (parent := self.request(attempts[0]["parent_id"])) is not None:
+            if not _can_continue(parent, attempts[0]):
+                break
             following = self._following(parent) or {}
             if following.get("id") != attempts[0]["id"] or parent in attempts:
                 break
@@ -138,3 +140,14 @@ class Recording:
 
     def _iterate(self, sql: str, values: Row) -> Iterator[Row]:
         return map(dict, self._connection.execute(sql, values))
+
+
+def _can_continue(earlier: Row, later: Row) -> bool:
+    """A quick look, because a page can have thousands of requests after it.
+
+    See ``Recording._following`` for the reasons.
+    """
+    if later["kind"] in (Kind.RETRY, Kind.REDIRECT):
+        return True
+    states = {Kind.CALLBACK: State.YIELDED, Kind.OTHER: State.DONE}
+    return bool(states.get(later["kind"]) == earlier["state"])

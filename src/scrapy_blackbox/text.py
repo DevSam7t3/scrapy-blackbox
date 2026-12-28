@@ -112,3 +112,11 @@ def own_frames(traceback: str) -> str:
         if not is_in_library:
             kept.append(line)
     return "".join(kept) if has_own_frame else traceback
+
+
+def decode_body(body: bytes, encoding: str | None) -> str:
+    """Decode a body. The encoding comes from a website, so it can be nonsense."""
+    try:
+        return body.decode(encoding or "utf-8", "replace")
+    except (LookupError, ValueError):
+        return body.decode("utf-8", "replace")

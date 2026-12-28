@@ -170,10 +170,10 @@ it in your browser. It works offline, and needs no server and no Python to look 
 To get a report after each crawl, set `BLACKBOX_REPORT` to `"failures"` (only if something
 went wrong) or `"always"`. It is saved next to the recording, and deleted with it.
 
-- If it gets larger than `BLACKBOX_REPORT_MAX_MB`, saved pages are left out first and good
-  requests next. The overview says how many. Failures come first.
-- `meta["blackbox"]` and rules can have `"report": True` to always include a request, or
-  `"report": False` to hide it.
+- It never gets larger than `BLACKBOX_REPORT_MAX_MB`. Saved pages are left out first and good
+  requests next, and failures stay the longest. The overview says how many are left out.
+- `meta["blackbox"]` and rules can have `"report": True` to put a request before all others,
+  or `"report": False` to hide it, also in the results of a replay.
 - Saved pages are shown without scripts, images and styles of the site, and cannot connect to
   anything.
 - The file holds the same private data as the recording. Use `--no-bodies` to leave the saved
@@ -405,7 +405,7 @@ yield Request(
 | `tags`, `note` | Labels of your own, shown by `why --json` |
 | `required` | Required fields for the items of this request, instead of the setting |
 | `redact` | More keys of `meta` and `cb_kwargs` to hide |
-| `report` | `True` or `False`: always or never show this request in a [report](#report) |
+| `report` | `True` or `False`: show this request first or never in a [report](#report) |
 | `inherit` | Pass these options on to the requests that the callback yields or awaits. Their own ones win. `key` and `note` are never passed on, and `redact` is added |
 
 Metadata cannot change the limits for safety: what is removed, and the size and type

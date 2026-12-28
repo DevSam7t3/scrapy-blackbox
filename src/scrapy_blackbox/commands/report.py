@@ -16,11 +16,19 @@ from scrapy_blackbox.text import json_text, one_line, size_text
 def report(context: Context, arguments: list[str]) -> int:
     (spider,) = arguments
     run, *_ = context.runs_from_chosen(spider)
+    check_target(context)
     target = create_report(context, run, spider)
     if context.options.json:
         size = target.stat().st_size
         print(json_text({"file": str(target), "run": run.id, "size": size}))
     return FINE
+
+
+def check_target(context: Context) -> None:
+    """Find out before any work that a file would be replaced."""
+    target = context.options.output
+    if target and Path(target).expanduser().exists():
+        raise CommandError(f"{target} exists already")
 
 
 def create_report(
@@ -30,8 +38,6 @@ def create_report(
     options = context.options
     name = f"{run.path.stem}{'' if replay is None else '-replay'}.html"
     target = Path(options.output).expanduser() if options.output else None
-    if target is not None and target.exists():
-        raise CommandError(f"{target} exists already")
     target = (target or run.path.with_name(name)).absolute()
     report_options = ReportOptions(
         choice=choose_pages(context, run, spider),

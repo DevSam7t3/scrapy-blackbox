@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from base64 import b64encode
@@ -10,12 +9,11 @@ from hashlib import sha256
 from html import escape
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 from scrapy_blackbox.report.collect import Contents, ReportOptions, collect
+from scrapy_blackbox.report.encode import json_in_html
 from scrapy_blackbox.store.runs import Run
-from scrapy_blackbox.text import without_special_numbers
 
 DEFAULT_OPTIONS = ReportOptions()
 
@@ -49,7 +47,7 @@ def render(contents: Contents) -> str:
         "script": script,
         # Only this script may run, and nothing that a saved page brings along.
         "script_hash": b64encode(sha256(script.encode()).digest()).decode("ascii"),
-        "data": _json_in_html(contents.data),
+        "data": json_in_html(contents.data),
         "bodies": "\n".join(
             f'<script type="text/plain" id="body-{escape(name)}">{body}</script>'
             for name, body in contents.bodies.items()
@@ -57,11 +55,3 @@ def render(contents: Contents) -> str:
     }
     # In one pass, so that nothing in the data can be taken for a part.
     return re.sub(r"\{\{(\w+)\}\}", lambda match: parts[match[1]], template)
-
-
-def _json_in_html(data: dict[str, Any]) -> str:
-    """JSON that cannot end the element it is in, whatever text it holds."""
-    text = json.dumps(without_special_numbers(data), separators=(",", ":"))
-    for character in "<>&":
-        text = text.replace(character, f"\\u{ord(character):04x}")
-    return text

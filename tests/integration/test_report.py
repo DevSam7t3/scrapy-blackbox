@@ -8,6 +8,9 @@ import re
 import shutil
 import stat
 import subprocess
+import time
+import zlib
+from base64 import b64decode
 from collections.abc import AsyncIterator, Callable, Iterator
 from html import unescape
 from pathlib import Path
@@ -15,11 +18,14 @@ from typing import Any, ClassVar
 
 import pytest
 from scrapy import Request
+from scrapy.exceptions import CloseSpider
 from scrapy.http import HtmlResponse, Response
+from scrapy.http.request import NO_CALLBACK
 
 from scrapy_blackbox.report import ReportOptions, write_report
 from scrapy_blackbox.report.collect import RESERVED_BYTES, collect
-from scrapy_blackbox.store.reader import PageChoice
+from scrapy_blackbox.report.encode import for_browser, json_in_html, pack_body
+from scrapy_blackbox.store.reader import PageChoice, open_recording
 from scrapy_blackbox.store.runs import delete_run, read_run
 from tests.commands import execute
 from tests.conftest import Crawl
@@ -86,9 +92,9 @@ def test_the_overview_counts_and_groups_the_problems(
     assert data["counts"] == {
         "pages": 5,
         "failed": 3,
+        "open": 0,
         "items": 2,
         "skipped": 1,
-        "requests": 7,
     }
     assert {(p["title"], p["callback"], p["count"]) for p in data["problems"]} == {
         ('"price" is empty', "parse_product", 1),
@@ -123,10 +129,12 @@ def test_the_limit_drops_bodies_first_and_then_good_requests(
 ) -> None:
     path = record(crawl, tmp_path)
     everything = data_of(path)
-    size = len(json.dumps(everything["requests"]))
+    others: dict[str, Any] = {"requests": [], "problems": [], "left_out": {}}
+    size = len(json_in_html(everything["requests"]))
+    reserved = RESERVED_BYTES + len(json_in_html(everything | others))
 
-    small = data_of(path, max_bytes=RESERVED_BYTES + size)
-    smaller = data_of(path, max_bytes=RESERVED_BYTES + size * 3 // 4)
+    small = data_of(path, max_bytes=reserved + size)
+    smaller = data_of(path, max_bytes=reserved + size * 3 // 4)
 
     assert everything["left_out"] == {"requests": 0, "bodies": 0, "hidden": 0}
     assert (small["left_out"]["requests"], small["left_out"]["bodies"]) == (0, 4)
@@ -168,7 +176,7 @@ def test_the_project_can_ask_for_a_page_or_hide_it(
 
     rules = [{"callback": "parse_list", "report": False}]
     path = record(crawl, tmp_path, ChoosingSpider, BLACKBOX_RULES=rules)
-    data = data_of(path, max_bytes=RESERVED_BYTES + 2500)
+    data = data_of(path, max_bytes=RESERVED_BYTES + 4500)
     text = json.dumps(data["requests"])
 
     # The list is only a place on the way, and says nothing about itself.
@@ -188,6 +196,166 @@ def test_a_recording_without_the_newest_column(crawl: Crawl, tmp_path: Path) -> 
         connection.execute("ALTER TABLE requests DROP COLUMN report")
 
     assert data_of(path)["counts"]["pages"] == 5
+
+
+class ChainSpider(SiteSpider):
+    """Each page leads to the next one."""
+
+    length = 800
+
+    async def start(self) -> AsyncIterator[Any]:
+        yield Request("http://shop.example/0", cb_kwargs={"number": 0})
+
+    def parse(self, response: Response, number: int) -> Iterator[Any]:
+        yield {"price": number}
+        if number < self.length:
+            next_number = {"number": number + 1}
+            url = f"http://shop.example/{number + 1}"
+            yield Request(url, cb_kwargs=next_number)
+
+
+def empty_page(request: Request) -> Response:
+    return HtmlResponse(request.url, body=b"<p>", encoding="utf-8", request=request)
+
+
+def test_a_long_chain_does_not_take_long(crawl: Crawl, tmp_path: Path) -> None:
+    path = record(crawl, tmp_path, ChainSpider, **offline(empty_page), DEPTH_LIMIT=0)
+
+    start = time.perf_counter()
+    data = data_of(path)
+
+    assert data["counts"]["pages"] == ChainSpider.length + 1
+    # Looking up the whole way for each page took longer than this.
+    assert time.perf_counter() - start < 2.5
+
+
+def test_pages_that_were_never_downloaded_did_not_work(
+    crawl: Crawl, tmp_path: Path
+) -> None:
+    class StoppedSpider(SiteSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(6):
+                yield Request(f"http://shop.example/{number}")
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            yield {"price": 1}
+            raise CloseSpider("enough")
+
+    settings = offline(empty_page) | {"CONCURRENT_REQUESTS": 1}
+    counts = data_of(record(crawl, tmp_path, StoppedSpider, **settings))["counts"]
+
+    assert counts["pages"] == 6
+    assert counts["open"] > 0
+    assert counts["failed"] == 0
+
+
+def test_an_awaited_download_is_no_page(crawl: Crawl, tmp_path: Path) -> None:
+    class AwaitingSpider(SiteSpider):
+        async def parse(self, response: Response) -> AsyncIterator[Any]:
+            assert self.crawler.engine is not None
+            request = Request("http://127.0.0.1:1/closed", callback=NO_CALLBACK)
+            try:
+                await self.crawler.engine.download_async(request)
+            except Exception:
+                yield {"price": 1}
+
+    path = record(crawl, tmp_path, AwaitingSpider, BLACKBOX_REPORT="failures")
+    data = data_of(path)
+
+    assert (data["counts"]["pages"], data["counts"]["failed"]) == (1, 0)
+    assert data["problems"] == []
+    assert not path.with_suffix(".html").exists()
+
+
+def test_the_problems_match_the_chosen_pages(crawl: Crawl, tmp_path: Path) -> None:
+    path = record(crawl, tmp_path)
+
+    for choice in (
+        PageChoice(only_failed=True),
+        PageChoice(only_failed=True, limit=1),
+        PageChoice(callback="parse_list"),
+    ):
+        data = data_of(path, choice=choice)
+        n_problems = sum(problem["count"] for problem in data["problems"])
+        assert n_problems == data["counts"]["failed"]
+        assert choice.limit is None or data["counts"]["pages"] == choice.limit
+
+
+def test_a_hidden_page_is_not_in_a_replay_either(crawl: Crawl, tmp_path: Path) -> None:
+    class HidingOneSpider(ShopSpider):
+        options: ClassVar[dict[str, Any]] = {"bad": {"report": False}}
+
+    path = record(crawl, tmp_path, HidingOneSpider)
+    with open_recording(path) as connection:
+        rows = connection.execute("SELECT id, url FROM requests").fetchall()
+    ids = {row["url"].rpartition("/")[2]: row["id"] for row in rows}
+    hidden_url = next(row["url"] for row in rows if row["url"].endswith("/p/bad"))
+    page = {
+        "outcome": "broken",
+        "callback": "parse_product",
+        "difference": "",
+        "different_items": [],
+        "lost_requests": [f"GET {hidden_url}"],
+        "new_requests": [],
+    }
+    replay_data = {
+        "counts": {"broken": 2, "same": 0},
+        "pages": [
+            page | {"request": ids["bad"], "url": hidden_url},
+            page | {"request": ids["list"], "url": "http://shop.example/list"},
+        ],
+    }
+
+    data = data_of(path, replay=replay_data)
+
+    assert "/p/bad" not in json.dumps(data)
+    assert data["replay"]["counts"]["broken"] == 1
+
+
+def test_markup_and_replays_count_for_the_limit(crawl: Crawl, tmp_path: Path) -> None:
+    class MarkupSpider(SiteSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            for _ in range(30):
+                # Each of these takes six characters in the file.
+                yield {"price": 1, "html": "<&>" * 10_000}
+
+    path = record(crawl, tmp_path, MarkupSpider)
+    values = {"before": {"html": "<" * 50_000}, "after": None}
+    pages = [
+        {
+            "request": str(number),
+            "outcome": "broken",
+            "different_items": [values],
+            "lost_requests": [],
+            "new_requests": [],
+        }
+        for number in range(30)
+    ]
+    limit = 1024 * 1024
+    options = ReportOptions(
+        max_bytes=limit, replay={"counts": {"broken": 30}, "pages": pages}
+    )
+    write_report(read_run(path), tmp_path / "r.html", options)
+
+    assert (tmp_path / "r.html").stat().st_size <= limit
+
+
+@pytest.mark.parametrize(
+    "encoding", ["cp932", "euc_jp", "cp949", "big5hkscs", "utf-16-le", "cp1252"]
+)
+def test_a_body_is_readable_in_every_browser(encoding: str) -> None:
+    text = "caf\xe9" if encoding == "cp1252" else "\u65e5\u672c"
+
+    packed = pack_body(zlib.compress(text.encode(encoding)), encoding)
+
+    assert zlib.decompress(b64decode(packed)).decode() == text
+
+
+def test_values_that_a_browser_would_change() -> None:
+    values = {"id": 12345678901234567891, "n": 5, "b": True, "t": "a\u202eb"}
+    shown = for_browser(values)
+
+    assert shown == {"id": "12345678901234567891", "n": 5, "b": True, "t": "a\ufffdb"}
 
 
 # The command, and the end of a crawl

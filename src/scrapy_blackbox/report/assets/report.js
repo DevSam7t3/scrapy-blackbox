@@ -100,11 +100,11 @@ const isEmpty = (value) =>
 const TONE_WORDS = {
   bad: "Needs attention",
   good: "Worked",
-  open: "Not clear",
+  open: "Not finished",
   skipped: "Skipped",
 };
 
-const linkTo = (request) => `#/request/${encodeURIComponent(request.id)}`;
+const linkTo = (request) => `#/request/${request.id}`;
 
 let toastTimer;
 function toast(text) {
@@ -116,6 +116,7 @@ function toast(text) {
 }
 
 async function copy(text) {
+  let isCopied = true;
   try {
     await navigator.clipboard.writeText(text);
   } catch {
@@ -124,10 +125,10 @@ async function copy(text) {
     area.value = text;
     document.body.append(area);
     area.select();
-    document.execCommand("copy");
+    isCopied = document.execCommand("copy");
     area.remove();
   }
-  toast("Copied. Paste it in the folder of your project.");
+  toast(isCopied ? "Copied. Paste it in the folder of your project." : `Copying is not allowed here: ${text}`);
 }
 
 const copyButton = (label, text, isPrimary) =>
@@ -150,24 +151,35 @@ function fold(title, aside, fill, isOpen = false) {
   return element;
 }
 
-/** Show a long list in parts, so that ten thousand rows stay quick. */
-function longList(entries, makeRow, className = "", part = PART) {
+/**
+ * Show a long list in parts, so that ten thousand rows stay quick.
+ * `memory.rows` is how many rows were open when the user left the list.
+ */
+function longList(entries, makeRow, { className = "", part = PART, memory = {} } = {}) {
   const list = h(`ul.rows${className}`);
   const more = h("button.button", { type: "button" });
   const holder = h("div", null, list, h("div.actions", null, more));
   let shown = 0;
-  const add = (moveFocus) => {
-    const next = entries.slice(shown, shown + part).map((entry) => h("li", null, makeRow(entry)));
+  const add = (count) => {
+    const next = entries.slice(shown, shown + count).map((entry) => h("li", null, makeRow(entry)));
     list.append(...next);
     shown += next.length;
+    memory.rows = shown;
     const left = entries.length - shown;
     more.parentElement.hidden = left <= 0;
     more.textContent = `Show ${format(Math.min(part, left))} more of ${format(left)}`;
-    if (moveFocus) next[0]?.querySelector("a, button")?.focus();
+    return next[0];
   };
-  more.addEventListener("click", () => add(true));
-  add(false);
+  more.addEventListener("click", () => add(part)?.querySelector("a, button")?.focus());
+  add(Math.max(part, memory.rows ?? 0));
   return holder;
+}
+
+/** One line for an address. If it is too long the middle goes, as the end tells more. */
+function addressLine(text, className = "") {
+  const end = text.length > 40 ? -24 : text.length;
+  return h(`span.address.recorded${className}`, { title: text },
+    h("span.address-start", null, text.slice(0, end)), end < 0 && h("span.address-end", null, text.slice(end)));
 }
 
 function requestRow(request) {
@@ -175,7 +187,7 @@ function requestRow(request) {
   return h("a.row", { href: linkTo(request) },
     icon(request.tone, `tone-${request.tone}`),
     h("span.row-main", null,
-      h("span.row-title.one-line.recorded", { title: request.url }, shortUrl(request)),
+      addressLine(shortUrl(request), ".row-title"),
       h("span.row-text.one-line.recorded", null, h("span.unseen", null, `${TONE_WORDS[request.tone]}: `), text)),
     h("span.row-end", null, request.callback),
     icon("chevron", "chevron"));
@@ -195,15 +207,12 @@ function resultText(request) {
 // Overview
 
 function overview() {
-  const { run, counts } = data;
-  const failed = counts.failed;
+  const { run } = data;
   document.title = `${run.spider}: crawl report`;
   return [
     h("p.eyebrow", null, runLine()),
-    h("h1", null, failed
-      ? `${format(failed)} of ${plural(counts.pages, "page")} need${failed === 1 ? "s" : ""} attention`
-      : counts.pages ? `All ${plural(counts.pages, "page")} worked` : "Nothing was recorded"),
-    h("p.lead", null, leadText(failed)),
+    h("h1", null, verdict()),
+    h("p.lead", null, leadText()),
     data.warnings.map((warning) => notice("bad", h("strong", null, "A field got lost"), recorded(warning))),
     data.gaps.length > 0 && notice("open", h("strong", null, "This recording is not complete"), ...data.gaps),
     data.problems.length > 0 && problemSection(),
@@ -225,11 +234,32 @@ function runLine() {
   return parts.join("  ·  ");
 }
 
-function leadText(failed) {
-  if (!failed) return "Every page that the spider asked for was downloaded and parsed.";
-  const count = data.problems.length;
-  if (count < 2) return "They all have the same problem. Open it to see the pages.";
-  return `There are ${count} different problems. The most frequent one comes first.`;
+/** The one sentence to read first. It must never sound better than the crawl was. */
+function verdict() {
+  const { pages: all, failed, open } = data.counts;
+  if (!all) return "No page was recorded";
+  if (failed) return `${format(failed)} of ${plural(all, "page")} need${failed === 1 ? "s" : ""} attention`;
+  if (open) return `${format(open)} of ${plural(all, "page")} ${open === 1 ? "was" : "were"} not finished`;
+  return all === 1 ? "The page worked" : `All ${format(all)} pages worked`;
+}
+
+function leadText() {
+  const { pages: all, failed, open } = data.counts;
+  const parts = [];
+  if (!all) {
+    parts.push(data.is_part ? "Nothing fits the options of this report." : "The crawl ended before a page, or its level saves none.");
+  } else if (failed) {
+    const count = data.problems.length;
+    if (count > 1) parts.push(`There are ${format(count)} different problems. The most frequent one comes first.`);
+    else if (count && failed > 1) parts.push("They all have the same problem.");
+    if (open) parts.push(`${plural(open, "more page")} ${open === 1 ? "was" : "were"} not finished before the crawl ended.`);
+  } else if (open) {
+    parts.push(`The crawl ended before.${all > open ? ` The other ${format(all - open)} worked.` : ""}`);
+  } else if (!data.is_part) {
+    parts.push("Every page that the spider asked for was downloaded and parsed.");
+  }
+  if (all && data.is_part) parts.push("This report only has the pages that its options chose.");
+  return parts.join(" ");
 }
 
 function problemSection() {
@@ -290,9 +320,9 @@ function callbackTable() {
 function aboutSection() {
   const { left_out: left, run } = data;
   const missing = [
-    left.requests > 0 && `${plural(left.requests, "request")} are not in this report.`,
-    left.bodies > 0 && `${plural(left.bodies, "saved page")} are left out, so they have no preview.`,
-    left.hidden > 0 && `${plural(left.hidden, "request")} are hidden, because the project asked for that.`,
+    left.requests > 0 && `${plural(left.requests, "request")} left out to keep the report small.`,
+    left.bodies > 0 && data.has_bodies && `${plural(left.bodies, "saved page")} left out, so there is no preview of ${left.bodies === 1 ? "it" : "them"}.`,
+    left.hidden > 0 && `${plural(left.hidden, "request")} hidden, because the project asked for that.`,
   ].filter(Boolean);
   const facts = {
     "Run": run.id,
@@ -303,100 +333,107 @@ function aboutSection() {
   };
   return h("section.low", null,
     h("h2", null, "About this report"),
-    missing.length > 0 && h("p", null, missing.join(" "), " The recording has everything."),
-    h("p.gap.quiet", null, "It can hold private data from the pages and items. Make one without saved pages before you share it: ",
-      h("span.mono", null, "--no-bodies")),
+    missing.length > 0 && h("p", null, missing.join(" "), " The recording still has what was saved."),
+    h("p.gap.quiet", null, "It can hold private data from the pages and items. ",
+      data.has_bodies ? ["Before you share it, make one without saved pages: ", h("span.mono", null, "--no-bodies")] : "The saved pages are not in it, but the items are."),
     h("div.folds", null, fold("Run and versions", null, () => valueList(facts))));
 }
 
-// Requests
+// Lists
 
-function listLink(filters) {
+function address(view, filters) {
   const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value));
-  return `#/requests${query.size ? `?${query}` : ""}`;
+  return `#/${view}${query.size ? `?${query}` : ""}`;
 }
 
-const SHOWN = {
-  bad: "Needs attention",
-  good: "Worked",
-  other: "Skipped or not clear",
-  all: "All",
-};
+const listLink = (filters) => address("requests", filters);
 
-const isShown = (request, show) =>
-  show === "all" || request.tone === show || (show === "other" && ["open", "skipped"].includes(request.tone));
+const isOther = (tone) => tone === "open" || tone === "skipped";
 
-function requestList(query) {
-  document.title = `Pages, ${data.run.spider}`;
-  const hasProblems = pages.some((request) => request.tone === "bad");
-  const filters = {
-    show: query.get("show") || (query.get("problem") || hasProblems ? "bad" : "all"),
-    q: query.get("q") ?? "",
-    problem: query.get("problem") ?? "",
-    callback: query.get("callback") ?? "",
-    host: query.get("host") ?? "",
-    status: query.get("status") ?? "",
-    tag: query.get("tag") ?? "",
-  };
+const STATES = [
+  ["bad", "Needs attention", (tone) => tone === "bad"],
+  ["good", "Worked", (tone) => tone === "good"],
+  ["other", "Skipped or not finished", isOther],
+  ["all", "All", () => true],
+];
+
+/**
+ * A list with a search and filters. What needs attention is shown first.
+ *
+ * Each entry has a `tone`. `choices` are the filters that few people need: a name, a
+ * label, and what an entry has for it.
+ */
+function listView({ view, title, searchLabel, noun, entries, textOf, row, choices, query, memory }) {
+  document.title = `${title}, ${data.run.spider}`;
+  const hasProblems = entries.some((entry) => entry.tone === "bad");
+  const filters = { show: query.get("show") || (hasProblems ? "bad" : "all"), q: query.get("q") ?? "" };
+  for (const { name } of choices) filters[name] = query.get(name) ?? "";
   const results = h("div");
-  const chips = h("div.chips", { role: "group", "aria-label": "Which pages" });
+  const chips = h("div.chips", { role: "group", "aria-label": `Which ${noun}s` });
 
-  const fits = (request, show) => {
-    const text = `${request.url} ${request.key ?? ""}`.toLowerCase();
-    return isShown(request, show) &&
-      (!filters.q || text.includes(filters.q.toLowerCase())) &&
-      (!filters.problem || request.problem === filters.problem) &&
-      (!filters.callback || request.callback === filters.callback) &&
-      (!filters.host || request.host === filters.host) &&
-      (!filters.status || String(request.status ?? "none") === filters.status) &&
-      (!filters.tag || request.tags.includes(filters.tag));
-  };
+  const chip = ([show, label, , count]) => h("button.chip", {
+    type: "button", "data-show": show, "aria-pressed": String(filters.show === show),
+    onclick: () => { filters.show = show; change(); chips.querySelector(`[data-show="${show}"]`).focus(); },
+  }, `${label} `, h("span.number", null, format(count)));
 
-  const update = () => {
+  const update = (rows) => {
     // Kept in the address, so that "back" and a bookmark show the same list.
-    history.replaceState(null, "", listLink(filters));
-    const numbers = Object.keys(SHOWN).map((show) => [show, pages.filter((request) => fits(request, show)).length]);
-    // A choice without any page would only be in the way.
-    chips.replaceChildren(...numbers.filter(([show, count]) => count || show === filters.show).map(([show, count]) =>
-      h("button.chip", { type: "button", "aria-pressed": String(filters.show === show),
-        onclick: () => { filters.show = show; update(); } },
-      `${SHOWN[show]} `, h("span.number", null, format(count)))));
-    const found = pages.filter((request) => fits(request, filters.show));
-    results.replaceChildren(found.length ? longList(found, requestRow) : h("div.empty", null,
-      h("h3", null, "No page fits"),
-      h("p", null, "Try another word, or show all pages."),
-      h("div.actions", null, h("a.button", { href: listLink({ show: "all" }) }, "Show all pages"))));
+    lastList = { title, link: address(view, filters) };
+    history.replaceState(history.state, "", lastList.link);
+    current.hash = lastList.link;
+    const word = filters.q.toLowerCase();
+    const fitting = entries.filter((entry) => (!word || textOf(entry).includes(word)) &&
+      choices.every(({ name, valuesOf }) => !filters[name] || valuesOf(entry).includes(filters[name])));
+    const states = STATES.map((state) => [...state, fitting.filter((entry) => state[2](entry.tone)).length]);
+    // A choice without any entry would only be in the way.
+    chips.replaceChildren(...states.filter(([show, , , count]) => count || show === filters.show).map(chip));
+    const isShown = (STATES.find(([show]) => show === filters.show) ?? STATES.at(-1))[2];
+    const found = fitting.filter((entry) => isShown(entry.tone));
+    memory.rows = rows;
+    results.replaceChildren(found.length ? longList(found, row, { memory }) : h("div.empty", null,
+      h("h2", null, `No ${noun} ${entries.length ? "fits" : "was recorded"}`),
+      entries.length > 0 && h("div.actions", null, h("a.button", { href: address(view, { show: "all" }) }, `Show all ${noun}s`))));
   };
+  const change = () => update(0);
 
   let timer;
-  const search = h("input", { type: "search", id: "search", value: filters.q, autocomplete: "off",
-    oninput: (event) => { clearTimeout(timer); timer = setTimeout(() => { filters.q = event.target.value; update(); }, 150); } });
-  const choice = (name, label, values) => values.length > 1 && h("label.field", null, h("span", null, label),
-    h("select", { onchange: (event) => { filters[name] = event.target.value; update(); } },
-      h("option", { value: "" }, "All"),
-      values.map((value) => h("option", { value, selected: value === filters[name] }, value))));
-  const distinct = (values) => [...new Set(values)].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  const more = [
-    choice("callback", "Callback", distinct(pages.map((request) => request.callback))),
-    choice("status", "Status", distinct(pages.map((request) => String(request.status ?? "none")))),
-    choice("host", "Site", distinct(pages.map((request) => request.host))),
-    choice("tag", "Tag", distinct(pages.flatMap((request) => request.tags))),
-    choice("problem", "Problem", distinct(data.problems.map((problem) => problem.title))),
-  ].filter(Boolean);
-  const isFiltered = ["callback", "status", "host", "tag"].some((name) => filters[name]);
+  const search = h("input", { type: "search", value: filters.q, autocomplete: "off",
+    oninput: (event) => { clearTimeout(timer); timer = setTimeout(() => { filters.q = event.target.value; change(); }, 150); } });
+  const selects = choices.map(({ name, label, valuesOf }) => {
+    const values = [...new Set(entries.flatMap(valuesOf))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    return values.length > 1 && h("label.field", null, h("span", null, label),
+      h("select", { onchange: (event) => { filters[name] = event.target.value; change(); } },
+        h("option", { value: "" }, "All"),
+        values.map((value) => h("option", { value, selected: value === filters[name] }, value))));
+  }).filter(Boolean);
+  const isFiltered = choices.some(({ name }) => name !== "problem" && filters[name]);
 
-  update();
+  update(memory.rows);
   return [
-    h("h1.long", null, filters.problem || "Pages"),
+    h("h1.long.recorded", null, filters.problem || title),
     h("div.tools", null,
-      h("label.field", null, h("span", null, "Search in the addresses"), search),
+      h("label.field", null, h("span", null, searchLabel), search),
       chips,
-      more.length > 0 && h("details", { open: isFiltered && !filters.problem },
+      selects.length > 0 && h("details", { open: isFiltered && !filters.problem },
         h("summary", null, icon("chevron", "chevron"), "More filters"),
-        h("div.filters", null, more))),
+        h("div.filters", null, selects))),
     h("section.near", { "aria-label": "Results" }, results),
   ];
 }
+
+const requestList = (query, memory) => listView({
+  view: "requests", title: "Pages", noun: "page", searchLabel: "Search by address", query, memory,
+  entries: pages,
+  textOf: (request) => (request.text ??= `${request.url} ${request.key ?? ""}`.toLowerCase()),
+  row: requestRow,
+  choices: [
+    { name: "callback", label: "Callback", valuesOf: (request) => [request.callback] },
+    { name: "status", label: "Status", valuesOf: (request) => [String(request.status ?? "none")] },
+    { name: "host", label: "Site", valuesOf: (request) => [request.host] },
+    { name: "tag", label: "Tag", valuesOf: (request) => request.tags },
+    { name: "problem", label: "Problem", valuesOf: (request) => (request.problem ? [request.problem] : []) },
+  ],
+});
 
 // One request
 
@@ -405,50 +442,78 @@ function requestDetails(id, query) {
   if (!request || request.is_hidden) return notFound("This page is not in the report.");
   document.title = `${shorten(shortUrl(request), 60)}, ${data.run.spider}`;
   const replayed = replayOf.get(id);
-  const isOpenable = /^https?:\/\//i.test(request.url);
+  const { page } = request;
+  const saved = page && h("section", null, h("h2", null, "Saved page"),
+    h("div.folds", null, fold(page.body ? "Look at the page" : "Why it is not here", page.body && fileSize(page.size),
+      () => savedPage(page), query.get("show") === "page")));
+  const openSaved = () => {
+    saved.querySelector("details").open = true;
+    saved.scrollIntoView();
+    saved.querySelector("summary").focus({ preventScroll: true });
+  };
   return [
-    h("a.back", { href: lastList }, icon("back"), "Pages"),
-    h("p.eyebrow.recorded", null, isOpenable
-      ? h("a", { href: request.url, target: "_blank", rel: "noopener noreferrer" }, request.url)
-      : request.url),
+    h("a.back", { href: lastList.link, onclick: goBack }, icon("back"), lastList.title),
     h("h1.long.recorded", null, headline(request)),
     h("p.lead", null, h("span.badge", { class: `badge tone-${request.tone}` }, icon(request.tone), TONE_WORDS[request.tone]),
       `${request.callback || "no callback"}, ${request.tone === "good" ? resultText(request) : `status ${request.status ?? "unknown"}`}`),
-    request.command && h("div.actions", null, copyButton("Copy replay command", request.command, true)),
+    h("p.small.gap", null, siteLink(request.url)),
+    h("div.actions", null,
+      request.command && copyButton("Copy replay command", request.command, true),
+      page?.body && h("button.button", { type: "button", onclick: openSaved }, "See the page")),
     request.notes.length > 0 && notice("info", ...request.notes.map((note) => recorded(note))),
     replayed && replayed.outcome !== "same" && h("section", null,
       h("h2", null, "After your last change"),
-      h("p.recorded", null, sentence(replayed.difference)), replayDetails(replayed)),
+      h("p.recorded", null, replayed.difference), replayDetails(replayed)),
     errorSection(request),
     itemSection(request),
     pathSection(request),
+    saved,
     h("section.low", null,
-      h("h2", null, "More about this page"),
+      h("h2", null, "Technical details"),
       h("div.folds", null,
         attemptList(request) && request.answer !== "download_failed" &&
           fold("Attempts", String(request.attempts.length), () => attemptList(request)),
-        request.page && fold("Saved page", savedAside(request.page), () => savedPage(request.page), query.get("show") === "page"),
         fold("Time", null, () => timing(request)),
         Object.entries(request.details).map(([name, values]) => fold(name, null, () => valueList(values))))),
   ];
 }
 
-const sentence = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+/** Go back to the same place of the list, if the user came from there. */
+function goBack(event) {
+  if (cameFrom !== lastList.link || event.metaKey || event.ctrlKey || event.shiftKey) return;
+  event.preventDefault();
+  history.back();
+}
+
+function siteLink(url) {
+  const isOpenable = /^https?:\/\//i.test(url);
+  const make = (text) => (isOpenable
+    ? h("a.recorded", { href: url, target: "_blank", rel: "noopener noreferrer" }, text) : recorded(text));
+  if (url.length <= 160) return make(url);
+  const holder = h("span", null, make(`${url.slice(0, 140)}…`), " ");
+  holder.append(h("button.link", { type: "button", onclick: () => holder.replaceChildren(make(url)) }, "Show all"));
+  return holder;
+}
+
+/** Names from the code keep their first letter. */
+const sentence = (text, request) =>
+  (request.callback && text.startsWith(request.callback) ? text : text.charAt(0).toUpperCase() + text.slice(1));
 
 function headline(request) {
-  if (request.answer === "worked" && request.page) return "Everything worked";
-  return shorten(sentence(request.problem ?? request.summary), 200);
+  // That it worked is right below. The address tells which page it is.
+  if (request.tone === "good") return shorten(shortUrl(request), 120);
+  return shorten(sentence(request.problem ?? request.summary, request), 200);
 }
 
 /** Only what the headline and the items do not say already. */
 function errorSection(request) {
   if (request.tone !== "bad") return null;
   const isDownload = request.answer === "download_failed";
-  const tracebacks = request.errors.filter((error) => error.stage !== "download" && error.traceback);
+  const tracebacks = request.errors.filter((error) => error.traceback);
   if (request.answer === "missing_field" && !tracebacks.length) return null;
   return h("section", null,
     h("h2", null, "What happened"),
-    h("p.recorded", null, sentence(shorten(request.summary, 600))),
+    h("p.recorded", null, sentence(shorten(request.summary, tracebacks.length ? 200 : 600), request)),
     tracebacks.map((error) => h("pre.recorded", { tabindex: "0", "aria-label": `Error in the ${error.stage}` }, error.traceback)),
     isDownload && attemptList(request));
 }
@@ -469,34 +534,49 @@ function itemSection(request) {
   const items = [...request.items].sort((a, b) => order(a) - order(b));
   return h("section", null,
     h("h2", null, items.length === 1 ? "The item" : `${format(items.length)} items`),
-    items.slice(0, 3).map((item) => itemCard(item)),
-    items.length > 3 && h("div.folds", null,
-      fold(plural(items.length - 3, "more item"), null, () => items.slice(3).map((item) => itemCard(item)))));
+    itemCard(items[0]),
+    items.length > 1 && h("div.folds", null,
+      fold(plural(items.length - 1, "more item"), null, () => longList(items.slice(1), itemCard, { className: ".cards", part: 10 }))));
 }
 
 const OUTCOME_WORDS = {
-  scraped: ["good", "Exported"],
+  scraped: ["good", "Scraped"],
   dropped: ["bad", "Dropped by a pipeline"],
   error: ["bad", "Failed in a pipeline"],
   filtered: ["skipped", "Removed by a middleware"],
   unfinished: ["open", "Not finished"],
 };
 
+const FEW_FIELDS = 12;
+
 function itemCard(item) {
   const [tone, word] = OUTCOME_WORDS[item.outcome] ?? ["open", "Result unknown"];
   const missing = new Set(item.missing);
-  const values = Object.entries(item.values ?? {}).sort(([a], [b]) => missing.has(b) - missing.has(a));
-  for (const name of missing) if (!(name in (item.values ?? {}))) values.unshift([name, null]);
+  const final = (name) => (item.final && Object.hasOwn(item.final, name) ? item.final[name] : undefined);
+  const known = item.values ?? {};
+  const names = [...new Set([...missing, ...Object.keys(known)])];
+  // First what is missing, then what the pipelines changed, then the others.
+  const order = (name) => (missing.has(name) ? 0 : final(name) !== undefined ? 1 : 2);
+  names.sort((a, b) => order(a) - order(b));
+
+  const row = (name) => {
+    const value = Object.hasOwn(known, name) ? known[name] : null;
+    const changed = final(name);
+    return h(missing.has(name) ? "div.is-missing" : "div", null, h("dt.recorded", null, name),
+      h("dd.recorded", null, longText(missing.has(name) && isEmpty(value) ? "missing" : valueText(value)),
+        changed !== undefined && h("div.small.quiet", null, "After the pipelines: ", longText(valueText(changed)))));
+  };
+  const list = h("dl.values", null, names.slice(0, FEW_FIELDS).map(row));
+  const more = h("button.link.gap", { type: "button",
+    onclick: () => { list.append(...names.slice(FEW_FIELDS).map(row)); more.remove(); } }, `Show all ${names.length} fields`);
   return h("div.item", null,
     h("div.item-head", null, h("h3.recorded", null, item.class),
-      h("span.badge", { class: `badge tone-${tone}` }, icon(tone), word)),
+      // Green next to a missing field would say two things at once.
+      h("span.badge", { class: `badge tone-${missing.size && tone === "good" ? "skipped" : tone}` },
+        !(missing.size && tone === "good") && icon(tone), word)),
     item.reason && h("p.recorded.small", null, item.reason),
-    values.length ? h("dl.values", null, values.map(([name, value]) => {
-      const changed = item.final && name in item.final;
-      return h(missing.has(name) ? "div.is-missing" : "div", null, h("dt.recorded", null, name),
-        h("dd.recorded", null, longText(missing.has(name) && isEmpty(value) ? "missing" : valueText(value)),
-          changed && h("div.small.quiet", null, "After the pipelines: ", longText(valueText(item.final[name])))));
-    })) : h("p.quiet.small", null, "The values were not saved at this level."));
+    names.length ? list : h("p.quiet.small", null, "The values were not saved at this level."),
+    names.length > FEW_FIELDS && more);
 }
 
 function longText(text) {
@@ -527,6 +607,7 @@ function pathSection(request) {
   }
   return h("section", null,
     h("h2", null, "How the spider got here"),
+    way[0].way_note && h("p", null, way[0].way_note),
     list,
     children.length > 0 && h("div.folds", null,
       fold("Where it went from here", plural(children.length, "request"), () => tree(children))));
@@ -535,9 +616,10 @@ function pathSection(request) {
 /** The requests that a page led to. Each can be opened to see its own. */
 function tree(children) {
   return longList(children, (child) => {
-    const own = childrenOf.get(child.id)?.length ?? 0;
-    return own ? h("div", null, requestRow(child),
-      fold(`${plural(own, "request")} from there`, null, () => tree(childrenOf.get(child.id)))) : requestRow(child);
+    const own = childrenOf.get(child.id) ?? [];
+    const row = child.is_hidden ? h("div.row.quiet", null, "A hidden request") : requestRow(child);
+    return h("div", null, row,
+      own.length > 0 && fold(`${plural(own.length, "request")} from there`, null, () => tree(own)));
   });
 }
 
@@ -557,17 +639,15 @@ function valueList(values) {
 
 // Saved pages
 
-const savedAside = (page) => (page.body ? fileSize(page.size) : "not in this report");
-
 // A frame without rights cannot run scripts, but some tags could still connect.
 const TAGS_THAT_CONNECT = /<(?=(?:link|meta|base|iframe|frame|object|embed|portal)\b)/gi;
 
 function savedPage(page) {
   if (!page.body) {
-    const reason = page.is_saved
+    const reason = data.has_bodies
       ? "It was left out to keep the report small. The recording has it."
-      : `The page is ${page.body_text}.`;
-    return h("p.quiet", null, reason);
+      : "This report was made without saved pages. The recording has it.";
+    return h("p.quiet", null, page.is_saved ? reason : `The page is ${page.body_text}.`);
   }
   const holder = h("div", null, h("p.quiet", null, "Opening the page…"));
   bodyText(page).then((text) => showPage(holder, page, text), () => {
@@ -580,14 +660,7 @@ async function bodyText(page) {
   const packed = atob(document.getElementById(`body-${page.body}`).textContent);
   const bytes = Uint8Array.from(packed, (character) => character.charCodeAt(0));
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
-  const body = await new Response(stream).arrayBuffer();
-  let decoder;
-  try {
-    decoder = new TextDecoder(page.encoding || "utf-8");
-  } catch {
-    decoder = new TextDecoder("utf-8");
-  }
-  return decoder.decode(body);
+  return new Response(stream).text();
 }
 
 function showPage(holder, page, text) {
@@ -607,7 +680,14 @@ function showPage(holder, page, text) {
 
 function preview(text) {
   const frame = h("iframe", { sandbox: "", title: "The saved page", referrerpolicy: "no-referrer" });
-  frame.srcdoc = text.replace(TAGS_THAT_CONNECT, "<disabled-");
+  const page = text.replace(TAGS_THAT_CONNECT, "<disabled-");
+  frame.srcdoc = page;
+  // A click on a link is blocked, and leaves an empty frame. Then show the page again.
+  let isOurs = false;
+  frame.addEventListener("load", () => {
+    isOurs = !isOurs;
+    if (!isOurs) frame.srcdoc = page;
+  });
   return h("div", null, frame,
     h("p.small.quiet.gap", null, "A saved copy. Scripts, images and styles of the site do not load, so it can look plain."));
 }
@@ -654,50 +734,47 @@ function source(text) {
 
 // Items
 
-function itemList(query) {
-  document.title = `Items, ${data.run.spider}`;
-  const all = requests.flatMap((request) => request.items.map((item) => ({ item, request })));
-  const results = h("div");
-  const filters = { q: query.get("q") ?? "", show: query.get("show") || "all" };
-  const chips = h("div.chips", { role: "group", "aria-label": "Which items" });
-  const isBad = ({ item }) => item.missing.length > 0 || item.outcome !== "scraped";
-  const textOf = (entry) => (entry.text ??= `${JSON.stringify(entry.item.values)} ${entry.request.url}`.toLowerCase());
-  const row = ({ item, request }) => {
-    const bad = isBad({ item });
-    const values = Object.entries(item.values ?? {}).filter(([, value]) => !isEmpty(value));
-    return h("a.row", { href: linkTo(request) }, icon(bad ? "bad" : "good", `tone-${bad ? "bad" : "good"}`),
+const itemTone = (item) => (item.missing.length || ["dropped", "error"].includes(item.outcome) ? "bad"
+  : { scraped: "good", filtered: "skipped" }[item.outcome] ?? "open");
+
+/** For each class of item, the field that tells its items apart. */
+function titleFields(entries) {
+  const fields = new Map();
+  for (const name of new Set(entries.map(({ item }) => item.class))) {
+    const items = entries.filter(({ item }) => item.class === name && item.values).slice(0, 200).map(({ item }) => item.values);
+    const names = [...new Set(items.flatMap((values) => Object.keys(values)))];
+    const isTelling = (field) => {
+      const values = items.map((each) => each[field]).filter((value) => ["string", "number"].includes(typeof value) && value !== "");
+      return values.length > items.length / 2 && new Set(values).size > values.length / 2;
+    };
+    const usual = ["title", "name", "headline"].filter((field) => names.includes(field));
+    fields.set(name, [...usual, ...names].find(isTelling));
+  }
+  return fields;
+}
+
+function itemList(query, memory) {
+  const entries = requests.flatMap((request) => request.items.map((item) => ({ item, request, tone: itemTone(item) })));
+  const titles = titleFields(entries);
+  const row = ({ item, request, tone }) => {
+    const field = titles.get(item.class);
+    const values = item.values ?? {};
+    const hasTitle = field !== undefined && Object.hasOwn(values, field) && !isEmpty(values[field]);
+    const others = Object.entries(values).filter(([name, value]) => name !== field && !isEmpty(value)).slice(0, 3);
+    const text = item.missing.length ? `Missing: ${item.missing.join(", ")}`
+      : item.outcome !== "scraped" ? (OUTCOME_WORDS[item.outcome]?.[1] ?? "Result unknown")
+      : others.map(([name, value]) => `${name}: ${valueText(value)}`).join(", ");
+    return h("a.row", { href: linkTo(request) }, icon(tone, `tone-${tone}`),
       h("span.row-main", null,
-        h("span.row-title.recorded", null, shorten(values.slice(0, 1).map(([, value]) => valueText(value)).join() || item.class, 90)),
-        h("span.row-text.recorded", null, item.missing.length
-          ? `Missing: ${item.missing.join(", ")}`
-          : item.outcome === "scraped"
-            ? shorten(values.slice(1, 4).map(([name, value]) => `${name}: ${valueText(value)}`).join(", "), 140)
-            : (OUTCOME_WORDS[item.outcome] ?? ["", "Result unknown"])[1])),
+        hasTitle ? h("span.row-title.one-line.recorded", null, shorten(valueText(values[field]), 200)) : addressLine(shortUrl(request), ".row-title"),
+        h("span.row-text.one-line.recorded", null, h("span.unseen", null, `${TONE_WORDS[tone]}: `), shorten(text, 200))),
       h("span.row-end", null, request.callback), icon("chevron", "chevron"));
   };
-  const update = () => {
-    const found = all.filter((entry) => !filters.q || textOf(entry).includes(filters.q.toLowerCase()));
-    const bad = found.filter(isBad);
-    chips.replaceChildren(...[["all", "All", found], ["bad", "Needs attention", bad]].map(([show, label, entries]) =>
-      h("button.chip", { type: "button", "aria-pressed": String(filters.show === show),
-        onclick: () => { filters.show = show; update(); } }, `${label} `, h("span.number", null, format(entries.length)))));
-    const shown = filters.show === "bad" ? bad : found;
-    results.replaceChildren(shown.length ? longList(shown, row) : h("div.empty", null, h("h3", null, "No item fits"),
-      h("p", null, all.length ? "Try another word." : "The callbacks yielded no items, or they were not saved at this level.")));
-    const params = new URLSearchParams(Object.entries(filters).filter(([name, value]) => value && !(name === "show" && value === "all")));
-    history.replaceState(null, "", `#/items${params.size ? `?${params}` : ""}`);
-  };
-  let timer;
-  update();
-  return [
-    h("h1.long", null, "Items"),
-    h("div.tools", null,
-      h("label.field", null, h("span", null, "Search in the values"),
-        h("input", { type: "search", value: filters.q, autocomplete: "off",
-          oninput: (event) => { clearTimeout(timer); timer = setTimeout(() => { filters.q = event.target.value; update(); }, 200); } })),
-      chips),
-    h("section.near", { "aria-label": "Results" }, results),
-  ];
+  return listView({
+    view: "items", title: "Items", noun: "item", searchLabel: "Search in the values", query, memory, entries, row,
+    textOf: (entry) => (entry.text ??= `${JSON.stringify(entry.item.values)} ${entry.request.url}`.toLowerCase()),
+    choices: [{ name: "callback", label: "Callback", valuesOf: ({ request }) => [request.callback] }],
+  });
 }
 
 // Replay
@@ -712,7 +789,7 @@ function replayView() {
   if (!data.replay) {
     const command = `${data.run.replay_all} --html`;
     return [h("h1.long", null, "Replay"), h("div.empty", null,
-      h("h3", null, "No replay yet"),
+      h("h2", null, "No replay yet"),
       h("p", null, "A replay runs your current code on the saved pages, without the network. Then this page shows what is fixed and what is broken."),
       h("p.mono", null, command),
       h("div.actions", null, copyButton("Copy the command", command, true)))];
@@ -727,11 +804,11 @@ function replayView() {
   const ordered = [...groups.values()].sort((a, b) =>
     REPLAY_ORDER.indexOf(a[0].outcome) - REPLAY_ORDER.indexOf(b[0].outcome) || b.length - a.length);
   const suspicious = replay.empty_selectors.filter((selector) => selector.is_suspicious);
-  const failing = replay.pages.filter((page) => page.still_fails).length;
+  const failing = replay.pages.filter((page) => page.still_fails && page.outcome !== "broken").length;
   return [
     h("p.eyebrow", null, `Your current code on ${plural(replay.pages.length, "saved page")}`),
     h("h1", null, replayHeadline()),
-    failing > 0 && h("p.lead", null, `${plural(failing, "page")} still fail${failing === 1 ? "s" : ""} as in the crawl, or in another way.`),
+    failing > 0 && h("p.lead", null, `${plural(failing, "page")} that failed in the crawl still ${failing === 1 ? "fails" : "fail"}.`),
     [...replay.notes, ...replay.blocked_connections.map((target) => `A connection to ${target} was blocked.`)]
       .map((note) => notice("info", recorded(note))),
     suspicious.length > 0 && h("section.near", null,
@@ -768,18 +845,20 @@ function replayGroup(group) {
     h("p.small.quiet", null, others.length ? "For example " : "On ",
       request ? h("a.recorded", { href: linkTo(request) }, address) : recorded(address)),
     replayDetails(example),
-    others.length > 0 && h("div.gap", null, h("h3", null, plural(others.length, "more page")), longList(others, replayRow, ".dense", 10)),
+    others.length > 0 && h("div.gap", null, h("h3", null, plural(others.length, "more page")), longList(others, replayRow, { className: ".dense", part: 10 })),
   ];
 }
 
 function replayRow(page) {
   const request = byId.get(page.request);
   const text = request ? shortUrl(request) : page.url;
-  const content = [h("span.row-main", null, h("span.one-line.recorded", { title: page.url }, text))];
+  const content = [h("span.row-main", null, addressLine(text))];
   return request
     ? h("a.row", { href: linkTo(request) }, content, icon("chevron", "chevron"))
     : h("div.row", null, content);
 }
+
+const own = (values, name) => (Object.hasOwn(values, name) ? values[name] : undefined);
 
 function replayDetails(page) {
   // Colour only tells about a value that was lost or gained.
@@ -793,10 +872,11 @@ function replayDetails(page) {
   const changes = page.different_items.flatMap(({ before, after }) => {
     if (!before || !after) return [change(before ? "An item is gone" : "A new item", before, after)];
     return [...new Set([...Object.keys(before), ...Object.keys(after)])]
-      .filter((name) => JSON.stringify(before[name]) !== JSON.stringify(after[name]))
-      .map((name) => change(name, before[name], after[name]));
+      .filter((name) => JSON.stringify(own(before, name)) !== JSON.stringify(own(after, name)))
+      .map((name) => change(name, own(before, name), own(after, name)));
   });
   const lines = [
+    page.is_shortened && "The old and new values are left out to keep the report small.",
     page.error && `It raises ${page.error}`,
     ...page.doubts.map((doubt) => `Not certain: ${doubt}`),
     ...page.lost_requests.map((text) => `No longer follows ${text}`),
@@ -806,7 +886,7 @@ function replayDetails(page) {
     changes.slice(0, 5),
     changes.length > 5 && fold(plural(changes.length - 5, "more change"), null, () => changes.slice(5)),
     lines.slice(0, 10).map((line) => h("p.small.recorded.gap", null, shorten(line, 400))),
-    !changes.length && !lines.length && h("p.recorded.gap", null, sentence(page.difference || page.outcome)));
+    !changes.length && !lines.length && h("p.recorded.gap", null, page.difference || page.outcome));
 }
 
 // Moving around
@@ -818,36 +898,49 @@ function notFound(text) {
 
 const VIEWS = [["", "Overview"], ["requests", "Pages"], ["items", "Items"], ["replay", "Replay"]];
 
-let lastList = "#/requests";
-let current = null;
-const positions = new Map();
+// The newest list that the user saw, and the address before this one.
+let lastList = { title: "Pages", link: "#/requests" };
+let cameFrom = null;
+// What each place in the browser's history looked like: its scroll position and rows.
+const places = new Map();
+let current = { hash: null, memory: {} };
 
 function show() {
-  const hash = location.hash || "#/";
-  if (!hash.startsWith("#/")) return;
-  if (current !== null) positions.set(current, scrollY);
+  const hash = location.hash.startsWith("#/") ? location.hash : "#/";
+  current.memory.scroll = scrollY;
+  const isFirst = current.hash === null;
+  cameFrom = current.hash;
+  // A followed link has no state yet. "Back" brings the state of that place.
+  const id = history.state?.id ?? crypto.getRandomValues(new Uint32Array(2)).join("");
+  history.replaceState({ id }, "");
+  if (!places.has(id)) places.set(id, {});
+  current = { hash, memory: places.get(id) };
+
   const [path, query = ""] = hash.slice(2).split("?");
-  const [view, id] = path.split("/");
+  const [view, target = ""] = path.split("/");
   const params = new URLSearchParams(query);
-  const make = {
+  const makers = {
     "": overview,
-    requests: () => requestList(params),
-    request: () => requestDetails(decodeURIComponent(id ?? ""), params),
-    items: () => itemList(params),
+    requests: () => requestList(params, current.memory),
+    request: () => requestDetails(target, params),
+    items: () => itemList(params, current.memory),
     replay: replayView,
-  }[view] ?? (() => notFound("This address has no page."));
+  };
+  const make = Object.hasOwn(makers, view) ? makers[view] : () => notFound("This address has no page.");
   const main = document.getElementById("main");
   main.replaceChildren(...[make()].flat(Infinity).filter(Boolean));
-  if (view === "requests" || view === "items") lastList = location.hash;
-  document.getElementById("nav").replaceChildren(...VIEWS.map(([name, label]) => h("a", {
-    href: `#/${name}`, "aria-current": (name === view || (name === "requests" && view === "request")) && "page",
-  }, label)));
-  const isBack = positions.has(location.hash) && location.hash !== current;
-  scrollTo(0, isBack ? positions.get(location.hash) : 0);
-  if (current !== null) main.focus({ preventScroll: true });
-  current = location.hash || "#/";
+  const tab = view === "request" ? lastList.link.slice(2).split("?")[0] : view;
+  document.getElementById("nav").replaceChildren(...VIEWS.map(([name, label]) =>
+    h("a", { href: `#/${name}`, "aria-current": name === tab && "page" }, label)));
+  if (!isFirst) main.focus({ preventScroll: true });
+  scrollTo(0, current.memory.scroll ?? 0);
 }
 
+history.scrollRestoration = "manual";
+document.querySelector(".skip").addEventListener("click", (event) => {
+  event.preventDefault();
+  document.getElementById("main").focus();
+});
 document.getElementById("brand").textContent = data.run.spider;
 addEventListener("hashchange", show);
 show();
