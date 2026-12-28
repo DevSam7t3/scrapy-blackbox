@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -164,7 +165,7 @@ def test_a_link_that_is_not_followed_any_more(replay: Command, capsys: Any) -> N
     assert exit_code == 1
     assert "broken: 2 pages, parse_product: 1 request before, 0 now" in output
     assert "no longer follows GET http://127.0.0.1" in output
-    assert "/next/1 for parse_next" in output
+    assert re.search(r"/next/\d for parse_next", output)
 
 
 @pytest.mark.parametrize(
@@ -208,7 +209,11 @@ def test_json_has_everything(replay: Command, capsys: Any) -> None:
     data = json.loads(capsys.readouterr().out)
 
     assert data["counts"]["broken"] == 3
-    assert data["pages"][0]["lost_requests"][0].endswith("/next/1 for parse_next")
+    lost = [text for page in data["pages"] for text in page["lost_requests"]]
+    # Pages can arrive in any order.
+    assert sorted(text.rpartition("/")[2] for text in lost) == [
+        f"{number} for parse_next" for number in (1, 2, 3)
+    ]
     assert data["blocked_connections"] == []
 
 
