@@ -8,7 +8,8 @@ from typing import Any
 import pytest
 
 from scrapy_blackbox.codec import Encoder
-from scrapy_blackbox.commands.text import (
+from scrapy_blackbox.redact import Redactor
+from scrapy_blackbox.text import (
     columns,
     json_text,
     one_line,
@@ -17,7 +18,6 @@ from scrapy_blackbox.commands.text import (
     size_text,
     value_text,
 )
-from scrapy_blackbox.redact import Redactor
 
 HEADER = "Traceback (most recent call last):\n"
 LIBRARY = (

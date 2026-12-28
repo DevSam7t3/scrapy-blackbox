@@ -43,6 +43,16 @@ class Example:
     lost: frozenset[str] = frozenset()
 
 
+def describe_drop(name: str, percent: int) -> str:
+    """Tell people about a lost field that a recording names."""
+    callback, _, rest = name.partition("/")
+    item_class, _, field_name = rest.rpartition("/")
+    return (
+        f'"{field_name}" was filled in only {percent}% of the {item_class} items of '
+        f"{callback}. In earlier runs nearly all had it."
+    )
+
+
 def drop_name(callback: str, item_class: str, name: str) -> str:
     return f"{callback_text(callback)}/{item_class}/{name}"
 

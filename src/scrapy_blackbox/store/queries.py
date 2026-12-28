@@ -59,6 +59,8 @@ class Recording:
         """The requests that this one continues, the first one first, and itself."""
         attempts = [request]
         while (parent := self.request(attempts[0]["parent_id"])) is not None:
+            if not _can_continue(parent, attempts[0]):
+                break
             following = self._following(parent) or {}
             if following.get("id") != attempts[0]["id"] or parent in attempts:
                 break
@@ -75,7 +77,8 @@ class Recording:
         if page is not None:
             sql = f"SELECT * FROM items WHERE page_id = :id {order}"
             return self._rows(sql, id=page["id"])
-        sql = f"SELECT * FROM items WHERE request_id = :id {order}"
+        # The first condition can use an index.
+        sql = f"SELECT * FROM items WHERE page_id IS NULL AND request_id = :id {order}"
         return self._rows(sql, id=request["id"])
 
     def errors(self, request: Row) -> list[Row]:
@@ -100,6 +103,10 @@ class Recording:
         sql = "SELECT data FROM bodies WHERE hash = :body_hash"
         row = self._row(sql, body_hash=page["body_hash"])
         return None if row is None else row["data"]
+
+    def count(self, table: str) -> int:
+        row = self._row(f"SELECT COUNT(*) AS n FROM {table}")
+        return 0 if row is None else int(row["n"])
 
     def _find(self, condition: str, url: str) -> list[Row]:
         sql = f"""
@@ -133,3 +140,14 @@ class Recording:
 
     def _iterate(self, sql: str, values: Row) -> Iterator[Row]:
         return map(dict, self._connection.execute(sql, values))
+
+
+def _can_continue(earlier: Row, later: Row) -> bool:
+    """A quick look, because a page can have thousands of requests after it.
+
+    See ``Recording._following`` for the reasons.
+    """
+    if later["kind"] in (Kind.RETRY, Kind.REDIRECT):
+        return True
+    states = {Kind.CALLBACK: State.YIELDED, Kind.OTHER: State.DONE}
+    return bool(states.get(later["kind"]) == earlier["state"])

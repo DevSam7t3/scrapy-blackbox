@@ -77,8 +77,7 @@ def test_metadata_can_set_every_option() -> None:
         {"tags": "relays"},
         {"required": [1]},
         {"inherit": "yes"},
-        # This option belongs to a later version.
-        {"report": True},
+        {"report": "yes"},
     ],
 )
 def test_a_bad_value_is_ignored_with_a_warning(

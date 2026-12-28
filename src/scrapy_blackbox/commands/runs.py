@@ -6,9 +6,9 @@ from contextlib import suppress
 from typing import Any
 
 from scrapy_blackbox.commands.common import FINE, Context
-from scrapy_blackbox.commands.text import columns, duration_text, json_text, size_text
 from scrapy_blackbox.store.reader import RecordingError
 from scrapy_blackbox.store.runs import Run, count_rows, protected_runs
+from scrapy_blackbox.text import columns, duration_text, json_text, size_text
 
 HEADER = [
     "SPIDER",

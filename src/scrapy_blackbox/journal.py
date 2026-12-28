@@ -61,6 +61,7 @@ class Journal:
                 "priority": record.priority,
                 "tags_json": json.dumps([*map(self._redactor.text, decision.tags)]),
                 "note": decision.note and self._redactor.text(decision.note),
+                "report": decision.report,
                 "record_level": decision.record,
                 "state": record.state,
                 "http_status": record.http_status,

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from scrapy_blackbox.commands.common import FINE, CommandError, Context
-from scrapy_blackbox.commands.text import json_text, one_line
 from scrapy_blackbox.inputs import callback_text
 from scrapy_blackbox.store.baseline import write_accepted_run
 from scrapy_blackbox.store.protection import ENOUGH_ITEMS
 from scrapy_blackbox.store.runs import Status, find_baseline, list_runs
+from scrapy_blackbox.text import json_text, one_line
 
 
 def accept(context: Context, arguments: list[str]) -> int:

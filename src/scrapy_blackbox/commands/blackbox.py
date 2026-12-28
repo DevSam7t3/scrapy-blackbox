@@ -26,9 +26,9 @@ from scrapy_blackbox.commands.replay import (
     positive_number,
     replay_command,
 )
+from scrapy_blackbox.commands.report import report
 from scrapy_blackbox.commands.runs import runs
 from scrapy_blackbox.commands.show import show
-from scrapy_blackbox.commands.text import json_text, printable
 from scrapy_blackbox.commands.watch import (
     RESULT_FILE,
     end_with_parent,
@@ -37,6 +37,7 @@ from scrapy_blackbox.commands.watch import (
 from scrapy_blackbox.commands.why import why
 from scrapy_blackbox.config import Config, recordings_folder
 from scrapy_blackbox.store.reader import RecordingError
+from scrapy_blackbox.text import json_text, printable
 
 Subcommand = Callable[[Context, list[str]], int]
 
@@ -49,6 +50,7 @@ SUBCOMMANDS: dict[str, tuple[Subcommand, range]] = {
     "replay": (replay_command, range(1, 2)),
     "accept": (accept, range(1, 2)),
     "export": (export, range(1, 2)),
+    "report": (report, range(1, 2)),
 }
 
 # These work on all recordings of a spider.
@@ -65,6 +67,7 @@ accept <spider>: the site really changed, so make the newest run the new normal 
     warnings about empty fields.
 export <spider>: write the recording to one file, for another computer. With options
     such as --failed, only these pages and what belongs to them.
+report <spider>: write a page that shows the crawl in a browser. See --open.
 """
 
 
@@ -100,7 +103,7 @@ class BlackboxCommand(ScrapyCommand):
             "--output",
             metavar="FILE",
             type=not_empty,
-            help="export: the new file",
+            help="export, report: the new file",
         )
         group.add_argument("--json", action="store_true", help="print JSON")
         group.add_argument(
@@ -115,7 +118,9 @@ class BlackboxCommand(ScrapyCommand):
             help="why, show, replay: the request, instead of a URL",
         )
         group.add_argument(
-            "--open", action="store_true", help="show: open the page in a browser"
+            "--open",
+            action="store_true",
+            help="show, report, replay --html: open it in a browser",
         )
         group.add_argument("--yes", action="store_true", help="clean: really delete")
         group.add_argument(
@@ -157,6 +162,16 @@ class BlackboxCommand(ScrapyCommand):
             "--watch",
             action="store_true",
             help="replay again each time you save the code, at most 20 pages",
+        )
+        group.add_argument(
+            "--html",
+            action="store_true",
+            help="replay: also write a report with the results",
+        )
+        group.add_argument(
+            "--no-bodies",
+            action="store_true",
+            help="report, replay --html: without the saved pages",
         )
         group.add_argument(
             "--no-spider-middlewares",

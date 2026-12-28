@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from scrapy_blackbox.commands.show import _write_preview, decode_body
+from scrapy_blackbox.commands.show import _write_preview
+from scrapy_blackbox.text import decode_body
 
 HOSTILE = """
 <html><head><title></title>

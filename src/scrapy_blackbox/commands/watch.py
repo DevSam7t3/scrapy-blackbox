@@ -19,9 +19,9 @@ from typing import Any
 from scrapy.utils.conf import closest_scrapy_cfg
 
 from scrapy_blackbox.commands.common import FINE
-from scrapy_blackbox.commands.text import columns, one_line, printable, shorten
 from scrapy_blackbox.replay.compare import Outcome
 from scrapy_blackbox.source_code import is_library_file
+from scrapy_blackbox.text import columns, one_line, printable, shorten
 
 # Tells the command that a watching one started it, and where to write its result. Not
 # to the standard output, because the spider can use that too.

@@ -45,17 +45,17 @@ def columns(rows: list[list[str]], indent: str = "") -> str:
 
 
 def json_text(data: Any) -> str:
-    return json.dumps(_without_special_numbers(data), indent=2)
+    return json.dumps(without_special_numbers(data), indent=2)
 
 
-def _without_special_numbers(data: Any) -> Any:
+def without_special_numbers(data: Any) -> Any:
     """JSON has no NaN and no infinity, although Python writes them."""
     if isinstance(data, float) and not math.isfinite(data):
         return str(data)
     if isinstance(data, list):
-        return [_without_special_numbers(element) for element in data]
+        return [without_special_numbers(element) for element in data]
     if isinstance(data, dict):
-        return {name: _without_special_numbers(value) for name, value in data.items()}
+        return {name: without_special_numbers(value) for name, value in data.items()}
     return data
 
 
@@ -75,23 +75,24 @@ def value_text(encoded: Any) -> str:
     """A saved value in one line. See ``codec`` for the form of the data."""
     if is_empty(encoded):
         return "(empty)"
-    value = _without_tags(encoded)
+    value = without_tags(encoded)
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return shorten(text)
 
 
-def _without_tags(data: Any) -> Any:
+def without_tags(data: Any) -> Any:
+    """Replace the type tags of ``codec`` by something that people can read."""
     if isinstance(data, list):
-        return [_without_tags(element) for element in data]
+        return [without_tags(element) for element in data]
     if not isinstance(data, dict):
         return data
     if TYPE not in data:
-        return {name: _without_tags(value) for name, value in data.items()}
+        return {name: without_tags(value) for name, value in data.items()}
     if data[TYPE] in (NOT_SAVED, "hash"):
         return f"({data[TYPE]}: {data[VALUE]})"
     if data[TYPE] == "bytes":
         return f"({len(b64decode(data[VALUE]))} bytes)"
-    return _without_tags(data[VALUE])
+    return without_tags(data[VALUE])
 
 
 _LIBRARY = re.compile(rf'  File "(<frozen |[^"]*{LIBRARY_FOLDER})', re.IGNORECASE)
@@ -111,3 +112,11 @@ def own_frames(traceback: str) -> str:
         if not is_in_library:
             kept.append(line)
     return "".join(kept) if has_own_frame else traceback
+
+
+def decode_body(body: bytes, encoding: str | None) -> str:
+    """Decode a body. The encoding comes from a website, so it can be nonsense."""
+    try:
+        return body.decode(encoding or "utf-8", "replace")
+    except (LookupError, ValueError):
+        return body.decode("utf-8", "replace")

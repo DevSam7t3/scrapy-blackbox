@@ -30,7 +30,15 @@ from scrapy_blackbox.commands.common import (
     Context,
 )
 from scrapy_blackbox.commands.find import choose_pages
-from scrapy_blackbox.commands.text import (
+from scrapy_blackbox.commands.report import check_target, create_report
+from scrapy_blackbox.commands.watch import DEFAULT_LIMIT, watch, write_result
+from scrapy_blackbox.redact import REDACTED, is_redacted
+from scrapy_blackbox.replay import PageResult, ReplayOptions, ReplayReport, replay
+from scrapy_blackbox.replay.compare import Comparison, ItemPair, Outcome
+from scrapy_blackbox.replay.report import EmptySelector
+from scrapy_blackbox.store.reader import RecordingError, count_pages
+from scrapy_blackbox.store.runs import Run
+from scrapy_blackbox.text import (
     columns,
     json_text,
     one_line,
@@ -39,13 +47,6 @@ from scrapy_blackbox.commands.text import (
     shorten,
     value_text,
 )
-from scrapy_blackbox.commands.watch import DEFAULT_LIMIT, watch, write_result
-from scrapy_blackbox.redact import REDACTED, is_redacted
-from scrapy_blackbox.replay import PageResult, ReplayOptions, ReplayReport, replay
-from scrapy_blackbox.replay.compare import Comparison, ItemPair, Outcome
-from scrapy_blackbox.replay.report import EmptySelector
-from scrapy_blackbox.store.reader import RecordingError, count_pages
-from scrapy_blackbox.store.runs import Run
 
 T = TypeVar("T")
 
@@ -97,6 +98,8 @@ def replay_command(context: Context, arguments: list[str]) -> int:
         context.runs_from_chosen(spider_name)
         return watch()
     run, *_ = context.runs_from_chosen(spider_name)
+    if context.options.html:
+        check_target(context)
     pages = choose_pages(context, run, spider_name)
     if context.result_file is not None and pages.limit is None:
         pages = replace(pages, limit=DEFAULT_LIMIT)
@@ -131,6 +134,8 @@ def replay_command(context: Context, arguments: list[str]) -> int:
         if context.options.json
         else _to_text(run, spider_name, report)
     )
+    if context.options.html:
+        create_report(context, run, spider_name, _to_json(run, spider_name, report))
     return FINE if all(page.is_fine for page in report.pages) else FAILURE_FOUND
 
 
@@ -472,6 +477,7 @@ def _to_json(run: Run, spider: str, report: ReplayReport) -> dict[str, Any]:
             {
                 "file": selector.place.file,
                 "line": selector.place.line,
+                "place": f"{_short_path(selector.place.file)}:{selector.place.line}",
                 "selector": selector.place.query,
                 "where": _where_text(selector),
                 "callback": selector.callback,
