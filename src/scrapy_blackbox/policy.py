@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 from scrapy_blackbox.config import Config
 from scrapy_blackbox.options import META_OPTIONS, BodyMode, RecordLevel
 from scrapy_blackbox.outcomes import BodyState
-from scrapy_blackbox.rules import Rule
+from scrapy_blackbox.rules import Rule, host_of
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ class Policy:
     def __init__(self, config: Config) -> None:
         self._config = config
         self._defaults = Decision(config.record, config.body, config.sample)
+        self._has_domain_rules = any(rule.domain for rule in config.rules)
         self._has_warned = False
         self._has_warned_about_redact = False
 
@@ -102,10 +104,11 @@ class Policy:
     ) -> Rule | None:
         address = options.get("key") or url
         tags = options.get("tags", ())
+        host = host_of(url) if self._has_domain_rules else ""
         fitting = (
             rule
             for rule in self._config.rules
-            if rule.fits(callback, url, address, tags)
+            if rule.fits(callback, host, address, tags)
         )
         return next(fitting, None)
 
@@ -187,17 +190,20 @@ def with_inherited(passed_on: dict[str, Any], own: Any) -> dict[Any, Any] | None
     options = {} if own is None else expand_short_form(own)
     if options is None:
         return None
-    merged = passed_on | options
+    # A copy, because the spider can change a list in one of them later.
+    merged = deepcopy(passed_on) | options
+    if "redact" not in passed_on:
+        return merged
     try:
-        hidden = [
-            name
-            for source in (passed_on, options)
-            if "redact" in source
-            for name in META_OPTIONS["redact"](source["redact"])
-        ]
+        hidden = META_OPTIONS["redact"](passed_on["redact"])
+    except (TypeError, ValueError):
+        # It is not known what to hide, so this request must not be recorded either.
+        return merged | {"redact": passed_on["redact"]}
+    try:
+        hidden += META_OPTIONS["redact"](options.get("redact", ()))
     except (TypeError, ValueError):
         return merged
-    return merged | ({"redact": list(dict.fromkeys(hidden))} if hidden else {})
+    return merged | {"redact": list(dict.fromkeys(hidden))}
 
 
 def _without_own(value: dict[str, Any]) -> dict[str, Any]:

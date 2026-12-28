@@ -14,7 +14,7 @@ from scrapy.http import Response
 
 from tests.commands import execute
 from tests.conftest import Crawl
-from tests.crawling import SiteSpider, offline
+from tests.crawling import SiteSpider, offline, product_response
 from tests.integration.conftest import recorder_settings, recordings
 from tests.recordings import query
 
@@ -102,20 +102,23 @@ def test_accept_stops_the_warning(run: Run, tmp_path: Path, capsys: Any) -> None
     assert "Run 2020-01 is the new normal for site." in output
     assert "Watched from now on in parse, dict: number" in output
     assert KEY not in run(3)[1]
-    # The price is back, so losing it again is news.
+    # After two good runs the price is back, so losing it again is news.
+    run(100)
     run(100)
     assert run(3)[1][KEY] == 3
 
 
-def test_a_chosen_run_can_be_accepted(run: Run, tmp_path: Path, capsys: Any) -> None:
+def test_an_older_run_can_be_accepted(run: Run, tmp_path: Path, capsys: Any) -> None:
     run(98)
     run(3)
     run(98)
+    run(3)
     execute(tmp_path, "accept", "site", "--run", "2020-01", "--json")
 
     data = json.loads(capsys.readouterr().out)
     assert data["accepted_run"] == "2020-01"
-    assert data["normal"][0]["fields"] == {"number": 1.0, "price": 0.98}
+    assert data["normal"][0]["fields"] == {"number": 1.0}
+    assert KEY not in run(3)[1]
 
 
 @pytest.mark.parametrize("arguments", [["nothing"], ["site", "--run", "3"]])
@@ -175,6 +178,61 @@ def test_the_commands_show_lost_fields(run: Run, tmp_path: Path, capsys: Any) ->
         'Result: item yielded, but "price" is empty, although earlier runs nearly '
         "always had it" in explained
     )
+
+
+def test_a_few_empty_fields_are_no_failure(run: Run) -> None:
+    run(98)
+    path, _ = run(96)
+
+    assert query(path, "SELECT * FROM pages WHERE reasons_json != '[]'") == []
+
+
+def test_a_stopped_crawl_does_not_show_what_is_normal(run: Run) -> None:
+    # Only the first pages have a price, so the first crawl does not see the others.
+    _, stopped = run(60, CLOSESPIDER_ITEMCOUNT=55, CONCURRENT_REQUESTS=1)
+    run(60)
+
+    assert stopped["finish_reason"] == "closespider_itemcount"
+    assert KEY not in run(60)[1]
+
+
+def test_items_of_an_errback_are_counted_by_themselves(run: Run, crawl: Crawl) -> None:
+    class ErrorSpider(ShopSpider):
+        with_price = 100
+
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(PAGES):
+                host = "shop.example" if number >= 40 else "missing.example"
+                url = f"http://{host}/{number}"
+                yield Request(url, self.parse, errback=self.failed)
+
+        def failed(self, failure: Any) -> Iterator[Any]:
+            yield {"url": failure.request.url}
+
+    def serve(request: Request) -> Response:
+        if "missing" in request.url:
+            raise ValueError("no such page")
+        return product_response(request)
+
+    path, _ = run(100)
+    settings = recorder_settings(path.parents[1]) | offline(serve)
+    stats = crawl(ErrorSpider, settings | {"RETRY_ENABLED": False}).stats
+
+    assert stats["item_scraped_count"] == PAGES
+    assert "blackbox/field_warnings" not in stats
+
+
+def test_the_file_of_accept_can_be_damaged(
+    run: Run, caplog: pytest.LogCaptureFixture
+) -> None:
+    path, _ = run(98)
+    path.with_name("accepted-run.json").write_text('{"run": "zzz"}')
+
+    assert run(3)[1][KEY] == 3
+    problems = [text for text in warnings_in(caplog) if "accepted" in text]
+    assert problems == [
+        "Cannot use the run that was accepted as normal: there is no run zzz"
+    ]
 
 
 # Rules and inherited options in a real crawl

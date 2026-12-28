@@ -59,12 +59,11 @@ def test_pages_that_failed_keep_their_bodies_longer() -> None:
     assert [p.body_state for p in others] == ["buffer_full", "buffer_full", "saved"]
 
 
-def test_failed_pages_are_dropped_if_there_are_no_others() -> None:
+def test_failed_pages_may_take_half_as_much_again() -> None:
     buffer = BodyBuffer(100)
-    pages = [page(40) for _ in range(3)]
+    pages = [page(50) for _ in range(4)]
     for each in pages:
         each.reasons.add(Reason.ITEM_ERROR)
-        buffer.add(each, 0)
-    buffer.add(page(200), 0)
 
+    assert [buffer.add(each, 0) for each in pages] == [0, 0, 0, 1]
     assert pages[0].body_state is BodyState.BUFFER_FULL

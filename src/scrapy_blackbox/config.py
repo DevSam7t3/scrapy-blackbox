@@ -85,9 +85,9 @@ class Config:
             try:
                 values[name] = parse(settings, setting)
             except (TypeError, ValueError) as error:
-                raise ValueError(
-                    f"{setting} must be {error}, not {settings.get(setting)!r}"
-                ) from None
+                # A mistake in a rule is described, and the others can be long.
+                given = "" if name == "rules" else f", not {settings.get(setting)!r}"
+                raise ValueError(f"{setting} must be {error}{given}") from None
         return cls(**values)
 
     def redactor(self) -> Redactor:

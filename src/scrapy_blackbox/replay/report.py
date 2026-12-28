@@ -15,7 +15,7 @@ MAX_SELECTORS_IN_LINE = 5
 
 
 # A selector that fails on more of the good pages than this is not to blame.
-RARE_FAILURES = 0.05
+RARE_FAILURES = 0.1
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,8 +104,8 @@ def _empty_selectors(callback: str, pages: list[PageResult]) -> list[EmptySelect
                 fails_on_bad.add(place)
             elif page.is_fine:
                 fails_on_good[place] += 1
-    # A selector that also fails on good pages is probably an optional one.
-    suspects = {place for place in fails_on_bad if not fails_on_good[place]} or {
+    # A selector that also fails on many good pages is probably an optional one.
+    suspects = {
         place
         for place in fails_on_bad
         if fails_on_good[place] <= RARE_FAILURES * n_good[place]

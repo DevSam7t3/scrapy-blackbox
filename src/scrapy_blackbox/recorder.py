@@ -67,12 +67,13 @@ from scrapy_blackbox.responses import (
 )
 from scrapy_blackbox.run_info import describe_run
 from scrapy_blackbox.selection import Selector, failure_reasons, initial_body_state
+from scrapy_blackbox.store.baseline import drop_name
 from scrapy_blackbox.store.runs import (
     DROPPED_FIELD,
     clean_folder,
     find_baseline,
     folder_name,
-    list_runs,
+    list_finished_runs,
 )
 from scrapy_blackbox.store.writer import RunWriter
 
@@ -190,7 +191,7 @@ class Recorder:
         try:
             folder = recordings_folder(self._config) / folder_name(spider.name)
             if self._config.watch_fields:
-                self._watcher = FieldWatcher(find_baseline(list_runs(folder)))
+                self._watcher = FieldWatcher(find_baseline(list_finished_runs(folder)))
             path = folder / f"{run_id}.db"
             self._writer = RunWriter(path, self._buffer_size)
             self._journal = Journal(self._writer, self._redactor, self._count)
@@ -278,7 +279,7 @@ class Recorder:
         """Warn about fields that are empty much more often than normally."""
         drops = self._watcher.find_drops(self._field_stats)
         for drop in drops:
-            name = f"{drop.callback}/{drop.item_class}/{drop.name}"
+            name = drop_name(drop.callback, drop.item_class, drop.name)
             self._crawler.stats.set_value(
                 f"{DROPPED_FIELD}{name}", round(drop.rate * 100)
             )
@@ -289,7 +290,7 @@ class Recorder:
                 "If this is right, tell the recorder: scrapy blackbox accept %s",
                 self._run["spider"],
             )
-        elif self._watcher.is_learning(self._field_stats):
+        if self._watcher.is_learning(self._field_stats):
             logger.info(
                 "Learning which fields are normally filled, because no earlier run "
                 "has enough items to compare with."
@@ -1052,20 +1053,20 @@ class Recorder:
         decision = self._policy.decide() if record is None else record.decision
         item_class = type(item).__name__
         fields = dict(ItemAdapter(item)) if ItemAdapter.is_item(item) else {}
+        dropped: list[str] = []
         if position is not None:
-            callback = "" if record is None else record.callback
-            self._field_stats.add(callback, item_class, fields)
+            function = _function_that_yields(record)
+            self._field_stats.add(function, item_class, fields)
+            if record is not None:
+                dropped = self._watcher.lost_fields(
+                    record.id, function, item_class, fields
+                )
             if monotonic() >= self._save_field_stats_at:
                 # Now and then, because the process can be killed.
                 self._save_field_stats()
                 self._save_field_stats_at = monotonic() + SECONDS_BETWEEN_FIELD_STATS
         required = self._policy.required_fields(decision, item_class)
         missing = sorted(n for n in required if is_empty_value(fields.get(n)))
-        dropped: list[str] = []
-        if position is not None and record is not None:
-            dropped = self._watcher.dropped_fields(
-                record.id, record.callback, item_class, fields
-            )
         has_data = decision.record in LEVELS_WITH_DATA
         item_record = ItemRecord(
             page=None if record is None else record.page,
@@ -1169,3 +1170,11 @@ def _is_ignored(record: RequestRecord | None) -> bool:
 def _deactivate(record: RequestRecord, result: T) -> T:
     record.is_active = False
     return result
+
+
+def _function_that_yields(record: RequestRecord | None) -> str:
+    """The callback or errback whose items are counted together."""
+    if record is None:
+        return ""
+    is_parsed = record.page is not None and record.page.has_started
+    return record.callback if is_parsed else (record.errback or "")

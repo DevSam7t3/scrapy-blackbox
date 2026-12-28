@@ -1,7 +1,8 @@
 """Learns how often each field is normally filled, from earlier runs.
 
 The best rate counts, and not the one of the previous run. Otherwise a field that is
-lost in small steps would never be noticed.
+lost in small steps would never be noticed. But a field that was often empty is only
+watched after two good runs. One of them can be a crawl of some special pages.
 """
 
 from __future__ import annotations
@@ -21,18 +22,29 @@ from scrapy_blackbox.store.protection import (
 )
 
 # With fewer items than this, some empty fields can be a coincidence.
-MIN_ITEMS_TO_WARN = 10
+MIN_ITEMS_TO_WARN = 30
+
+# An item class or callback that was not seen in so many runs is forgotten, and no
+# more runs than this are kept to show what is normal.
+MAX_RUNS_TO_REMEMBER = 10
 
 # Lies next to the recordings, so that nothing in them has to change.
 ACCEPTED_FILE = "accepted-run.json"
 
 
 @dataclass(frozen=True, slots=True)
-class HealthyRun:
-    """A run that ended without a warning, as far as it matters here."""
+class Example:
+    """A run that ended normally, as far as it matters here."""
 
     run: Hashable
     fill_counts: dict[ItemKind, FillCounts]
+    # The fields that it warned about, as ``drop_name`` writes them. They were lost
+    # in this run, so it does not show how they normally are.
+    lost: frozenset[str] = frozenset()
+
+
+def drop_name(callback: str, item_class: str, name: str) -> str:
+    return f"{callback_text(callback)}/{item_class}/{name}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,26 +93,65 @@ class Baseline:
         ]
 
 
-def learn(healthy_runs: Iterable[HealthyRun]) -> Baseline:
-    """Find the fields that are nearly always filled. The newest run comes last."""
-    best: dict[tuple[ItemKind, str], tuple[float, Hashable]] = {}
-    for healthy in healthy_runs:
-        for kind, count in healthy.fill_counts.items():
+class _FieldHistory:
+    """The fill rates of one field, from the oldest run to the newest."""
+
+    def __init__(self, *, is_new_kind: bool) -> None:
+        # Nothing speaks against the first run of a kind of items.
+        self._runs_needed = 1 if is_new_kind else 2
+        self._good_runs_in_a_row = 0
+        self.is_normally_filled = False
+        self.best_rate = 0.0
+        self.best_run: Hashable = None
+
+    def add(self, run: Hashable, rate: float) -> None:
+        if rate < NORMAL_FILL_RATE:
+            self._good_runs_in_a_row = 0
+            self._runs_needed = 2
+            return
+        self._good_runs_in_a_row += 1
+        if self._good_runs_in_a_row >= self._runs_needed:
+            self.is_normally_filled = True
+        if rate >= self.best_rate:
+            self.best_rate, self.best_run = rate, run
+
+
+def learn(oldest_first: Iterable[Example]) -> Baseline:
+    """Find the fields that are normally filled in nearly all items."""
+    examples = list(oldest_first)
+    histories: dict[ItemKind, dict[str, _FieldHistory]] = {}
+    for example in examples:
+        for kind, count in example.fill_counts.items():
             if count.items < ENOUGH_ITEMS:
                 continue
-            for name in count.filled:
-                rate = count.rate(name)
-                if rate >= best.get((kind, name), (0.0, None))[0]:
-                    best[kind, name] = (rate, healthy.run)
-    rates: dict[ItemKind, dict[str, float]] = {}
-    runs: set[Hashable] = set()
-    for (kind, name), (rate, run) in best.items():
-        # Also a kind without such a field is known now.
-        normal = rates.setdefault(kind, {})
-        runs.add(run)
-        if rate >= NORMAL_FILL_RATE:
-            normal[name] = rate
-    return Baseline(rates, frozenset(runs))
+            is_new_kind = kind not in histories
+            fields = histories.setdefault(kind, {})
+            for name in {*fields, *count.filled}:
+                if drop_name(*kind, name) in example.lost:
+                    continue
+                if name not in fields:
+                    fields[name] = _FieldHistory(is_new_kind=is_new_kind)
+                fields[name].add(example.run, count.rate(name))
+
+    recent = {
+        kind
+        for example in examples[-MAX_RUNS_TO_REMEMBER:]
+        for kind in example.fill_counts
+    }
+    normal = {
+        kind: {name: each for name, each in fields.items() if each.is_normally_filled}
+        for kind, fields in histories.items()
+        if kind in recent
+    }
+    needed = {each.best_run for fields in normal.values() for each in fields.values()}
+    in_order = [example.run for example in examples if example.run in needed]
+    return Baseline(
+        {
+            kind: {name: each.best_rate for name, each in fields.items()}
+            for kind, fields in normal.items()
+        },
+        frozenset(in_order[-MAX_RUNS_TO_REMEMBER:]),
+    )
 
 
 def read_accepted_run(folder: Path) -> str:

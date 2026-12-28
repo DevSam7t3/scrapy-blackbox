@@ -30,7 +30,9 @@ def policy(*rules: dict[str, Any], **settings: Any) -> Policy:
         ({"url": r"^/product/"}, False),
         ({"domain": "shop.example"}, True),
         ({"domain": "WWW.Shop.example."}, True),
+        ({"domain": "*.shop.example"}, True),
         ({"domain": "hop.example"}, False),
+        ({"callback": " parse_product "}, True),
         ({"tag": "relays"}, True),
         ({"tag": "lamps"}, False),
         ({"callback": "parse_product", "tag": "relays"}, True),
@@ -89,6 +91,7 @@ def test_a_redirect_keeps_the_rule() -> None:
         (["/product/"], "rule 1: it is not a dict"),
         ([{"record": "none"}], "rule 1: it needs at least one of"),
         ([{"url": "/"}, {"url": "("}], "rule 2: '(' is not a regular expression"),
+        ([{"url": "a{99999999999999999999}"}], "is not a regular expression"),
         ([{"calback": "parse", "url": "/"}], "unknown name 'calback'"),
         ([{"url": "/", "record": "everything"}], "'everything' is not allowed"),
         ([{"url": "/", "redact": ["a"]}], "unknown name 'redact'"),
@@ -146,6 +149,21 @@ def test_an_unclear_secret_also_stops_the_children() -> None:
     parent = policy().decide({"redact": 5, "inherit": True})
     assert parent.passed_on is not None
 
-    child = policy().decide(with_inherited(parent.passed_on, None))
+    for own in (None, {"redact": ["a"]}, {"record": "full"}):
+        child = policy().decide(with_inherited(parent.passed_on, own))
+        assert child.record is RecordLevel.NONE
 
-    assert child.record is RecordLevel.NONE
+
+def test_children_do_not_share_a_list() -> None:
+    passed_on = {"tags": ["a"]}
+    first, second = with_inherited(passed_on, None), with_inherited(passed_on, None)
+    assert first is not None
+    first["tags"].append("b")
+
+    assert (passed_on, second) == ({"tags": ["a"]}, {"tags": ["a"]})
+
+
+def test_a_domain_can_have_other_letters() -> None:
+    rules = policy({"domain": "münchen.example", "record": "none"})
+
+    assert rules.decide(url="http://xn--mnchen-3ya.example/").record == "none"

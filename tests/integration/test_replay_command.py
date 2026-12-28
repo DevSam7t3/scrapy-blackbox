@@ -373,10 +373,16 @@ def test_an_optional_selector_is_not_blamed_for_something_else() -> None:
         return PageResult(PAGE, Comparison(outcome), [], selectors=uses)
 
     # It is also empty on a quarter of the good pages.
-    good = [page(Outcome.SAME, hits=number % 4) for number in range(40)]
+    good = [page(Outcome.SAME, hits=min(number % 4, 1)) for number in range(40)]
     (selector,) = ReplayReport([*good, page(Outcome.BROKEN, 0)]).empty_selectors()
 
     assert (selector.n_empty, selector.is_suspicious) == (11, False)
+
+    # A selector that failed on one good page can still be the cause.
+    pages = [page(Outcome.SAME, hits=min(number, 1)) for number in range(15)]
+    pages += [page(Outcome.BROKEN, hits=0)] * 5
+    (selector,) = ReplayReport(pages).empty_selectors()
+    assert selector.is_suspicious
 
 
 # Programs

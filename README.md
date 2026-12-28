@@ -245,12 +245,18 @@ suddenly empty in many items, the crawl ends with a warning:
 If this is right, tell the recorder: scrapy blackbox accept shop
 ```
 
-- A field is watched if it was filled in at least 95% of the items of a run, and that run
-  had at least 50 items of the kind. The first such run only learns.
-- The warning comes if the share falls by 20 percentage points or more. It is compared
-  with the best earlier run, so a loss in small steps is noticed too.
-- The pages of such items are kept, at most 50 for each field, and count as failed.
-- A run with a warning never shows what is normal, so the next one warns again.
+- A field is watched if it was filled in at least 95% of the items of a run with at least
+  50 items of the kind. The first such run only learns. A field that was often empty
+  before is watched after two such runs in a row.
+- The warning comes if the share falls by 20 percentage points or more, in a run with at
+  least 30 items of the kind. It is compared with the best earlier run, so a loss in small
+  steps is noticed too.
+- When a field is empty in 5 of the last 20 items, the pages of such items are kept as
+  examples and count as failed, at most 50 pages for each field.
+- A run without the field does not count as normal, so the next one warns again.
+- Crawls that were stopped do not show what is normal, unless all of them were.
+- If you often crawl only some special pages, such as one category, use another spider
+  name or `BLACKBOX_WATCH_FIELDS = False` for that.
 - If the site really changed, `scrapy blackbox accept <spider>` makes the newest run the
   new normal, or the one that you name with `--run`.
 - For monitors such as Spidermon, Scrapy's statistics have the number of warnings in
@@ -324,7 +330,8 @@ requests at all, and failures last. The file can become a little larger.
 When a run starts, older runs of the same spider are deleted, except for the newest
 `BLACKBOX_KEEP_RUNS`. For each callback, the last run with good pages is protected.
 If a field is suddenly empty in many items, the run before that is protected as
-well, so that there is an example from before the site changed.
+well, so that there is an example from before the site changed. So are the runs that show
+which fields are normally filled, at most 10.
 
 ## Limits
 

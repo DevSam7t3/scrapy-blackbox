@@ -12,6 +12,7 @@ from scrapy_blackbox.store.runs import Status, find_baseline, list_runs
 
 def accept(context: Context, arguments: list[str]) -> int:
     (spider,) = arguments
+    newest = context.runs_from_chosen(spider)[0]
     candidates = context.runs_from_chosen(spider)
     if not context.options.run:
         candidates = [run for run in candidates if run.status is Status.FINISHED]
@@ -33,6 +34,8 @@ def accept(context: Context, arguments: list[str]) -> int:
         print(json_text({"accepted_run": run.id, "normal": rates}))
         return FINE
     print(f"Run {run.id} is the new normal for {one_line(spider)}.")
+    if run.id != newest.id:
+        print(f"The newest run {newest.id} did not end normally, so it was not used.")
     if not normal:
         print(
             f"No callback yielded {ENOUGH_ITEMS} items in it, so the next run with "

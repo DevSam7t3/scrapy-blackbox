@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -11,6 +11,11 @@ from scrapy_blackbox.store.protection import ENOUGH_ITEMS, FillCounts, ItemKind
 
 # One broken selector must not fill the disk with examples.
 MAX_EXAMPLES_OF_DROP = 50
+
+# A field is lost if it is empty in so many of the last items. A few empty ones are
+# normal, and must not count as failures.
+LAST_ITEMS = 20
+EMPTY_OF_LAST_ITEMS = 5
 
 EMPTY_CONTAINERS = (str, bytes, list, tuple, dict, set, frozenset)
 
@@ -50,34 +55,42 @@ class FieldStats:
         return found
 
 
+class _WatchedField:
+    """The last values of one field, and the pages that are kept as examples."""
+
+    def __init__(self) -> None:
+        self._last: deque[bool] = deque(maxlen=LAST_ITEMS)
+        self._examples: set[int] = set()
+
+    def is_lost(self, is_empty: bool, request_id: int) -> bool:
+        """Whether the page of this value is an example of a lost field."""
+        self._last.append(is_empty)
+        if not is_empty or sum(self._last) < EMPTY_OF_LAST_ITEMS:
+            return False
+        if len(self._examples) < MAX_EXAMPLES_OF_DROP:
+            self._examples.add(request_id)
+        return request_id in self._examples
+
+
 class FieldWatcher:
     """Notices fields that are empty, although they are normally filled."""
 
     def __init__(self, baseline: Baseline | None = None) -> None:
         self._baseline = baseline or Baseline()
-        # The last request whose page is an example, and the number of examples.
-        self._examples: dict[tuple[str, str, str], tuple[int, int]] = {}
+        self._watched: defaultdict[tuple[str, str, str], _WatchedField]
+        self._watched = defaultdict(_WatchedField)
 
-    def dropped_fields(
+    def lost_fields(
         self, request_id: int, callback: str, item_class: str, fields: Mapping[str, Any]
     ) -> list[str]:
         """The empty fields of an item whose page is worth keeping for them."""
         return [
             name
             for name in self._baseline.normal_fields(callback, item_class)
-            if is_empty_value(fields.get(name))
-            and self._is_example(request_id, (callback, item_class, name))
+            if self._watched[callback, item_class, name].is_lost(
+                is_empty_value(fields.get(name)), request_id
+            )
         ]
-
-    def _is_example(self, request_id: int, place: tuple[str, str, str]) -> bool:
-        last_request, count = self._examples.get(place, (None, 0))
-        if last_request == request_id:
-            # Another item of the same page.
-            return True
-        if count >= MAX_EXAMPLES_OF_DROP:
-            return False
-        self._examples[place] = (request_id, count + 1)
-        return True
 
     def find_drops(self, stats: FieldStats) -> list[FieldDrop]:
         return self._baseline.find_drops(stats.counts())

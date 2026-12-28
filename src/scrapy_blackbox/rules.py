@@ -25,21 +25,24 @@ class Rule:
     tag: str | None = None
     options: dict[str, Any] = field(default_factory=dict)
 
-    def fits(self, callback: str, url: str, address: str, tags: Iterable[str]) -> bool:
+    def fits(self, callback: str, host: str, address: str, tags: Iterable[str]) -> bool:
         """``address`` is the key of the page, or its URL if it has none."""
         return (
             self.callback in (None, callback)
             and (self.url is None or self.url.search(address) is not None)
-            and (self.domain is None or _is_in_domain(url, self.domain))
+            and (self.domain is None or _is_in_domain(host, self.domain))
             and (self.tag is None or self.tag in tags)
         )
 
 
-def _is_in_domain(url: str, domain: str) -> bool:
+def host_of(url: str) -> str:
     try:
-        host = (urlsplit(url).hostname or "").rstrip(".")
+        return (urlsplit(url).hostname or "").rstrip(".")
     except ValueError:
-        return False
+        return ""
+
+
+def _is_in_domain(host: str, domain: str) -> bool:
     return host == domain or host.endswith(f".{domain}")
 
 
@@ -64,7 +67,7 @@ def _read_rule(number: int, value: Any) -> Rule:
         if name in MATCHERS:
             if not isinstance(given, str) or not given.strip():
                 raise mistake(f"{name!r} needs a text")
-            matchers[name] = given
+            matchers[name] = given if name == "url" else given.strip()
         elif name in RULE_OPTIONS:
             try:
                 options[name] = RULE_OPTIONS[name](given)
@@ -76,13 +79,24 @@ def _read_rule(number: int, value: Any) -> Rule:
     if "url" in matchers:
         try:
             matchers["url"] = re.compile(matchers["url"])
-        except re.error as error:
+        except (re.error, OverflowError, RecursionError) as error:
             raise mistake(
                 f"{value['url']!r} is not a regular expression, {error}"
             ) from None
     if "domain" in matchers:
-        domain = matchers["domain"].strip().strip(".").lower()
-        if not re.fullmatch(r"[^\s/:?#]+", domain):
+        matchers["domain"] = domain = _read_domain(matchers["domain"])
+        if not domain:
             raise mistake(f"{value['domain']!r} is not a domain")
-        matchers["domain"] = domain
     return Rule(**matchers, options=options)
+
+
+def _read_domain(text: str) -> str:
+    """The domain as Scrapy writes it in a URL, or an empty text for a mistake."""
+    # Subdomains fit anyway.
+    domain = text.removeprefix("*.").strip(".").lower()
+    if not re.fullmatch(r"[^\s/:?#*@]+", domain):
+        return ""
+    try:
+        return domain.encode("idna").decode("ascii")
+    except UnicodeError:
+        return ""

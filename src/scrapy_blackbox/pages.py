@@ -101,8 +101,8 @@ class RecordedPage(SavedResponse):
     n_requests: int | None = None
     # The requests themselves, if the recording has all of them.
     requests: list[FollowedRequest] | None = None
-    # Required fields that at least one of the items did not have.
-    missing_fields: list[str] = field(default_factory=list)
+    # Fields that an item of a class should have had, but did not.
+    missing_fields: dict[str, list[str]] = field(default_factory=dict)
 
 
 def followed_request(
