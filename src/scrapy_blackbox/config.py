@@ -14,7 +14,14 @@ from typing import Any, Self, TypeVar
 from scrapy.settings import BaseSettings
 from scrapy.utils.project import data_path
 
+from scrapy_blackbox.options import (
+    BodyMode,
+    RecordLevel,
+    clean_names,
+    clean_names_to_hide,
+)
 from scrapy_blackbox.redact import Redactor
+from scrapy_blackbox.rules import Rule, read_rules
 
 logger = logging.getLogger(__name__)
 
@@ -41,23 +48,6 @@ DEFAULT_CONTENT_TYPES = (
 )
 
 
-class RecordLevel(StrEnum):
-    """How much is saved about a request."""
-
-    NONE = "none"
-    FAILURES = "failures"
-    EVENTS = "events"
-    FULL = "full"
-
-
-class BodyMode(StrEnum):
-    """Which page bodies are kept."""
-
-    NONE = "none"
-    SMART = "smart"
-    ALL = "all"
-
-
 @dataclass(frozen=True, slots=True)
 class Config:
     """The checked settings of one crawl. The defaults are the documented ones."""
@@ -66,7 +56,9 @@ class Config:
     body: BodyMode = BodyMode.SMART
     sample: float = 0.01
     first_n: int = 20
+    rules: tuple[Rule, ...] = ()
     required_fields: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    watch_fields: bool = True
     ignore_fields: tuple[str, ...] = ()
     empty_is_failure: bool = True
     dir: str = "blackbox"
@@ -93,9 +85,9 @@ class Config:
             try:
                 values[name] = parse(settings, setting)
             except (TypeError, ValueError) as error:
-                raise ValueError(
-                    f"{setting} must be {error}, not {settings.get(setting)!r}"
-                ) from None
+                # A mistake in a rule is described, and the others can be long.
+                given = "" if name == "rules" else f", not {settings.get(setting)!r}"
+                raise ValueError(f"{setting} must be {error}{given}") from None
         return cls(**values)
 
     def redactor(self) -> Redactor:
@@ -214,28 +206,15 @@ def _folder(settings: BaseSettings, name: str) -> str:
     return str(Path(value).expanduser())
 
 
-def clean_names(value: Any) -> tuple[str, ...]:
-    """Check a list of names, and remove the spaces around them.
-
-    Raises ``TypeError`` or ``ValueError`` for anything else.
-    """
-    if not isinstance(value, (list, tuple, set, frozenset)):
-        raise TypeError
-    names = tuple(name.strip() if isinstance(name, str) else "" for name in value)
-    if not all(names):
-        raise ValueError
-    return names
-
-
-def clean_names_to_hide(value: Any) -> tuple[str, ...]:
-    """Also refuse a badly written list, such as the text "['token']".
-
-    It would otherwise be taken for one odd name, and protect nothing.
-    """
-    names = clean_names(value)
-    if any(set(name) & set("[]{}\"'") for name in names):
-        raise ValueError("a list of names")
-    return names
+def _rules(settings: BaseSettings, name: str) -> tuple[Rule, ...]:
+    value = settings.get(name)
+    if isinstance(value, str):
+        # From the command line.
+        try:
+            value = json.loads(value)
+        except ValueError:
+            raise ValueError("a list of rules, or the same as JSON") from None
+    return read_rules(value)
 
 
 _PARSERS: dict[str, Parser] = {
@@ -243,7 +222,9 @@ _PARSERS: dict[str, Parser] = {
     "body": _choice(BodyMode),
     "sample": _share,
     "first_n": _whole_number(0),
+    "rules": _rules,
     "required_fields": _names_by_class,
+    "watch_fields": _boolean,
     "ignore_fields": _names,
     "empty_is_failure": _boolean,
     "dir": _folder,

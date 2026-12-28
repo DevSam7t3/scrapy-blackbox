@@ -5,7 +5,8 @@ from typing import Any
 
 import pytest
 
-from scrapy_blackbox.config import BodyMode, Config, RecordLevel
+from scrapy_blackbox.config import Config
+from scrapy_blackbox.options import BodyMode, RecordLevel
 from scrapy_blackbox.policy import Decision, Policy
 
 CONFIG = Config(record=RecordLevel.EVENTS, body=BodyMode.SMART, sample=0.2)
@@ -75,8 +76,8 @@ def test_metadata_can_set_every_option() -> None:
         {"key": 5},
         {"tags": "relays"},
         {"required": [1]},
-        # These options belong to later versions.
-        {"inherit": True},
+        {"inherit": "yes"},
+        # This option belongs to a later version.
         {"report": True},
     ],
 )

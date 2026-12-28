@@ -424,7 +424,7 @@ class CollectOutput:
             names = {
                 *required.get(item_class, ()),
                 *required.get("*", ()),
-                *page.missing_fields,
+                *page.missing_fields.get(item_class, ()),
             }
             failures |= {
                 f"missing {name}"

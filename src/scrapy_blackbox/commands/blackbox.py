@@ -12,6 +12,7 @@ from pathlib import Path
 from scrapy.commands import ScrapyCommand
 from scrapy.exceptions import UsageError
 
+from scrapy_blackbox.commands.accept import accept
 from scrapy_blackbox.commands.clean import clean
 from scrapy_blackbox.commands.common import (
     NOTHING_FOUND,
@@ -40,6 +41,7 @@ SUBCOMMANDS: dict[str, tuple[Subcommand, range]] = {
     "why": (why, range(1, 3)),
     "show": (show, range(1, 3)),
     "replay": (replay_command, range(1, 2)),
+    "accept": (accept, range(1, 2)),
 }
 
 DESCRIPTION = """
@@ -49,6 +51,8 @@ why <spider> <url>: explain what happened to a page.
 show <spider> <url>: print a saved page, or open it with --open.
 replay <spider>: run the current code on the saved pages, without the network, and
     show what is different.
+accept <spider>: the site really changed, so make the newest run the new normal for
+    warnings about empty fields.
 """
 
 
@@ -76,7 +80,9 @@ class BlackboxCommand(ScrapyCommand):
         group.add_argument("--dir", help="folder with the recordings")
         group.add_argument("--json", action="store_true", help="print JSON")
         group.add_argument(
-            "--run", metavar="ID", help="why, show, replay: the run, if not the newest"
+            "--run",
+            metavar="ID",
+            help="why, show, replay, accept: the run, if not the newest",
         )
         group.add_argument(
             "--request",

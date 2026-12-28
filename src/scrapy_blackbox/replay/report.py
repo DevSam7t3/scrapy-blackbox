@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from scrapy_blackbox.codec import JsonObject
@@ -12,6 +12,10 @@ from scrapy_blackbox.replay.selectors import Matches, Place, SelectorUse
 
 # A line with more selectors than this makes a new one for each page or row.
 MAX_SELECTORS_IN_LINE = 5
+
+
+# A selector that fails on more of the good pages than this is not to blame.
+RARE_FAILURES = 0.1
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,19 +91,25 @@ def _empty_selectors(callback: str, pages: list[PageResult]) -> list[EmptySelect
     uses = _with_similar_together([page.selectors for page in pages])
     counts: dict[Place, list[int]] = defaultdict(lambda: [0, 0, 0])
     fails_on_bad: set[Place] = set()
-    fails_on_good: set[Place] = set()
+    fails_on_good: Counter[Place] = Counter()
+    n_good: Counter[Place] = Counter()
     for page, use in zip(pages, uses, strict=True):
         for place, matches in use.items():
             counts[place][0] += 1
+            n_good[place] += page.is_fine
             if matches.hits == matches.calls:
                 continue
             counts[place][1 if not matches.hits else 2] += 1
             if page.has_problem:
                 fails_on_bad.add(place)
             elif page.is_fine:
-                fails_on_good.add(place)
-    # A selector that also fails on good pages is probably an optional one.
-    suspects = (fails_on_bad - fails_on_good) or fails_on_bad
+                fails_on_good[place] += 1
+    # A selector that also fails on many good pages is probably an optional one.
+    suspects = {
+        place
+        for place in fails_on_bad
+        if fails_on_good[place] <= RARE_FAILURES * n_good[place]
+    }
     return [
         EmptySelector(callback, place, n_pages, n_empty, n_partial, place in suspects)
         for place, (n_pages, n_empty, n_partial) in counts.items()

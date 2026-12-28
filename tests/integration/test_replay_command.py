@@ -360,6 +360,31 @@ def test_a_changed_page_does_not_excuse_a_selector(
     assert ".pricex::text" in [s["selector"] for s in selectors if s["is_suspicious"]]
 
 
+def test_an_optional_selector_is_not_blamed_for_something_else() -> None:
+    from scrapy_blackbox.replay import PageResult, ReplayReport
+    from scrapy_blackbox.replay.compare import Comparison
+    from scrapy_blackbox.replay.selectors import Matches, Place
+    from tests.recordings import PAGE
+
+    place = Place("shop.py", 5, ".type::text")
+
+    def page(outcome: Outcome, hits: int) -> PageResult:
+        uses = {place: Matches(calls=1, hits=hits)}
+        return PageResult(PAGE, Comparison(outcome), [], selectors=uses)
+
+    # It is also empty on a quarter of the good pages.
+    good = [page(Outcome.SAME, hits=min(number % 4, 1)) for number in range(40)]
+    (selector,) = ReplayReport([*good, page(Outcome.BROKEN, 0)]).empty_selectors()
+
+    assert (selector.n_empty, selector.is_suspicious) == (11, False)
+
+    # A selector that failed on one good page can still be the cause.
+    pages = [page(Outcome.SAME, hits=min(number, 1)) for number in range(15)]
+    pages += [page(Outcome.BROKEN, hits=0)] * 5
+    (selector,) = ReplayReport(pages).empty_selectors()
+    assert selector.is_suspicious
+
+
 # Programs
 
 

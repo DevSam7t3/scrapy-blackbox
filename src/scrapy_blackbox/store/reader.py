@@ -143,9 +143,12 @@ def load_pages(path: Path, choice: PageChoice = ALL_PAGES) -> list[RecordedPage]
     with open_recording(path) as connection:
         items: dict[int, list[JsonObject]] = {}
         classes: dict[int, list[str]] = {}
-        missing: dict[int, set[str]] = {}
+        missing: dict[int, dict[str, set[str]]] = {}
         for page_id, data, item_class, names in connection.execute(ITEMS):
-            missing.setdefault(page_id, set()).update(json.loads(names or "[]"))
+            by_class = missing.setdefault(page_id, {})
+            by_class.setdefault(item_class or "", set()).update(
+                json.loads(names or "[]")
+            )
             items.setdefault(page_id, []).append(_json_object(data))
             if item_class is not None:
                 classes.setdefault(page_id, []).append(item_class)
@@ -166,7 +169,11 @@ def load_pages(path: Path, choice: PageChoice = ALL_PAGES) -> list[RecordedPage]
                     items=items.get(page_id, []),
                     item_classes=classes.get(page_id, []),
                     requests=requests if is_complete else None,
-                    missing_fields=sorted(missing.get(page_id, ())),
+                    missing_fields={
+                        item_class: sorted(names)
+                        for item_class, names in missing.get(page_id, {}).items()
+                        if names
+                    },
                 )
             )
         return pages

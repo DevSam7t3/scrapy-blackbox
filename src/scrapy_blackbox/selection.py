@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections import Counter
 from hashlib import sha256
 
-from scrapy_blackbox.config import BodyMode, RecordLevel
 from scrapy_blackbox.inputs import CALLBACK_OF_RULES
+from scrapy_blackbox.options import BodyMode, RecordLevel
 from scrapy_blackbox.outcomes import BodyState, Reason
 from scrapy_blackbox.records import MIDDLEWARE_STAGE, Page
 
@@ -33,6 +33,8 @@ def failure_reasons(page: Page, empty_is_failure: bool) -> set[Reason]:
         reasons.add(Reason.EMPTY_OUTPUT)
     if any(item.missing for item in page.items):
         reasons.add(Reason.MISSING_FIELD)
+    if any(item.dropped for item in page.items):
+        reasons.add(Reason.FIELD_DROP)
     return reasons
 
 

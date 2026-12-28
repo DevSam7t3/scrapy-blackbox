@@ -50,7 +50,12 @@ def describe_run(
 
 
 def _saved_settings(settings: BaseSettings) -> dict[str, Any]:
-    names = [name for name in map(str, settings) if name.startswith("BLACKBOX_")]
+    names = [
+        name
+        for name in map(str, settings)
+        # The address in a rule can hold a secret.
+        if name.startswith("BLACKBOX_") and name != "BLACKBOX_RULES"
+    ]
     return {name: settings.get(name) for name in (*SAVED_SETTINGS, *names)}
 
 

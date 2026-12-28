@@ -89,11 +89,14 @@ If pip tries to compile `cryptography` (this happens on Intel Macs), add
      shop/spiders/shop.py:13  h1.title::text  1 of 312 pages of parse_product
    ```
 
-An empty field only counts as a failure if you say that it is required:
+Say which fields must never be empty:
 
 ```python
 BLACKBOX_REQUIRED_FIELDS = {"ProductItem": ["name", "price"]}
 ```
+
+The recorder also learns by itself which fields are normally filled. See
+[Field warnings](#field-warnings).
 
 ## Privacy
 
@@ -123,6 +126,7 @@ scrapy blackbox why <spider> <url>          # what happened to this page?
 scrapy blackbox show <spider> <url>         # print the saved page
 scrapy blackbox show <spider> <url> --open  # open it in a browser
 scrapy blackbox replay <spider>             # run the current code on saved pages
+scrapy blackbox accept <spider>             # the site changed: empty fields are right
 scrapy blackbox runs [spider]               # list the recordings
 scrapy blackbox clean [spider]              # show what can be deleted
 scrapy blackbox clean [spider] --yes        # delete it
@@ -205,7 +209,9 @@ value that is not allowed stops the spider at the start.
 | `BLACKBOX_BODY` | `"smart"` | Which pages to keep: `"none"`, `"smart"` or `"all"` |
 | `BLACKBOX_SAMPLE` | `0.01` | The share of good pages that `smart` keeps |
 | `BLACKBOX_FIRST_N` | `20` | The first good pages of each callback, which are always kept |
+| `BLACKBOX_RULES` | `[]` | Other options for some requests. See [Rules](#rules) |
 | `BLACKBOX_REQUIRED_FIELDS` | `{}` | Fields that must not be empty, for each item class or `"*"` |
+| `BLACKBOX_WATCH_FIELDS` | `True` | Warns if a field is suddenly empty. See [Field warnings](#field-warnings) |
 | `BLACKBOX_IGNORE_FIELDS` | `[]` | Fields that a replay does not compare, such as a date |
 | `BLACKBOX_EMPTY_IS_FAILURE` | `True` | A callback that yields nothing counts as a failure |
 | `BLACKBOX_DIR` | `"blackbox"` | The folder for recordings, inside `.scrapy` unless it is absolute |
@@ -229,6 +235,54 @@ The levels of `BLACKBOX_RECORD`:
 `smart` keeps the page of every failure, the first good pages of each callback, and
 a sample of the rest.
 
+## Field warnings
+
+The recorder learns from earlier runs which fields are nearly always filled. If one is
+suddenly empty in many items, the crawl ends with a warning:
+
+```text
+"price" was filled in 3% of 812 ProductItem items of parse_product, normally in 98%.
+If this is right, tell the recorder: scrapy blackbox accept shop
+```
+
+- A field is watched if it was filled in at least 95% of the items of a run with at least
+  50 items of the kind. The first such run only learns. A field that was often empty
+  before is watched after two such runs in a row.
+- The warning comes if the share falls by 20 percentage points or more, in a run with at
+  least 30 items of the kind. It is compared with the best earlier run, so a loss in small
+  steps is noticed too.
+- When a field is empty in 5 of the last 20 items, the pages of such items are kept as
+  examples and count as failed, at most 50 pages for each field.
+- A run without the field does not count as normal, so the next one warns again.
+- Crawls that were stopped do not show what is normal, unless all of them were.
+- If you often crawl only some special pages, such as one category, use another spider
+  name or `BLACKBOX_WATCH_FIELDS = False` for that.
+- If the site really changed, `scrapy blackbox accept <spider>` makes the newest run the
+  new normal, or the one that you name with `--run`.
+- For monitors such as Spidermon, Scrapy's statistics have the number of warnings in
+  `blackbox/field_warnings`, and the share in percent in
+  `blackbox/dropped_field/<callback>/<item class>/<field>`.
+
+## Rules
+
+Rules change options for some requests without touching the spider's code. The first rule
+that fits is used:
+
+```python
+BLACKBOX_RULES = [
+    {"callback": "parse_listing", "record": "events"},
+    {"url": r"/product/", "sample": 0.05},
+    {"domain": "cdn.example.com", "record": "none"},
+]
+```
+
+- `callback` is the exact name, `url` a regular expression that is searched in the URL (or
+  in the `key` of the request), `domain` includes subdomains, and `tag` is one of the tags
+  in the metadata. All that a rule names must fit.
+- The options are `record`, `body`, `sample`, `required` and `tags`.
+- Metadata wins over a rule, and a rule wins over the settings, one option at a time.
+- A mistake in a rule stops the spider at the start.
+
 ## Metadata
 
 `meta["blackbox"]` changes the options of one request, and wins over the settings:
@@ -249,6 +303,7 @@ yield Request(
             "note": "price sometimes missing",
             "required": ["price", "sku"],
             "redact": ["login"],
+            "inherit": True,
         }
     },
 )
@@ -261,6 +316,7 @@ yield Request(
 | `tags`, `note` | Labels of your own, shown by `why --json` |
 | `required` | Required fields for the items of this request, instead of the setting |
 | `redact` | More keys of `meta` and `cb_kwargs` to hide |
+| `inherit` | Pass these options on to the requests that the callback yields or awaits. Their own ones win. `key` and `note` are never passed on, and `redact` is added |
 
 Metadata cannot change the limits for safety: what is removed, and the size and type
 of pages. If you copy `response.meta` to another request, these options go with it.
@@ -274,7 +330,8 @@ requests at all, and failures last. The file can become a little larger.
 When a run starts, older runs of the same spider are deleted, except for the newest
 `BLACKBOX_KEEP_RUNS`. For each callback, the last run with good pages is protected.
 If a field is suddenly empty in many items, the run before that is protected as
-well, so that there is an example from before the site changed.
+well, so that there is an example from before the site changed. So are the runs that show
+which fields are normally filled, at most 10.
 
 ## Limits
 

@@ -33,17 +33,22 @@ from scrapy_blackbox.buffer import BodyBuffer
 from scrapy_blackbox.codec import Encoder
 from scrapy_blackbox.config import (
     Config,
-    RecordLevel,
     is_enabled,
     recordings_folder,
 )
 from scrapy_blackbox.error_text import MAX_ERROR_LENGTH, error_message, last_words
-from scrapy_blackbox.fields import FieldStats, is_empty_value
-from scrapy_blackbox.inputs import InputReader, callback_name, name_of_callback
+from scrapy_blackbox.fields import FieldStats, FieldWatcher, is_empty_value
+from scrapy_blackbox.inputs import (
+    InputReader,
+    callback_name,
+    callback_text,
+    name_of_callback,
+)
 from scrapy_blackbox.journal import Journal
 from scrapy_blackbox.limits import DESCRIPTIONS, LimitStep, limit_step
+from scrapy_blackbox.options import RecordLevel
 from scrapy_blackbox.outcomes import BodyState, ItemOutcome, Kind, Reason, State
-from scrapy_blackbox.policy import META_KEY, Decision, Policy
+from scrapy_blackbox.policy import META_KEY, Decision, Policy, with_inherited
 from scrapy_blackbox.records import (
     MIDDLEWARE_STAGE,
     ErrorText,
@@ -62,7 +67,14 @@ from scrapy_blackbox.responses import (
 )
 from scrapy_blackbox.run_info import describe_run
 from scrapy_blackbox.selection import Selector, failure_reasons, initial_body_state
-from scrapy_blackbox.store.runs import clean_folder, folder_name
+from scrapy_blackbox.store.baseline import drop_name
+from scrapy_blackbox.store.runs import (
+    DROPPED_FIELD,
+    clean_folder,
+    find_baseline,
+    folder_name,
+    list_finished_runs,
+)
 from scrapy_blackbox.store.writer import RunWriter
 
 logger = logging.getLogger(__name__)
@@ -121,6 +133,7 @@ class Recorder:
         self._input_reader = InputReader(self._redactor)
         self._selector = Selector(self._config.first_n)
         self._field_stats = FieldStats()
+        self._watcher = FieldWatcher()
         self._save_field_stats_at = monotonic() + 1
 
         self.is_on = False
@@ -177,6 +190,8 @@ class Recorder:
         run_id = f"{now:%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
         try:
             folder = recordings_folder(self._config) / folder_name(spider.name)
+            if self._config.watch_fields:
+                self._watcher = FieldWatcher(find_baseline(list_finished_runs(folder)))
             path = folder / f"{run_id}.db"
             self._writer = RunWriter(path, self._buffer_size)
             self._journal = Journal(self._writer, self._redactor, self._count)
@@ -247,6 +262,8 @@ class Recorder:
     def _save_end_of_run(self, reason: str) -> None:
         try:
             self._save_field_stats()
+            if self._config.watch_fields:
+                self._report_dropped_fields()
             self._run |= {
                 "finished_at": datetime.now(UTC).isoformat(),
                 "finish_reason": reason,
@@ -257,6 +274,27 @@ class Recorder:
             self._journal.save_run(self._run)
         except Exception:
             self.note_internal_error()
+
+    def _report_dropped_fields(self) -> None:
+        """Warn about fields that are empty much more often than normally."""
+        drops = self._watcher.find_drops(self._field_stats)
+        for drop in drops:
+            name = drop_name(drop.callback, drop.item_class, drop.name)
+            self._crawler.stats.set_value(
+                f"{DROPPED_FIELD}{name}", round(drop.rate * 100)
+            )
+            logger.warning("%s.", drop)
+        if drops:
+            self._count("field_warnings", len(drops))
+            logger.warning(
+                "If this is right, tell the recorder: scrapy blackbox accept %s",
+                self._run["spider"],
+            )
+        if self._watcher.is_learning(self._field_stats):
+            logger.info(
+                "Learning which fields are normally filled, because no earlier run "
+                "has enough items to compare with."
+            )
 
     # The size limit
 
@@ -270,9 +308,9 @@ class Recorder:
             return
         self._limit_step = step
         logger.warning(
-            "The recording has %d MB. BLACKBOX_MAX_RUN_MB is %d, so it no longer "
+            "The recording has %.1f MB. BLACKBOX_MAX_RUN_MB is %d, so it no longer "
             "saves %s.",
-            self._writer.expected_file_size // 1024**2,
+            self._writer.expected_file_size / 1024**2,
             self._config.max_run_mb,
             DESCRIPTIONS[step],
         )
@@ -328,11 +366,21 @@ class Recorder:
     @guarded
     def request_yielded(self, record: RequestRecord | None, request: Request) -> None:
         """A callback or errback yielded a request."""
+        self._pass_on_options(record, request)
         child = self._register(request, self._parent_of(request, record), Kind.CALLBACK)
         child.t_yielded = self._now()
         if record is not None and record.page is not None:
             record.page.n_requests += 1
             record.page.yielded[request.id] = child
+
+    def _pass_on_options(self, parent: RequestRecord | None, request: Request) -> None:
+        """Give a request the options of its parent that has ``inherit``."""
+        if parent is None or parent.decision.passed_on is None:
+            return
+        options = with_inherited(parent.decision.passed_on, request.meta.get(META_KEY))
+        if options is not None:
+            # A new dict, because the spider can use its own for other requests.
+            request.meta[META_KEY] = options
 
     @guarded
     def request_passed(self, record: RequestRecord | None, request: Request) -> None:
@@ -364,7 +412,7 @@ class Recorder:
             # Spider middlewares change these after the callback yields.
             record.depth = _depth_of(request)
             record.priority = request.priority
-            record.decision = self._policy.decide(request.meta.get(META_KEY))
+            record.decision = self._decide(request)
         record.t_scheduled = self._now()
         if self._is_offsite(request):
             self._close(record, State.OFFSITE)
@@ -532,13 +580,15 @@ class Recorder:
         else:
             parent_id = None if request.parent_id is None else str(request.parent_id)
             root_id = None
+        # A retry or redirect keeps the rule of the first attempt.
+        attempt_of = parent if kind in (Kind.RETRY, Kind.REDIRECT) else None
         errback = request.errback
         record = RequestRecord(
             id=request.id,
             parent_id=parent_id,
             root_id=root_id,
             parent=parent,
-            decision=self._policy.decide(request.meta.get(META_KEY)),
+            decision=self._decide(request, attempt_of),
             url=self._redactor.url(request.url),
             method=request.method,
             callback=self._name_of_callback(request),
@@ -567,6 +617,7 @@ class Recorder:
             record.awaited_by = previous.awaited_by
             self._supersede(previous)
         elif waiting is not None:
+            self._pass_on_options(waiting, request)
             record = self._register(request, waiting, Kind.INLINE)
             record.awaited_by = waiting
             if waiting.page is not None:
@@ -595,6 +646,16 @@ class Recorder:
         if requests is None:
             return request.callback is NO_CALLBACK
         return request in requests
+
+    def _decide(
+        self, request: Request, attempt_of: RequestRecord | None = None
+    ) -> Decision:
+        return self._policy.decide(
+            request.meta.get(META_KEY),
+            url=request.url,
+            callback=callback_text(self._name_of_callback(request)),
+            earlier=None if attempt_of is None else attempt_of.decision,
+        )
 
     def _name_of_callback(self, request: Request) -> str:
         spider = self._crawler.spider
@@ -992,14 +1053,20 @@ class Recorder:
         decision = self._policy.decide() if record is None else record.decision
         item_class = type(item).__name__
         fields = dict(ItemAdapter(item)) if ItemAdapter.is_item(item) else {}
+        dropped: list[str] = []
         if position is not None:
-            callback = "" if record is None else record.callback
-            self._field_stats.add(callback, item_class, fields)
+            function = _function_that_yields(record)
+            self._field_stats.add(function, item_class, fields)
+            if record is not None:
+                dropped = self._watcher.lost_fields(
+                    record.id, function, item_class, fields
+                )
             if monotonic() >= self._save_field_stats_at:
                 # Now and then, because the process can be killed.
                 self._save_field_stats()
                 self._save_field_stats_at = monotonic() + SECONDS_BETWEEN_FIELD_STATS
         required = self._policy.required_fields(decision, item_class)
+        missing = sorted(n for n in required if is_empty_value(fields.get(n)))
         has_data = decision.record in LEVELS_WITH_DATA
         item_record = ItemRecord(
             page=None if record is None else record.page,
@@ -1007,7 +1074,8 @@ class Recorder:
             position=position,
             item_class=item_class,
             data=self._encoder.item(item) if has_data else None,
-            missing=sorted(n for n in required if is_empty_value(fields.get(n))),
+            missing=missing,
+            dropped=[name for name in dropped if name not in missing],
         )
         if item_record.page is not None:
             item_record.page.items.append(item_record)
@@ -1039,7 +1107,9 @@ class Recorder:
     def _save_item_without_page(self, item: ItemRecord) -> None:
         level = self._level_of(item)
         if level is RecordLevel.FAILURES:
-            is_good = item.outcome is ItemOutcome.SCRAPED and not item.missing
+            is_good = item.outcome is ItemOutcome.SCRAPED and not (
+                item.missing or item.dropped
+            )
             level = RecordLevel.NONE if is_good else RecordLevel.FULL
         if level is RecordLevel.NONE:
             self._count("items_only_counted")
@@ -1100,3 +1170,11 @@ def _is_ignored(record: RequestRecord | None) -> bool:
 def _deactivate(record: RequestRecord, result: T) -> T:
     record.is_active = False
     return result
+
+
+def _function_that_yields(record: RequestRecord | None) -> str:
+    """The callback or errback whose items are counted together."""
+    if record is None:
+        return ""
+    is_parsed = record.page is not None and record.page.has_started
+    return record.callback if is_parsed else (record.errback or "")

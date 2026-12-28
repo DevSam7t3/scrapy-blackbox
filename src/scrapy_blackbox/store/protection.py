@@ -67,7 +67,7 @@ class _Period:
     def accepts(self, counts: dict[ItemKind, FillCounts]) -> bool:
         return not any(
             best >= NORMAL_FILL_RATE
-            and _is_suspicious(best, counts.get(kind, FillCounts()).rate(name))
+            and is_suspicious_drop(best, counts.get(kind, FillCounts()).rate(name))
             for (kind, name), (best, _) in self._best.items()
         )
 
@@ -100,7 +100,7 @@ class _Period:
         }
 
 
-def _is_suspicious(before: float, now: float) -> bool:
+def is_suspicious_drop(before: float, now: float) -> bool:
     # Rounded, because 1.0 - 0.8 is a little less than 0.2 for a computer.
     return round(before - now, 6) >= SUSPICIOUS_DROP
 

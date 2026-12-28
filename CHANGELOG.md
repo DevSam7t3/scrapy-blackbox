@@ -5,6 +5,22 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `BLACKBOX_WATCH_FIELDS`: a warning if a field is suddenly empty that was filled in
+  nearly all items of earlier runs. `scrapy blackbox accept` makes a run the new normal.
+- `BLACKBOX_RULES` sets options by callback, URL, domain or tag.
+- `inherit` in the metadata passes the options on to the requests of the callback.
+
+### Changed
+
+- If too many pages wait to be saved, those that failed keep their body longest.
+
+### Fixed
+
+- A replay no longer blames an optional selector for a problem that it did not cause.
+- The message about the size limit no longer says that a small recording has 0 MB.
+
 ## [0.1.0a3] - 2026-12-28
 
 Replay is available.

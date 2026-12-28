@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from typing import Any
 
-from scrapy_blackbox.config import (
-    BodyMode,
-    Config,
-    RecordLevel,
-    clean_names,
-    clean_names_to_hide,
-)
+from scrapy_blackbox.config import Config
+from scrapy_blackbox.options import META_OPTIONS, BodyMode, RecordLevel
 from scrapy_blackbox.outcomes import BodyState
+from scrapy_blackbox.rules import Rule, host_of
 
 logger = logging.getLogger(__name__)
 
@@ -37,35 +33,84 @@ class Decision:
     required: tuple[str, ...] | None = None
     # More meta and cb_kwargs keys to hide. This can only add to the defaults.
     redact: tuple[str, ...] = ()
+    # The rule that was used, if one fits.
+    rule: Rule | None = None
+    # What the requests that the callback yields get as well. See ``inherit``.
+    passed_on: dict[str, Any] | None = None
+
+
+# These describe one page, so they are never passed on.
+NOT_PASSED_ON = ("key", "note")
 
 
 class Policy:
-    """Combines the settings with ``request.meta["blackbox"]``.
+    """Combines the settings, the rules and ``request.meta["blackbox"]``.
 
-    Metadata wins over settings, one option at a time. It cannot change the
-    safety limits: redaction, body size and content types.
+    Metadata wins over the first rule that fits, and that wins over the settings,
+    one option at a time. Neither can change the safety limits: redaction, body
+    size and content types.
     """
 
     def __init__(self, config: Config) -> None:
         self._config = config
         self._defaults = Decision(config.record, config.body, config.sample)
+        self._has_domain_rules = any(rule.domain for rule in config.rules)
         self._has_warned = False
         self._has_warned_about_redact = False
 
-    def decide(self, meta_value: Any = None) -> Decision:
-        """The decision for a request, given its ``blackbox`` meta value."""
-        if meta_value is None:
+    def decide(
+        self,
+        meta_value: Any = None,
+        *,
+        url: str = "",
+        callback: str = "",
+        earlier: Decision | None = None,
+    ) -> Decision:
+        """The decision for a request, given its ``blackbox`` meta value.
+
+        ``earlier`` is the one for the attempt that this request continues. A
+        redirect leads to another URL, but its rule stays the same.
+        """
+        if meta_value is None and not self._config.rules:
             return self._defaults
-        if meta_value is True:
-            return replace(self._defaults, record=RecordLevel.FULL, body=BodyMode.ALL)
-        if meta_value is False:
-            return replace(self._defaults, record=RecordLevel.NONE)
-        if isinstance(meta_value, str):
-            meta_value = {"record": meta_value}
-        if not isinstance(meta_value, dict):
-            self._warn(f"{meta_value!r} is not True, False, a level or a dict")
-            return self._defaults
-        return replace(self._defaults, **self._read_options(meta_value))
+        options = self._read_meta(meta_value)
+        if earlier is not None:
+            rule = earlier.rule
+        else:
+            rule = self._find_rule(callback, url, options)
+        values = options if rule is None else rule.options | options
+        # Looked up in the original value, because a mistake in "redact" removes all
+        # options. Then the children must not be recorded either.
+        has_inherit = isinstance(meta_value, dict) and meta_value.get("inherit") is True
+        values.pop("inherit", None)
+        return replace(
+            self._defaults,
+            **values,
+            rule=rule,
+            passed_on=_without_own(meta_value) if has_inherit else None,
+        )
+
+    def _read_meta(self, value: Any) -> dict[str, Any]:
+        if value is None:
+            return {}
+        options = expand_short_form(value)
+        if options is None:
+            self._warn(f"{value!r} is not True, False, a level or a dict")
+            return {}
+        return self._read_options(options)
+
+    def _find_rule(
+        self, callback: str, url: str, options: dict[str, Any]
+    ) -> Rule | None:
+        address = options.get("key") or url
+        tags = options.get("tags", ())
+        host = host_of(url) if self._has_domain_rules else ""
+        fitting = (
+            rule
+            for rule in self._config.rules
+            if rule.fits(callback, host, address, tags)
+        )
+        return next(fitting, None)
 
     def required_fields(self, decision: Decision, item_class: str) -> frozenset[str]:
         """The fields that must not be empty in an item of this class."""
@@ -92,11 +137,11 @@ class Policy:
         """Keep the valid options, and warn about the others."""
         valid: dict[str, Any] = {}
         for name, value in options.items():
-            if name not in _OPTION_PARSERS:
+            if name not in META_OPTIONS:
                 self._warn(f"unknown option {name!r}")
                 continue
             try:
-                valid[name] = _OPTION_PARSERS[name](value)
+                valid[name] = META_OPTIONS[name](value)
             except (TypeError, ValueError):
                 self._warn(f"{value!r} is not allowed for {name!r}")
                 if name == "redact":
@@ -125,29 +170,41 @@ class Policy:
             )
 
 
-def _share(value: Any) -> float:
-    if isinstance(value, bool) or not 0 <= value <= 1:
-        raise ValueError
-    return float(value)
+def expand_short_form(value: Any) -> dict[Any, Any] | None:
+    """The options that a ``blackbox`` meta value stands for, if it can be one."""
+    if value is True:
+        return {"record": RecordLevel.FULL.value, "body": BodyMode.ALL.value}
+    if value is False:
+        return {"record": RecordLevel.NONE.value}
+    if isinstance(value, str):
+        return {"record": value}
+    return value if isinstance(value, dict) else None
 
 
-def _text(value: Any) -> str:
-    if not isinstance(value, str):
-        raise TypeError
-    return value
+def with_inherited(passed_on: dict[str, Any], own: Any) -> dict[Any, Any] | None:
+    """The options of a request, with those of its parent added.
+
+    Its own ones win, but what the parent hides stays hidden. The result is None
+    if the own value is a mistake, which is reported later.
+    """
+    options = {} if own is None else expand_short_form(own)
+    if options is None:
+        return None
+    # A copy, because the spider can change a list in one of them later.
+    merged = deepcopy(passed_on) | options
+    if "redact" not in passed_on:
+        return merged
+    try:
+        hidden = META_OPTIONS["redact"](passed_on["redact"])
+    except (TypeError, ValueError):
+        # It is not known what to hide, so this request must not be recorded either.
+        return merged | {"redact": passed_on["redact"]}
+    try:
+        hidden += META_OPTIONS["redact"](options.get("redact", ()))
+    except (TypeError, ValueError):
+        return merged
+    return merged | {"redact": list(dict.fromkeys(hidden))}
 
 
-def _names_to_hide(value: Any) -> tuple[str, ...]:
-    return clean_names_to_hide([value] if isinstance(value, str) else value)
-
-
-_OPTION_PARSERS: dict[Any, Callable[[Any], Any]] = {
-    "record": RecordLevel,
-    "body": BodyMode,
-    "sample": _share,
-    "key": _text,
-    "tags": clean_names,
-    "note": _text,
-    "required": clean_names,
-    "redact": _names_to_hide,
-}
+def _without_own(value: dict[str, Any]) -> dict[str, Any]:
+    return {name: given for name, given in value.items() if name not in NOT_PASSED_ON}

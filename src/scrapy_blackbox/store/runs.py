@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from scrapy_blackbox.limits import LimitStep
+from scrapy_blackbox.store import baseline
+from scrapy_blackbox.store.baseline import Baseline, learn, read_accepted_run
 from scrapy_blackbox.store.protection import (
     Example,
     FillCounts,
@@ -27,6 +29,10 @@ from scrapy_blackbox.store.protection import (
 from scrapy_blackbox.store.reader import open_recording
 
 logger = logging.getLogger(__name__)
+
+
+# Statistics with this start tell the fill rate of a lost field, in percent.
+DROPPED_FIELD = "blackbox/dropped_field/"
 
 
 class RunInUseError(Exception):
@@ -91,6 +97,21 @@ class Run:
         return self.path.stem
 
     @property
+    def dropped_fields(self) -> list[str]:
+        """The fields that the run warned about."""
+        try:
+            stats = json.loads(self.row["stats_json"] or "{}")
+        except (KeyError, ValueError):
+            return []
+        return sorted(
+            {
+                name[len(DROPPED_FIELD) :]
+                for name in stats
+                if name.startswith(DROPPED_FIELD)
+            }
+        )
+
+    @property
     def can_be_deleted(self) -> bool:
         return self.status in (Status.FINISHED, Status.CRASHED)
 
@@ -114,6 +135,17 @@ def list_runs(folder: Path) -> list[Run]:
     return [_read_run(path) for path in sorted(folder.glob("*.db"), reverse=True)]
 
 
+def list_finished_runs(folder: Path) -> list[Run]:
+    """Only what is needed to learn from them, so this is quick.
+
+    A run that is active or was killed still has a journal, which can be large.
+    """
+    paths = sorted(folder.glob("*.db"), reverse=True)
+    has_ended = (path for path in paths if not Path(f"{path}-wal").exists())
+    runs = (_read_run(path, only_counts=True) for path in has_ended)
+    return [run for run in runs if run.status is Status.FINISHED]
+
+
 def count_rows(run: Run) -> dict[str, int]:
     """How much a run saved. This reads the whole file."""
     with open_recording(run.path) as connection:
@@ -130,7 +162,48 @@ def protected_runs(runs: list[Run]) -> set[Path]:
         for run in reversed(runs)
         if run.can_be_deleted
     ]
-    return {run.path for run in runs if run.path in last_good_examples(examples)}
+    needed = last_good_examples(examples) | find_baseline(runs, warns=False).runs
+    return {run.path for run in runs if run.path in needed}
+
+
+def find_baseline(runs: list[Run], *, warns: bool = True) -> Baseline:
+    """How often the fields of a spider are normally filled.
+
+    ``runs`` must be the newest first, as from ``list_runs``.
+    """
+    finished = [run for run in reversed(runs) if run.status is Status.FINISHED]
+    if not finished:
+        return Baseline()
+    accepted = _accepted_run(finished, warns)
+    # The names start with the time.
+    usable = [run for run in finished if run.id >= accepted]
+    # A crawl that was stopped only saw some pages. But some spiders always stop at a
+    # limit, and then such runs are all there is.
+    reasons = {run.id: run.row.get("finish_reason") for run in usable}
+    complete = {name for name, reason in reasons.items() if reason == "finished"}
+    stopped = {name for name, reason in reasons.items() if reason != "shutdown"}
+    return learn(
+        baseline.Example(
+            run.path,
+            run.fill_counts,
+            frozenset() if run.id == accepted else frozenset(run.dropped_fields),
+        )
+        for run in usable
+        if run.id == accepted or run.id in (complete or stopped)
+    )
+
+
+def _accepted_run(oldest_first: list[Run], warns: bool) -> str:
+    """The id of the run that the user called normal, or an empty text."""
+    try:
+        accepted = read_accepted_run(oldest_first[0].path.parent)
+        if accepted > oldest_first[-1].id:
+            raise ValueError(f"there is no run {accepted}")
+    except (OSError, ValueError, RecursionError) as error:
+        if warns:
+            logger.warning("Cannot use the run that was accepted as normal: %s", error)
+        return ""
+    return accepted
 
 
 def runs_to_delete(runs: list[Run], keep: int) -> list[Run]:
@@ -181,7 +254,7 @@ def clean_folder(folder: Path, keep: int) -> None:
             logger.info("Deleted the old recording %s", run.path)
 
 
-def _read_run(path: Path) -> Run:
+def _read_run(path: Path, *, only_counts: bool = False) -> Run:
     size = 0
     try:
         size = path.stat().st_size
@@ -194,7 +267,9 @@ def _read_run(path: Path) -> Run:
                 row=dict(row),
                 limit_step=LimitStep(row["limit_step"] or 0),
                 duration=_duration(row),
-                good_callbacks=_good_callbacks(connection, row),
+                good_callbacks=frozenset()
+                if only_counts
+                else _good_callbacks(connection, row),
                 fill_counts=_fill_counts(connection),
             )
     except Exception as error:

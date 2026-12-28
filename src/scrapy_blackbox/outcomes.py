@@ -37,6 +37,8 @@ class Reason(StrEnum):
     MIDDLEWARE_ERROR = "middleware_error"
     EMPTY_OUTPUT = "empty_output"
     MISSING_FIELD = "missing_field"
+    # A field is empty that was filled in nearly all items of earlier runs.
+    FIELD_DROP = "field_drop"
     ITEM_DROPPED = "item_dropped"
     ITEM_ERROR = "item_error"
 
