@@ -263,8 +263,8 @@ def _find_same(bad: Example, items: list[_Item]) -> _Item | None:
     fitting = [i for i in items if bad.item_class in (None, i.item_class)]
     if len(fitting) == 1 and not bad.neighbours:
         return fitting[0]
-    if bad.item_class is None:
-        # The bad page has no items at all, so the first one with the field will do.
+    if not any(not is_empty(value) for value in bad.data.values()):
+        # The bad page has no item, or only an empty one, so any with the field will do.
         return next((i for i in fitting if not is_empty(i.data.get(bad.field))), None)
 
     def count_equal(item: _Item) -> int:

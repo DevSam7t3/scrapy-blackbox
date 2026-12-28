@@ -120,6 +120,10 @@ def _find_cause(
     if bad_tree is None or _has_error_status(good, bad):
         return Finding(Cause.OTHER_PAGE)
     good_scope, bad_scope = find_scope(good_tree, good), find_scope(bad_tree, bad)
+    if is_same_item and not bad.neighbours:
+        # The item belongs to the whole bad page, so its places can only be compared
+        # with those in the whole good page.
+        good_scope = good_tree
     if good_scope is None or bad_scope is None:
         return Finding(Cause.UNCLEAR_ITEM)
     known = find_value(good_scope, good.value, good.field, good.page["url"])

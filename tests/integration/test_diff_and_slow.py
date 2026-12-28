@@ -147,6 +147,37 @@ def test_another_page_of_the_same_callback(
     assert not data["has_same_value"]
 
 
+def test_a_list_that_needs_javascript_now(
+    crawl: Crawl, tmp_path: Path, capsys: Any
+) -> None:
+    class ListSpider(ProductSpider):
+        n_pages = 1
+
+        def parse(self, response: Response) -> Iterator[Any]:
+            # Without any product it still yields one, with nothing in it.
+            for product in response.css("li") or [response.css("li")]:
+                yield {
+                    "name": product.css("b::text").get(),
+                    "price": product.css("i::text").get(),
+                }
+
+    items = "".join(f"<li><b>Relay {n}</b><i>£{n}.50</i></li>" for n in range(10, 13))
+    script = "<script>prices = ['£10.50', '£11.50']</script>"
+    for number, body in enumerate((f"<ul>{items}</ul>", f"<ul></ul>{script}")):
+        settings = offline(
+            lambda request, body=body: HtmlResponse(  # type: ignore[misc]
+                request.url, body=body, encoding="utf-8", request=request
+            )
+        )
+        crawl(ListSpider, recorder_settings(tmp_path) | settings)
+        for path in tmp_path.glob("site/2*.db"):
+            path.rename(path.with_name(f"1000000{number}-000000-aaaaaa.db"))
+
+    data = result_of(capsys, tmp_path, "--field", "price")
+
+    assert (data["is_same_item"], data["cause"]) == (True, "in_code")
+
+
 def test_without_a_good_page(crawl: Crawl, tmp_path: Path, capsys: Any) -> None:
     record(crawl, tmp_path, RENAMED, BLACKBOX_REQUIRED_FIELDS={"*": ["price"]})
 
