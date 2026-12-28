@@ -62,6 +62,8 @@ TABLES: dict[str, dict[str, str]] = {
         "t_yielded": "REAL",
         "t_scheduled": "REAL",
         "t_reached": "REAL",
+        # When its turn came. Missing if the download failed before the headers.
+        "t_started": "REAL",
         "t_left": "REAL",
         "latency": "REAL",
         # Older parents were forgotten, because the chain was too long.

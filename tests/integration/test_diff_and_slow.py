@@ -85,7 +85,7 @@ def test_a_renamed_class_with_a_protected_run_as_the_good_example(
     data = result_of(capsys, tmp_path)
 
     assert data["cause"] == "moved"
-    assert (data["is_same_page"], data["has_same_value"]) == (True, True)
+    assert (data["is_same_item"], data["has_same_value"]) == (True, True)
     assert data["good"]["run"] == good_run.id
     assert data["good"]["place"]["path"][-1] == "p.price"
     assert data["bad"]["place"]["path"][-1] == "p.cost"
@@ -143,7 +143,7 @@ def test_another_page_of_the_same_callback(
 
     data = result_of(capsys, tmp_path, "--field", "price")
 
-    assert (data["is_same_page"], data["cause"]) == (False, "moved")
+    assert (data["is_same_item"], data["cause"]) == (False, "moved")
     assert not data["has_same_value"]
 
 
@@ -186,6 +186,16 @@ class SlowServerSpider(PagesSpider):
     path = "/slow"
 
 
+class SlowBodySpider(PagesSpider):
+    path = "/body-slow"
+
+
+class ManyItemsSpider(PagesSpider):
+    def parse(self, response: Response) -> Iterator[Any]:
+        for number in range(5):
+            yield {"price": number}
+
+
 class SlowCallbackSpider(PagesSpider):
     seconds = 0.1
 
@@ -197,7 +207,10 @@ class SlowCallbackSpider(PagesSpider):
         (SlowServerSpider, {"ITEM_PIPELINES": {AsyncPipeline: 1}}, "server"),
         (SlowCallbackSpider, {}, "callback"),
         (PagesSpider, {"ITEM_PIPELINES": {SleepingPipeline: 1}}, "pipelines"),
+        (ManyItemsSpider, {"ITEM_PIPELINES": {SleepingPipeline: 1}}, "pipelines"),
         (PagesSpider, {"DOWNLOAD_DELAY": 0.15}, "turn"),
+        # The headers come at once, but the body takes long.
+        (SlowBodySpider, {}, "server"),
     ],
 )
 def test_the_bottleneck(
@@ -216,6 +229,32 @@ def test_the_bottleneck(
 
     assert execute(tmp_path, "slow", "site") == 0
     assert "Likely bottleneck: the " in capsys.readouterr().out
+
+
+def test_the_limit_of_the_project_is_named(
+    crawl: Crawl, tmp_path: Path, capsys: Any
+) -> None:
+    settings = recorder_settings(tmp_path) | {"CONCURRENT_REQUESTS": 1}
+    crawl(SlowBodySpider, settings)
+
+    execute(tmp_path, "slow", "site")
+
+    text = capsys.readouterr().out
+    assert "More requests were waiting" in text
+    assert "CONCURRENT_REQUESTS=1" in text
+
+
+def test_no_bottleneck_from_a_part_of_the_requests(
+    crawl: Crawl, tmp_path: Path, capsys: Any
+) -> None:
+    settings = {"BLACKBOX_RECORD": "failures", "BLACKBOX_FIRST_N": 1}
+    crawl(PagesSpider, recorder_settings(tmp_path) | settings)
+
+    execute(tmp_path, "slow", "site")
+    assert "The bottleneck is unknown" in capsys.readouterr().out
+    execute(tmp_path, "slow", "site", "--json")
+    data = json.loads(capsys.readouterr().out)
+    assert (data["is_partial"], data["bottleneck"], data["idle"]) == (True, None, None)
 
 
 def test_a_crawl_without_times(crawl: Crawl, tmp_path: Path, capsys: Any) -> None:

@@ -8,7 +8,7 @@ from typing import Any
 
 from scrapy_blackbox.codec import decode
 from scrapy_blackbox.commands.common import FINE, CommandError, Context
-from scrapy_blackbox.explain import gaps
+from scrapy_blackbox.explain import gaps, misses_requests
 from scrapy_blackbox.store.reader import open_recording
 from scrapy_blackbox.store.runs import Run
 from scrapy_blackbox.text import columns, json_text, one_line, shorten
@@ -32,6 +32,9 @@ LIMITS = (
     "AUTOTHROTTLE_ENABLED",
 )
 
+# If downloads ran in so much of the time of the code, async code was not to blame.
+MANY_DOWNLOADS = 0.6
+
 # With fewer downloads at a time, a crawl hardly runs in parallel.
 FEW_DOWNLOADS = 2
 
@@ -51,35 +54,50 @@ def slow(context: Context, arguments: list[str]) -> int:
 
 
 def _to_json(run: Run, times: CrawlTimes) -> dict[str, Any]:
+    is_partial = misses_requests(run)
+    data = asdict(times)
+    if is_partial:
+        # These need all requests.
+        data |= dict.fromkeys(("explained", "idle", "parallel_downloads"))
     return {
         "run": run.id,
-        "bottleneck": times.bottleneck,
-        **asdict(times),
+        "bottleneck": None if is_partial else times.bottleneck,
+        "is_partial": is_partial,
+        **data,
         "notes": gaps(run),
     }
 
 
 def _paragraphs(run: Run, spider: str, times: CrawlTimes) -> list[str]:
-    result = [
-        one_line(f"{spider}, run {run.id}: {seconds_text(times.total)}"),
-        "Likely bottleneck: " + _advice(run, times),
-    ]
+    is_partial = misses_requests(run)
+    result = [one_line(f"{spider}, run {run.id}: {seconds_text(times.total)}")]
+    if is_partial:
+        result.append(
+            "The bottleneck is unknown, because the recording does not have all "
+            "requests. The times below are those of the saved ones."
+        )
+    else:
+        result.append(f"Likely bottleneck: {_advice(run, times)}")
     names = {STAGE_NAMES[stage]: each for stage, each in times.stages.items()}
     result.append(_table("Time of one request", names))
-    result.append(
-        "Do not add these up: requests overlap, and wait in the queue for the "
-        "other stages.\n"
-        f"Downloads at the same time: {times.parallel_downloads:.1f} on average"
-    )
+    explanation = "Do not add these up, because requests overlap."
+    if not is_partial and times.stages[Stage.SERVER].count:
+        explanation += (
+            f" On average {times.parallel_downloads:.1f} downloads ran at once."
+        )
+    if times.stages[Stage.PIPELINES].total > times.total / 10:
+        explanation += "\nThe time of an item contains its wait for other items."
+    result.append(explanation)
     if len(times.callbacks) > 1:
         result.append(_table("Callbacks", times.callbacks))
     if len(times.domains) > 1:
         result.append(_table("Domains", times.domains))
-    if times.retried.count:
-        lost = seconds_text(times.retried.total)
-        count = times.retried.count
-        word = "download was" if count == 1 else "downloads were"
-        result.append(f"Retries: {count} {word} tried again, which cost {lost}")
+    if count := times.retried.count:
+        word = "download" if count == 1 else "downloads"
+        result.append(
+            f"Retries: {count} {word} failed and had to be tried again. They took "
+            f"{seconds_text(times.retried.median)} each (median)."
+        )
     if notes := gaps(run):
         result.append("\n".join(f"Note: {one_line(note)}" for note in notes))
     return result
@@ -89,23 +107,26 @@ def _advice(run: Run, times: CrawlTimes) -> str:
     stage = times.bottleneck
     if stage is None:
         return (
-            f"none of the stages. In {_share(times.idle, times)} of the crawl no "
-            "download and no callback was active, so the spider waited for something "
-            "else, such as its own start or end."
+            f"none. In {_share(times.idle, times)} of the crawl no download and no "
+            "callback was active. The spider started, ended, or waited for something "
+            "else."
         )
     share = _share(times.explained[stage], times)
     if stage is Stage.TURN:
-        text = (
+        return (
             f"the limits of the project, for {share} of the crawl. Requests were "
-            "ready, but had to wait for the download delay or for other downloads."
+            "ready, but had to wait for the download delay or for a free place."
+            + _limits_text(run)
         )
-        if limits := _limits(run):
-            text += f"\nThis run had {limits}."
-        return text
     if stage is Stage.SERVER:
         text = f"the server or the network, for {share} of the crawl."
         if times.is_mostly_retries:
             text += " Most of it went into downloads that failed and were tried again."
+        elif times.has_waiting_requests:
+            text += (
+                " More requests were waiting, so higher limits can help, if the site "
+                "allows that." + _limits_text(run)
+            )
         elif times.parallel_downloads < FEW_DOWNLOADS:
             text += (
                 " The downloads ran nearly one after another. More of them can run at "
@@ -113,15 +134,27 @@ def _advice(run: Run, times: CrawlTimes) -> str:
             )
         return text
     if stage is Stage.CALLBACK:
-        name = next(iter(times.callbacks))
-        return (
-            f"the callbacks, for {share} of the crawl, most of all {one_line(name)}. "
-            "While a callback runs, nothing else does, unless it awaits something."
+        text = (
+            f"the callbacks, for {share} of the crawl, most of all "
+            f"{one_line(next(iter(times.callbacks)))}. While a normal callback runs, "
+            "nothing else does."
         )
-    return (
-        f"the item pipelines, for {share} of the crawl. A pipeline that waits for a "
-        "database or a file stops the whole crawl, unless it is async."
-    )
+    else:
+        text = (
+            f"the item pipelines, for {share} of the crawl. A pipeline that waits for "
+            "a database or a file stops everything else, unless it is async."
+        )
+    if times.downloading > MANY_DOWNLOADS * times.total:
+        text += (
+            " If this code is async, it is not the reason, but the server or the "
+            "network, since downloads ran at the same time."
+        )
+    return text
+
+
+def _limits_text(run: Run) -> str:
+    limits = _limits(run)
+    return f"\nThis run had {limits}." if limits else ""
 
 
 def _limits(run: Run) -> str:

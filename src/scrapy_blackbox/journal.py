@@ -70,6 +70,7 @@ class Journal:
                 "t_yielded": record.t_yielded,
                 "t_scheduled": record.t_scheduled,
                 "t_reached": record.t_reached,
+                "t_started": _start_of_download(record),
                 "t_left": record.t_left,
                 "latency": record.latency,
                 "is_chain_cut": record.is_chain_cut,
@@ -191,3 +192,10 @@ def _losses(page: Page, callback_input: CallbackInput) -> list[str]:
 
 def _json_or_none(data: JsonObject | None) -> str | None:
     return None if data is None else json.dumps(data)
+
+
+def _start_of_download(record: RequestRecord) -> float | None:
+    """Scrapy measures the time from the start to the headers, but not the start."""
+    if record.t_headers is None or record.latency is None:
+        return None
+    return max(record.t_headers - record.latency, record.t_reached or 0.0)

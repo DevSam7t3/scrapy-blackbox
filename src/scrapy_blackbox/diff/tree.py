@@ -13,7 +13,7 @@ from parsel import Selector
 TELLING_ATTRIBUTES = ("itemprop", "property", "name", "data-testid")
 
 # Their text is code. A value in it can still be found.
-CODE_TAGS = ("script", "style", "template", "noscript")
+CODE_TAGS = ("script", "style", "template")
 
 # The text of an element with its children is only needed for short values.
 MAX_TEXT = 300
@@ -33,11 +33,13 @@ class Node:
     attributes: dict[str, str] = field(default_factory=dict)
     is_code: bool = False
 
-    def path(self) -> list[Node]:
-        """All nodes from the root to this one."""
-        nodes = [self]
-        while (parent := nodes[-1].parent) is not None:
-            nodes.append(parent)
+    def path(self, top: Node | None = None) -> list[Node]:
+        """The nodes from the root to this one, or those below ``top``."""
+        nodes: list[Node] = []
+        node: Node | None = self
+        while node is not None and node is not top:
+            nodes.append(node)
+            node = node.parent
         return nodes[::-1]
 
     def walk(self) -> Iterator[Node]:
@@ -140,8 +142,9 @@ def _from_json(data: Any) -> Node:
         elif isinstance(value, list):
             pairs = [("[]", inner) for inner in value]
         else:
-            text = value if isinstance(value, str) else json.dumps(value)
-            node.text = node.full_text = one_space(text)
+            if value is not None:
+                text = value if isinstance(value, str) else json.dumps(value)
+                node.text = node.full_text = one_space(text)
             continue
         for label, inner in pairs:
             child = Node(label, parent=node)

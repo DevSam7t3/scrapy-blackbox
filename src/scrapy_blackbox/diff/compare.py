@@ -2,90 +2,100 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 
 from scrapy_blackbox.diff.examples import Example
 from scrapy_blackbox.diff.outline import Line, compare_around
-from scrapy_blackbox.diff.search import Place, find_similar, find_value
+from scrapy_blackbox.diff.scope import find_scope
+from scrapy_blackbox.diff.search import (
+    Place,
+    find_value,
+    looks_like,
+    only_exact,
+    places_like,
+    rank,
+)
 from scrapy_blackbox.diff.tree import Node, parse, title
 
-# A page that is so much smaller is hardly the same kind of page.
-MUCH_SMALLER = 4
+# With fewer common names of elements, two pages are of another kind.
+MIN_COMMON_NAMES = 0.4
+
+# With fewer names, only their tags are compared. One new class would change a lot.
+FEW_NAMES = 5
+
+# Nearly every page has these.
+COMMON_TAGS = {"html", "head", "body", "title", "meta", "link", "script", "style", "$"}
 
 
 class Cause(StrEnum):
     """The likely reason. It is never certain."""
 
+    # The value is in another place now.
     MOVED = "moved"
+    # A selector for the old place still finds a value.
     SAME_PLACE = "same_place"
+    # The value is only in a script now.
     IN_CODE = "in_code"
-    OTHER_PAGE = "other_page"
+    # The old place has a text that is no such value, such as "Sold out".
+    OTHER_TEXT = "other_text"
+    # The old place is empty or gone, and no new one was found.
     GONE = "gone"
-    # The value cannot be found where it should be, so nothing can be said.
-    UNKNOWN = "unknown"
+    OTHER_PAGE = "other_page"
+    # The value is not in the good page, so nothing can be said.
+    NOT_FOUND = "not_found"
+    # The page has several items, and it is not clear which part belongs to this one.
+    UNCLEAR_ITEM = "unclear_item"
     NO_BODY = "no_body"
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    """What the pages say about the value."""
+
+    cause: Cause
+    # Where the value was in the good page
+    good_place: Place | None = None
+    # Where the bad page has it, or a similar one, or what is at the old place
+    bad_place: Place | None = None
+    has_same_value: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class Comparison:
     good: Example
     bad: Example
-    # Whether both are the same page, in different runs
-    is_same_page: bool
-    cause: Cause
+    # Whether both have the same item, in different runs
+    is_same_item: bool
+    finding: Finding
     good_title: str = ""
     bad_title: str = ""
-    # Where the value is in the good page, and where it or a similar one is in the bad
-    good_place: Place | None = None
-    bad_place: Place | None = None
-    has_same_value: bool = False
     # The element around the value that both pages have, and what differs in it
     surroundings: list[str] = field(default_factory=list)
     lines: list[Line] = field(default_factory=list)
 
 
-def compare(good: Example, bad: Example, *, is_same_page: bool) -> Comparison:
+def compare(good: Example, bad: Example, *, is_same_item: bool) -> Comparison:
     good_tree, bad_tree = _tree(good), _tree(bad)
-    titles = (title(good_tree), title(bad_tree))
-    if bad.body is None:
-        return Comparison(good, bad, is_same_page, Cause.NO_BODY, *titles)
-    if good_tree is None:
-        return Comparison(good, bad, is_same_page, Cause.UNKNOWN, *titles)
-    places = find_value(good_tree, good.value, good.field, good.page["url"])
-    if not places or bad_tree is None:
-        is_other = bad_tree is None or _is_other_page(good, bad, titles, is_same_page)
-        cause = Cause.OTHER_PAGE if is_other else Cause.UNKNOWN
-        place = places[0] if places else None
-        return Comparison(good, bad, is_same_page, cause, *titles, good_place=place)
-    good_place = places[0]
-    bad_place, has_same_value = _find_in_bad(
-        bad_tree, good, good_place, bad, is_same_page=is_same_page
-    )
-    if bad_place is None:
-        is_other = _is_other_page(good, bad, titles, is_same_page)
-        cause = Cause.OTHER_PAGE if is_other else Cause.GONE
-    elif bad_place.path == good_place.path:
-        cause = Cause.SAME_PLACE
-    elif bad_place.node.is_code and not good_place.node.is_code:
-        cause = Cause.IN_CODE
-    else:
-        cause = Cause.MOVED
-    surroundings, lines = compare_around(
-        good_place.node, bad_tree, bad_place.node if bad_place else None
-    )
+    finding = _find_cause(good, good_tree, bad, bad_tree, is_same_item=is_same_item)
+    surroundings: list[str] = []
+    lines: list[Line] = []
+    bad_scope = None if bad_tree is None else find_scope(bad_tree, bad)
+    # Another item at the same place says nothing about what changed.
+    is_other_item = finding.cause is Cause.SAME_PLACE and not is_same_item
+    has_changes = finding.cause is not Cause.OTHER_PAGE and not is_other_item
+    if finding.good_place and bad_scope and has_changes:
+        place = finding.bad_place
+        surroundings, lines = compare_around(finding.good_place, bad_scope, place)
     return Comparison(
         good,
         bad,
-        is_same_page,
-        cause,
-        *titles,
-        good_place=good_place,
-        bad_place=bad_place,
-        has_same_value=has_same_value,
-        surroundings=surroundings,
-        lines=lines,
+        is_same_item,
+        finding,
+        title(good_tree),
+        title(bad_tree),
+        surroundings,
+        lines,
     )
 
 
@@ -95,41 +105,132 @@ def _tree(example: Example) -> Node | None:
     return parse(example.body, example.page["response_class"])
 
 
-def _find_in_bad(
-    tree: Node, good: Example, good_place: Place, bad: Example, *, is_same_page: bool
-) -> tuple[Place | None, bool]:
-    """Where the bad page has the value, and whether it is really the same one."""
-    # Another product has another price, so its value proves nothing there.
-    if is_same_page:
-        places = find_value(tree, good.value, good.field, bad.page["url"])
-        for place in places:
-            if place.path == good_place.path:
-                return place, True
-        if places:
-            return places[0], True
-    similar = [
-        *_at_same_place(tree, good_place),
-        *find_similar(tree, good.value, good.field),
+def _find_cause(
+    good: Example,
+    good_tree: Node | None,
+    bad: Example,
+    bad_tree: Node | None,
+    *,
+    is_same_item: bool,
+) -> Finding:
+    if bad.body is None:
+        return Finding(Cause.NO_BODY)
+    if good_tree is None:
+        return Finding(Cause.NOT_FOUND)
+    if bad_tree is None or _has_error_status(good, bad):
+        return Finding(Cause.OTHER_PAGE)
+    good_scope, bad_scope = find_scope(good_tree, good), find_scope(bad_tree, bad)
+    if good_scope is None or bad_scope is None:
+        return Finding(Cause.UNCLEAR_ITEM)
+    known = find_value(good_scope, good.value, good.field, good.page["url"])
+    if is_same_item and known:
+        now = find_value(bad_scope, good.value, good.field, bad.page["url"])
+        if (finding := _follow_value(known, now)) is not None:
+            return finding
+    if _common_names(good_tree, bad_tree) < MIN_COMMON_NAMES:
+        return Finding(Cause.OTHER_PAGE, next(iter(known), None))
+    if not known:
+        return Finding(Cause.NOT_FOUND)
+    return _find_other_value(known, bad_scope, good.field)
+
+
+def _follow_value(known: list[Place], now: list[Place]) -> Finding | None:
+    """What became of the same value, or None if it left without a new place.
+
+    Pages often show a value more than once, such as a name in the title too. The
+    places that still have it cannot explain why it is missing.
+    """
+    paths_known = {place.path_in_scope for place in known}
+    paths_now = {place.path_in_scope for place in now}
+    known = only_exact(known)
+    lost = [place for place in known if place.path_in_scope not in paths_now]
+    new = [place for place in now if place.path_in_scope not in paths_known]
+    if not lost and now:
+        still = next(p for p in now if p.path_in_scope == known[0].path_in_scope)
+        return Finding(Cause.SAME_PLACE, known[0], still, has_same_value=True)
+    if lost and new:
+        is_in_code = new[0].node.is_code and not lost[0].node.is_code
+        cause = Cause.IN_CODE if is_in_code else Cause.MOVED
+        return Finding(cause, lost[0], new[0], has_same_value=True)
+    return None
+
+
+def _find_other_value(known: list[Place], bad_scope: Node, field: str) -> Finding:
+    """Look for another value of the same kind, such as a new price.
+
+    The value itself is not there, or belongs to another product.
+    """
+    # Places that are as likely as the best one. The others prove little.
+    known = only_exact(known)
+    known = [place for place in known if rank(place, field) == rank(known[0], field)]
+    texts: dict[tuple[str, ...], list[Place]] = {}
+    for place in places_like(bad_scope, known):
+        texts.setdefault(place.path_in_scope, []).append(place)
+    lost = [
+        place
+        for place in known
+        if not any(
+            looks_like(other.shown_value, place.shown_value)
+            for other in texts.get(place.path_in_scope, [])
+        )
     ]
-    return next(iter(similar), None), False
+    if not lost:
+        first = known[0]
+        return Finding(Cause.SAME_PLACE, first, texts[first.path_in_scope][0])
+    place = lost[0]
+    successor = _successor(place, bad_scope)
+    if successor is not None:
+        return Finding(Cause.MOVED, place, successor)
+    at_place = [each for each in texts.get(place.path_in_scope, []) if each.shown_value]
+    if at_place:
+        return Finding(Cause.OTHER_TEXT, place, at_place[0])
+    return Finding(Cause.GONE, place)
 
 
-def _at_same_place(tree: Node, good_place: Place) -> Iterator[Place]:
-    for node in tree.walk():
-        if node.label != good_place.node.label:
+def _successor(place: Place, bad_scope: Node) -> Place | None:
+    """An element that took the role of the old one, if there is one.
+
+    It is new, it has the same tag and the same parent, and its text fits.
+    """
+    if place.node.is_code or place.node is place.scope:
+        return None
+    assert place.node.parent is not None
+    old = {node.label for node in place.node.parent.children}
+    parents = [node.label for node in place.node.path(place.scope)[:-1]]
+    tag = _tag(place.node)
+    for node in bad_scope.walk():
+        if node is bad_scope or _tag(node) != tag or node.is_code:
             continue
-        place = Place(node, good_place.attribute)
-        has_attribute = good_place.attribute in (None, *node.attributes)
-        if has_attribute and place.path == good_place.path and place.shown_value:
-            yield place
+        if node.label in old:
+            continue
+        if [each.label for each in node.path(bad_scope)[:-1]] != parents:
+            continue
+        candidate = Place(node, bad_scope, place.attribute)
+        if looks_like(candidate.shown_value, place.shown_value):
+            return candidate
+    return None
 
 
-def _is_other_page(
-    good: Example, bad: Example, titles: tuple[str, str], is_same_page: bool
-) -> bool:
-    """Whether the bad page looks like another kind of page, such as an error."""
-    if bad.page["status"] != good.page["status"]:
-        return True
-    if (bad.page["body_size"] or 0) * MUCH_SMALLER < (good.page["body_size"] or 0):
-        return True
-    return is_same_page and titles[0] != titles[1]
+def _tag(node: Node) -> str:
+    # The name of a JSON key is all it has, so a new key can have the old role.
+    if node.label.startswith('"'):
+        return '"'
+    return node.label.partition("[")[0].partition("#")[0].partition(".")[0]
+
+
+def _has_error_status(good: Example, bad: Example) -> bool:
+    return bool(bad.page["status"] >= 400 and bad.page["status"] != good.page["status"])
+
+
+def _common_names(good: Node, bad: Node) -> float:
+    """The share of the names in the good page that the bad one has too."""
+    good_names = {node.label for node in good.walk()} - COMMON_TAGS
+    bad_names = {node.label for node in bad.walk()} - COMMON_TAGS
+    is_json = good.label == "$"
+    if len(good_names) < FEW_NAMES and not is_json:
+        good_names, bad_names = (
+            {_tag(node) for node in tree.walk()} - COMMON_TAGS for tree in (good, bad)
+        )
+    if not good_names:
+        return 1.0
+    return len(good_names & bad_names) / len(good_names)

@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from typing import Any
 
 import pytest
 
 from scrapy_blackbox.commands.slow import seconds_text
 from scrapy_blackbox.store.schema import create_script
-from scrapy_blackbox.timing import CrawlTimes, Stage, Times, measure, subtract, union
+from scrapy_blackbox.timing import (
+    CrawlTimes,
+    Stage,
+    Times,
+    length,
+    measure,
+    subtract,
+    union,
+)
 
 
 def crawl(rows: list[dict[str, Any]], total: float | None) -> CrawlTimes:
@@ -43,8 +52,11 @@ def insert(connection: sqlite3.Connection, table: str, row: dict[str, Any]) -> N
     connection.execute(sql, list(row.values()))
 
 
-def request(start: float, end: float, latency: float | None = None) -> dict[str, Any]:
-    return {"t_scheduled": 0, "t_reached": start, "t_left": end, "latency": latency}
+def request(reached: float, end: float, seconds: float | None = None) -> dict[str, Any]:
+    """A download that ran for the last seconds until its end."""
+    started = None if seconds is None else end - seconds
+    times = {"t_scheduled": reached, "t_reached": reached}
+    return times | {"t_started": started, "t_left": end}
 
 
 def page(start: float, end: float, callback: float = 0, pipeline: float = 0) -> Any:
@@ -59,7 +71,7 @@ def page(start: float, end: float, callback: float = 0, pipeline: float = 0) -> 
 def test_the_percentile_ignores_a_single_exception() -> None:
     times = Times.of([*range(1, 100), 1000])
 
-    assert (times.count, times.median, times.slowest) == (100, 50, 95)
+    assert (times.count, times.median, times.slowest) == (100, 50.5, 95)
 
 
 def test_spans() -> None:
@@ -95,8 +107,15 @@ def test_items_that_wait_for_each_other_are_not_parallel() -> None:
     assert times.explained[Stage.PIPELINES] == 16
 
 
+def test_items_of_one_page_that_wait_for_each_other() -> None:
+    # Ten items take 0.1 seconds each, so the last one is done after one second.
+    rows = [request(0, 9, 9) | page(n, n + 1, pipeline=5.5) for n in range(9)]
+
+    assert crawl(rows, 9).bottleneck is Stage.PIPELINES
+
+
 def test_waiting_for_a_turn_is_not_the_server() -> None:
-    times = crawl([request(0, n, 0.5) for n in range(1, 11)], 10)
+    times = crawl([request(0, n, 0.3) for n in range(1, 11)], 10)
 
     assert times.bottleneck is Stage.TURN
 
@@ -115,6 +134,34 @@ def test_a_crawl_that_waits_for_something_else() -> None:
 
 def test_a_crawl_that_never_ended_lasts_until_its_last_moment() -> None:
     assert crawl([request(0, 7, 1)], None).total == 7
+
+
+def test_the_attempts_of_an_awaited_download_are_no_time_of_the_callback() -> None:
+    first = request(1, 3) | {"kind": "inline", "parent_id": "1"}
+    second = request(3, 5, 2) | {"kind": "retry", "parent_id": "2"}
+    times = crawl([request(0, 1, 1) | page(1, 5, callback=4.0), first, second], 5)
+
+    assert times.stages[Stage.CALLBACK].total == 0
+
+
+def test_many_waiting_requests_do_not_hide_a_slow_server() -> None:
+    # Eight of sixteen always run, as with the default settings.
+    rows = [request(n // 8, n // 8 + 2, 1) for n in range(80)]
+
+    times = crawl(rows, 11)
+
+    assert times.bottleneck is Stage.SERVER
+    assert times.explained[Stage.SERVER] == 10
+    assert times.has_waiting_requests
+
+
+def test_many_spans_are_quick() -> None:
+    spans = [(float(n), n + 0.5) for n in range(100_000)]
+
+    start = time.perf_counter()
+    assert length(subtract(spans, [(s + 0.1, e) for s, e in spans])) > 0
+
+    assert time.perf_counter() - start < 2
 
 
 def test_retries_are_counted() -> None:

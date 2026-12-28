@@ -6,7 +6,7 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 from scrapy_blackbox.diff.tree import Node, one_space
 from scrapy_blackbox.text import without_tags
@@ -19,26 +19,53 @@ MIN_LENGTH_IN_TEXT = 3
 
 LINK_ATTRIBUTES = ("href", "src", "content", "data-src")
 
+# A text of this length is never somewhere by coincidence, also if it ends in the
+# middle of a word.
+LONG_TEXT = 40
+
+# Languages that are written without spaces have their characters after this one.
+LAST_WITH_SPACES = "\u2e7f"
+
+# What a number can have next to it, such as "EUR", and still look like a price.
+MAX_LETTERS_AROUND_NUMBER = 4
+
+_NUMBER = re.compile(r"\d[\d.,'\s]*")
+_PRICE = re.compile(r"\D{1,4}?(\d[\d.,]*\d)|(\d[\d.,]*\d)\D{1,4}")
+# The names of attributes in a label say nothing about the value, such as [name="x"].
+_ATTRIBUTE_NAME = re.compile(r"\[[\w-]+=")
+
 
 @dataclass(frozen=True, slots=True)
 class Place:
-    """A node with the value, and how it was found there."""
+    """A node with a value, and how it was found there."""
 
     node: Node
+    # The part of the page that belongs to the item
+    scope: Node
     # The attribute that holds the value, if it is not in the text
     attribute: str | None = None
+    # Whether the value is all of the text
     is_exact: bool = False
 
     @property
     def path(self) -> list[str]:
-        labels = [node.label for node in self.node.path()]
-        return [*labels, f"@{self.attribute}"] if self.attribute else labels
+        """The way from the root of the page, for people."""
+        return self._labels(self.node.path())
+
+    @property
+    def path_in_scope(self) -> tuple[str, ...]:
+        """The way inside of the item. It is the same for the items of a list."""
+        return tuple(self._labels(self.node.path(self.scope)))
 
     @property
     def shown_value(self) -> str:
         if self.attribute:
-            return self.node.attributes[self.attribute]
+            return self.node.attributes.get(self.attribute, "")
         return self.node.full_text
+
+    def _labels(self, nodes: list[Node]) -> list[str]:
+        labels = [node.label for node in nodes]
+        return [*labels, f"@{self.attribute}"] if self.attribute else labels
 
 
 def spellings(value: Any) -> list[str]:
@@ -54,8 +81,16 @@ def spellings(value: Any) -> list[str]:
         return []
     if isinstance(value, int | float):
         return _number_spellings(value)
-    text = one_space(str(value))[:MAX_SEARCH_LENGTH].strip()
-    return [text] if text else []
+    text = one_space(str(value))
+    text = text[:MAX_SEARCH_LENGTH].rstrip()
+    texts = [text] if text else []
+    if re.fullmatch(r"\d+\.\d+", text):
+        # The spider cleaned it, for example from "1,234.50".
+        texts += _number_spellings(float(text))
+    elif (price := _PRICE.fullmatch(text)) is not None:
+        # A script often has the same price without its currency.
+        texts.append(price[1] or price[2])
+    return texts
 
 
 def _number_spellings(number: float) -> list[str]:
@@ -70,99 +105,123 @@ def _number_spellings(number: float) -> list[str]:
     return list(dict.fromkeys(texts))
 
 
-def find_value(tree: Node, value: Any, field: str, page_url: str) -> list[Place]:
+def find_value(scope: Node, value: Any, field: str, page_url: str) -> list[Place]:
     """The places of a value, the most likely one first."""
     texts = [text.casefold() for text in spellings(value)]
     if not texts:
         return []
+    long_enough = [text for text in texts if len(text) >= MIN_LENGTH_IN_TEXT]
+    address = str(without_tags(value))
+    is_address = address.startswith(("http://", "https://"))
 
     def fits(text: str) -> bool | None:
         """True if it is the value, False if it contains it, None if not."""
         text = text.casefold()
-        if any(text == each for each in texts):
+        if text in texts:
             return True
-        long_enough = (t for t in texts if len(t) >= MIN_LENGTH_IN_TEXT)
         return False if any(_contains(text, each) for each in long_enough) else None
 
-    places = _find(tree, fits)
-    address = str(without_tags(value))
-    if urlsplit(address).scheme in ("http", "https"):
-        places += _find_link(tree, address, page_url)
-    return _most_likely_first(places, field)
+    places = []
+    for node in scope.walk():
+        if (is_exact := _fit_of_text(node, fits)) is not None:
+            places.append(Place(node, scope, is_exact=is_exact))
+        for name, text in node.attributes.items():
+            if fits(one_space(text)) or (
+                is_address and _leads_to(name, text, address, page_url)
+            ):
+                places.append(Place(node, scope, name, is_exact=True))
+    return sorted(places, key=lambda place: rank(place, field))
 
 
-def find_similar(tree: Node, value: Any, field: str) -> list[Place]:
-    """Places with a text of the same form, such as another price."""
-    shapes = [
-        re.compile(re.sub(r"\d+", r"\\d+", re.escape(text)), re.IGNORECASE)
-        for text in spellings(value)
-        # A number alone has no form.
-        if re.search(r"\d", text) and re.search(r"[^\d.,\s]", text)
-    ]
+def only_exact(places: list[Place]) -> list[Place]:
+    """Leave out longer texts that contain the value, if others are just the value."""
+    exact = [place for place in places if place.is_exact and not place.node.is_code]
+    return exact or places
 
-    def fits(text: str) -> bool | None:
-        return True if any(shape.fullmatch(text) for shape in shapes) else None
 
-    return _most_likely_first(_find(tree, fits), field)
+def rank(place: Place, field: str) -> tuple[bool, bool, bool, bool, bool]:
+    """Spiders mostly read elements of the page itself, named like the field."""
+    label = _ATTRIBUTE_NAME.sub("[", place.node.label.casefold())
+    words = [word for word in re.split(r"[\W_]+", field.casefold()) if word]
+    return (
+        place.node.is_code,
+        any(node.label == "head" for node in place.node.path()),
+        not any(word in label for word in words),
+        not place.is_exact,
+        place.attribute is not None,
+    )
+
+
+def looks_like(text: str, example: str) -> bool:
+    """Whether a text can be another value of the same kind.
+
+    Any text can be a name. But a price has a number, and hardly anything else.
+    """
+    if not text:
+        return False
+    if _NUMBER.search(example) is None:
+        return True
+    return _NUMBER.search(text) is not None and (
+        _count_letters(text) <= _count_letters(example) + MAX_LETTERS_AROUND_NUMBER
+    )
+
+
+def _count_letters(text: str) -> int:
+    return sum(map(str.isalpha, text))
+
+
+def _fit_of_text(node: Node, fits: Callable[[str], bool | None]) -> bool | None:
+    fit = fits(node.text)
+    if fit is not None or node.is_code:
+        return fit
+    fit = fits(node.full_text)
+    if fit is None or any(fits(child.full_text) is not None for child in node.children):
+        # Without the value, or a child is the better place.
+        return None
+    return fit
+
+
+def _leads_to(name: str, link: str, address: str, page_url: str) -> bool:
+    """Whether a link in the page leads to a complete address."""
+    if name not in LINK_ATTRIBUTES or not link.strip():
+        return False
+    try:
+        return urljoin(page_url, link.strip()) == address
+    except ValueError:
+        return False
 
 
 def _contains(text: str, part: str) -> bool:
-    """Whether the part is there, and not only as a piece of a longer number."""
+    """Whether the part is there, and not only as a piece of a word or number."""
+    if len(part) >= LONG_TEXT:
+        return part in text
     start = text.find(part)
     while start >= 0:
         end = start + len(part)
-        cuts_start = part[0].isdigit() and text[max(0, start - 1) : start].isdigit()
-        cuts_end = part[-1].isdigit() and text[end : end + 1].isdigit()
-        if not cuts_start and not cuts_end:
+        if not (
+            _is_in_word(text[max(0, start - 1) : start] or " ", part[0])
+            or _is_in_word(part[-1], text[end : end + 1] or " ")
+        ):
             return True
         start = text.find(part, start + 1)
     return False
 
 
-def _find(tree: Node, fits: Callable[[str], bool | None]) -> list[Place]:
-    places = []
-    for node in tree.walk():
-        if (is_exact := fits(node.text)) is None and not node.is_code:
-            is_exact = fits(node.full_text)
-            if is_exact is not None and any(
-                fits(child.full_text) is not None for child in node.children
-            ):
-                # The child is the better place.
-                is_exact = None
-        if is_exact is not None:
-            places.append(Place(node, is_exact=is_exact))
-        places += [
-            Place(node, name, is_exact=True)
-            for name, text in node.attributes.items()
-            if fits(one_space(text)) is True
-        ]
-    return places
+def _is_in_word(first: str, second: str) -> bool:
+    """Whether two characters next to each other are in the same word."""
+    return all(c.isalnum() and c <= LAST_WITH_SPACES for c in (first, second))
 
 
-def _find_link(tree: Node, address: str, page_url: str) -> list[Place]:
-    """Relative links that lead to a complete address."""
-    places = []
-    for node in tree.walk():
-        for name in LINK_ATTRIBUTES:
-            try:
-                is_same = urljoin(page_url, node.attributes.get(name)) == address
-            except ValueError:
-                continue
-            if is_same and name in node.attributes:
-                places.append(Place(node, name, is_exact=True))
-    return places
-
-
-def _most_likely_first(places: Iterable[Place], field: str) -> list[Place]:
-    words = [word for word in re.split(r"[\W_]+", field.casefold()) if word]
-
-    def rank(place: Place) -> tuple[bool, bool, bool, bool]:
-        label = place.node.label.casefold()
-        return (
-            place.node.is_code,
-            not any(word in label for word in words),
-            not place.is_exact,
-            place.attribute is not None,
-        )
-
-    return sorted(places, key=rank)
+def places_like(scope: Node, others: Iterable[Place]) -> list[Place]:
+    """The places in another page that a selector for one of these would find."""
+    wanted = {place.path_in_scope: place for place in others}
+    labels = {place.node.label for place in others}
+    found = []
+    for node in scope.walk():
+        if node.label not in labels:
+            continue
+        for attribute in {place.attribute for place in wanted.values()}:
+            place = Place(node, scope, attribute)
+            if place.path_in_scope in wanted:
+                found.append(place)
+    return found

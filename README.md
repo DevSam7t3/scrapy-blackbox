@@ -273,8 +273,8 @@ Good page: https://shop.example/p/123
   title   Relay                   Relay
   price   (empty)                 £9.50
 
-Likely cause: the selector. The bad page has the value, but in another place. If that is
-the right one, the selector needs a change.
+Likely cause: the selector. The bad page has the value in a new place. If that is the
+right one, the selector needs a change.
 
 In the good page: div.product > p.price
                   "£9.50"
@@ -290,13 +290,13 @@ What differs inside of div.product  (- good page, + bad page):
 
 - The bad page is the newest one of the run that lacks the field, or the one whose URL you
   give. Without `--field` it is a required field, or one that the run lost.
-- The good page is the same page in an earlier run, or else another page of the same
-  callback. The last good pages are [never deleted](#limits), so there is one even
+- The good page has the same item in an earlier run, or else another item of the same
+  callback. On a list, only the part of the page around the item is compared. The last good pages are [never deleted](#limits), so there is one even
   if the site has been broken for weeks.
 - It works with HTML, XML and JSON. Only tags, ids, classes and a few attributes such as
   `itemprop` are compared, and not the text.
-- **The cause is likely, not certain.** A value that the spider calculates cannot be found
-  in the page.
+- **The cause is likely, not certain.** If the pages do not show it, for example because the
+  spider calculates the value, the answer is "unknown".
 
 ## Find out what is slow
 
@@ -309,8 +309,10 @@ retries.
   callback or pipeline runs, everything else waits. So a second in your code counts more
   than a second of one of many downloads.
 - The time of an `async` callback includes what it awaits, except for downloads.
-- It needs the level `events` or `full`. With `failures` it only knows the pages that
-  were saved.
+- If your code blocks, such as a pipeline or `start()` with `time.sleep()`, downloads seem to
+  take longer too, since Scrapy only notices their end afterwards.
+- It needs the level `events` or `full`. If a recording does not have all requests, it only
+  shows the times of the saved ones, and names no bottleneck.
 
 ## Settings
 

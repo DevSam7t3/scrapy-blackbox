@@ -53,6 +53,7 @@ class RequestRecord:
     t_yielded: float | None = None
     t_scheduled: float | None = None
     t_reached: float | None = None
+    t_headers: float | None = None
     t_left: float | None = None
     page: Page | None = None
     # Its callback or errback is running, so it can await inline requests.

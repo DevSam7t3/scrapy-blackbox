@@ -1,9 +1,10 @@
 """Finds out where the time of a crawl went.
 
 Adding up the times of all pages does not show it. Sixteen downloads run at the same
-time, so sixteen seconds of them can take one second. But while a normal callback or
-pipeline runs, nothing else does, and downloads that are ready have to wait. So the
-downloads only count for the time in which no page was processed.
+time, so sixteen seconds of them can take one second. So this looks at what was active
+at each moment. While a normal callback or pipeline runs, nothing else does, and
+downloads that are ready have to wait. So the code comes first, then downloads that
+really ran, and then those that only waited for their turn.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
+from statistics import median
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -26,9 +28,13 @@ Span = tuple[float, float]
 # parallel, such as in async pipelines. Then they do not stop the downloads.
 PARALLEL_FACTOR = 2
 
+# Recordings of earlier versions do not have the start of a download. Without the time
+# for the body this is it.
+START_OF_DOWNLOAD = "requests.t_left - requests.latency"
+
 REQUESTS = """
 SELECT requests.id, requests.parent_id, requests.kind, requests.url, requests.callback,
-    requests.t_scheduled, requests.t_reached, requests.t_left, requests.latency,
+    requests.t_scheduled, requests.t_reached, requests.t_left, {started} AS t_started,
     pages.id AS page_id, pages.t_received, pages.t_settled, pages.callback_ms,
     (SELECT SUM(pipeline_ms) FROM items WHERE page_id = pages.id) AS pipeline_ms
 FROM requests LEFT JOIN pages ON pages.request_id = requests.id
@@ -66,7 +72,7 @@ class Times:
             return cls(0, 0.0, 0.0, 0.0)
         return cls(
             len(ordered),
-            _percentile(ordered, 0.5),
+            median(ordered),
             _percentile(ordered, 0.95),
             math.fsum(ordered),
         )
@@ -84,8 +90,10 @@ class CrawlTimes:
     explained: dict[Stage, float]
     # In these seconds nothing was active that a recording shows.
     idle: float
-    # How many the servers answered at the same time, on average
+    # How many ran at the same time, on average
     parallel_downloads: float
+    # The seconds in which a download ran, also while a page was processed
+    downloading: float
     # The ones that took the most time in total come first.
     callbacks: dict[str, Times]
     domains: dict[str, Times]
@@ -95,8 +103,13 @@ class CrawlTimes:
     @property
     def is_mostly_retries(self) -> bool:
         """Whether most of the time for downloads went into failed attempts."""
-        downloads = self.stages[Stage.TURN].total + self.stages[Stage.SERVER].total
-        return self.retried.total > downloads / 2
+        return self.retried.total > self.stages[Stage.SERVER].total / 2
+
+    @property
+    def has_waiting_requests(self) -> bool:
+        """Whether more requests were ready than downloads could run."""
+        waiting = self.stages[Stage.QUEUE].total + self.stages[Stage.TURN].total
+        return waiting > self.stages[Stage.SERVER].total / 2
 
     @property
     def bottleneck(self) -> Stage | None:
@@ -107,71 +120,105 @@ class CrawlTimes:
 
 def measure(connection: sqlite3.Connection, total: float | None) -> CrawlTimes:
     """Read the times of a recording. ``total`` is None if the crawl never ended."""
-    rows = [dict(row) for row in connection.execute(REQUESTS)]
+    names = {row["name"] for row in connection.execute("PRAGMA table_info(requests)")}
+    started = "requests.t_started" if "t_started" in names else START_OF_DOWNLOAD
+    rows = [dict(row) for row in connection.execute(REQUESTS.format(started=started))]
     awaited = _awaited_downloads(rows)
     stages: dict[Stage, list[float]] = {stage: [] for stage in Stage}
     callbacks: dict[str, list[float]] = {}
     domains: dict[str, list[float]] = {}
     retried_ids = {row["parent_id"] for row in rows if row["kind"] == Kind.RETRY}
     retried: list[float] = []
+    waiting: list[Span] = []
     downloads: list[Span] = []
     processing: list[Span] = []
     seconds_of_pages: list[float] = []
     for row in rows:
-        if row["t_scheduled"] is not None and row["t_reached"] is not None:
-            stages[Stage.QUEUE].append(max(0.0, row["t_reached"] - row["t_scheduled"]))
-        if (download := _span(row["t_reached"], row["t_left"])) is not None:
+        if (queued := _span(row["t_scheduled"], row["t_reached"])) is not None:
+            stages[Stage.QUEUE].append(length([queued]))
+        if (download := _download(row)) is not None:
+            turn = (row["t_reached"], download[0])
+            waiting.append(turn)
             downloads.append(download)
-            seconds = download[1] - download[0]
-            # A download that failed has no latency.
-            server = seconds if row["latency"] is None else min(row["latency"], seconds)
-            stages[Stage.TURN].append(seconds - server)
-            stages[Stage.SERVER].append(server)
-            domains.setdefault(urlsplit(row["url"]).netloc, []).append(server)
+            stages[Stage.TURN].append(length([turn]))
+            stages[Stage.SERVER].append(length([download]))
+            domains.setdefault(_domain(row["url"]), []).append(length([download]))
             if row["id"] in retried_ids:
-                retried.append(seconds)
-        window = _span(row["t_received"], row["t_settled"])
+                retried.append(length([download]))
         own_downloads = union(awaited.get(row["id"], []))
-        if window is not None:
-            processing += subtract([window], own_downloads)
-            in_code = (row["callback_ms"] or 0.0) + (row["pipeline_ms"] or 0.0)
-            seconds_of_pages.append(max(0.0, in_code / 1000 - length(own_downloads)))
+        # The time that a callback waited for its own downloads belongs to them.
+        in_callback = max(0.0, (row["callback_ms"] or 0) / 1000 - length(own_downloads))
+        in_pipelines = (row["pipeline_ms"] or 0) / 1000
         if row["callback_ms"] is not None:
-            # The time that it waited for its own downloads belongs to them.
-            seconds = max(0.0, row["callback_ms"] / 1000 - length(own_downloads))
-            stages[Stage.CALLBACK].append(seconds)
+            stages[Stage.CALLBACK].append(in_callback)
             name = callback_text(row["callback"])
-            callbacks.setdefault(name, []).append(seconds)
+            callbacks.setdefault(name, []).append(in_callback)
         if row["pipeline_ms"] is not None:
-            stages[Stage.PIPELINES].append(row["pipeline_ms"] / 1000)
+            stages[Stage.PIPELINES].append(in_pipelines)
+        if (window := _span(row["t_received"], row["t_settled"])) is not None:
+            own_time = subtract([window], own_downloads)
+            processing += own_time
+            # The items of a page also wait for each other.
+            seconds_of_pages.append(min(in_callback + in_pipelines, length(own_time)))
     for (milliseconds,) in connection.execute(PIPELINES_WITHOUT_PAGE):
         stages[Stage.PIPELINES].append(milliseconds / 1000)
 
     times = {stage: Times.of(seconds) for stage, seconds in stages.items()}
-    downloads, processing = union(downloads), union(processing)
-    active = union([*downloads, *processing])
+    waiting, downloads, processing = map(union, (waiting, downloads, processing))
+    active = union([*waiting, *downloads, *processing])
     if total is None:
         total = max([_last_moment(rows), *(end for _, end in active)])
-    seconds_downloading = length(downloads)
+    downloading = length(downloads)
+    in_code = _explain_code(times, seconds_of_pages, length(processing))
+    # Code that runs in parallel does not keep anything else from running.
+    code = processing if in_code else []
+    if not in_code:
+        in_code = _explain_parallel_code(times, processing, downloads)
     return CrawlTimes(
         total=total,
         stages=times,
-        explained=_explain(
-            times,
-            downloads,
-            processing,
-            is_parallel=_is_parallel(seconds_of_pages, length(processing)),
-        ),
+        explained=in_code
+        | {
+            Stage.SERVER: length(subtract(downloads, code)),
+            Stage.TURN: length(subtract(waiting, union([*downloads, *code]))),
+        },
         idle=max(0.0, total - length(active)),
         parallel_downloads=(
-            times[Stage.SERVER].total / seconds_downloading
-            if seconds_downloading
-            else 0.0
+            times[Stage.SERVER].total / downloading if downloading else 0.0
         ),
+        downloading=downloading,
         callbacks=_slowest_first(callbacks),
         domains=_slowest_first(domains),
         retried=Times.of(retried),
     )
+
+
+def _explain_code(
+    times: dict[Stage, Times], seconds_of_pages: list[float], busy: float
+) -> dict[Stage, float]:
+    """The seconds that callbacks and pipelines took from the crawl.
+
+    Empty if several pages were processed at the same time.
+    """
+    if _is_parallel(seconds_of_pages, busy):
+        return {}
+    in_callbacks = min(times[Stage.CALLBACK].total, busy)
+    # Without the time that items waited for each other
+    in_pipelines = min(times[Stage.PIPELINES].total, busy - in_callbacks)
+    return {Stage.CALLBACK: in_callbacks, Stage.PIPELINES: in_pipelines}
+
+
+def _explain_parallel_code(
+    times: dict[Stage, Times], processing: list[Span], downloads: list[Span]
+) -> dict[Stage, float]:
+    """The same for async code. It only counts while no download ran."""
+    only_code = length(subtract(processing, downloads))
+    stages = (Stage.CALLBACK, Stage.PIPELINES)
+    in_code = math.fsum(times[stage].total for stage in stages)
+    return {
+        stage: only_code * times[stage].total / in_code if in_code else 0.0
+        for stage in stages
+    }
 
 
 def _is_parallel(seconds_of_pages: list[float], busy: float) -> bool:
@@ -189,48 +236,37 @@ def _is_parallel(seconds_of_pages: list[float], busy: float) -> bool:
     return needed > busy * PARALLEL_FACTOR
 
 
-def _explain(
-    times: dict[Stage, Times],
-    downloads: list[Span],
-    processing: list[Span],
-    *,
-    is_parallel: bool,
-) -> dict[Stage, float]:
-    """Divide the time of the crawl among the stages. The spans are unions."""
-    in_code = times[Stage.CALLBACK].total + times[Stage.PIPELINES].total
-    in_downloads = times[Stage.TURN].total + times[Stage.SERVER].total
-    if not is_parallel:
-        busy = length(processing)
-        in_callbacks = min(times[Stage.CALLBACK].total, busy)
-        explained = {
-            Stage.CALLBACK: in_callbacks,
-            # Without the time that items waited for each other
-            Stage.PIPELINES: min(times[Stage.PIPELINES].total, busy - in_callbacks),
-        }
-        for_downloads = length(subtract(downloads, processing))
-    else:
-        # Both ran at the same time, so the one with more work counts more.
-        all_active = length(union([*downloads, *processing]))
-        share = all_active / (in_code + in_downloads)
-        explained = {
-            stage: times[stage].total * share
-            for stage in (Stage.CALLBACK, Stage.PIPELINES)
-        }
-        for_downloads = in_downloads * share
-    for stage in (Stage.TURN, Stage.SERVER):
-        part = times[stage].total / in_downloads if in_downloads else 0.0
-        explained[stage] = for_downloads * part
-    return explained
+def _download(row: dict[str, Any]) -> Span | None:
+    """The time in which a download really ran, with its body."""
+    # Without a start it failed, and nobody knows how long it had waited before.
+    start = max(row["t_started"] or 0.0, row["t_reached"] or 0.0)
+    return None if row["t_reached"] is None else _span(start, row["t_left"])
 
 
 def _awaited_downloads(rows: list[dict[str, Any]]) -> dict[str, list[Span]]:
     """The downloads that callbacks waited for, by the id of the callback's request."""
+    by_id = {row["id"]: row for row in rows}
     found: dict[str, list[Span]] = {}
     for row in rows:
+        first, seen = row, {row["id"]}
+        while first["kind"] in (Kind.RETRY, Kind.REDIRECT):
+            # The callback also waited for the attempts after the first one.
+            before = by_id.get(first["parent_id"])
+            if before is None or before["id"] in seen:
+                break
+            first = before
+            seen.add(first["id"])
         span = _span(row["t_reached"], row["t_left"])
-        if row["kind"] == Kind.INLINE and span is not None:
-            found.setdefault(row["parent_id"], []).append(span)
+        if first["kind"] == Kind.INLINE and span is not None:
+            found.setdefault(first["parent_id"], []).append(span)
     return found
+
+
+def _domain(url: str) -> str:
+    try:
+        return urlsplit(url).netloc
+    except ValueError:
+        return url
 
 
 def _last_moment(rows: list[dict[str, Any]]) -> float:
@@ -276,7 +312,8 @@ def subtract(spans: list[Span], others: list[Span]) -> list[Span]:
     for start, end in spans:
         while first < len(others) and others[first][1] <= start:
             first += 1
-        for other_start, other_end in others[first:]:
+        for number in range(first, len(others)):
+            other_start, other_end = others[number]
             if other_start >= end:
                 break
             if other_start > start:
