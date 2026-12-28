@@ -19,6 +19,7 @@ from scrapy_blackbox.commands.common import (
     CommandError,
     Context,
 )
+from scrapy_blackbox.commands.diff import diff
 from scrapy_blackbox.commands.export import export
 from scrapy_blackbox.commands.replay import (
     argument,
@@ -29,6 +30,7 @@ from scrapy_blackbox.commands.replay import (
 from scrapy_blackbox.commands.report import report
 from scrapy_blackbox.commands.runs import runs
 from scrapy_blackbox.commands.show import show
+from scrapy_blackbox.commands.slow import slow
 from scrapy_blackbox.commands.watch import (
     RESULT_FILE,
     end_with_parent,
@@ -51,6 +53,8 @@ SUBCOMMANDS: dict[str, tuple[Subcommand, range]] = {
     "accept": (accept, range(1, 2)),
     "export": (export, range(1, 2)),
     "report": (report, range(1, 2)),
+    "diff": (diff, range(1, 3)),
+    "slow": (slow, range(1, 2)),
 }
 
 # These work on all recordings of a spider.
@@ -68,6 +72,9 @@ accept <spider>: the site really changed, so make the newest run the new normal 
 export <spider>: write the recording to one file, for another computer. With options
     such as --failed, only these pages and what belongs to them.
 report <spider>: write a page that shows the crawl in a browser. See --open.
+diff <spider> [url]: compare a page that lacks a field with one that has it, and show
+    what changed around the value. Name the field with --field.
+slow <spider>: show where the time of the crawl went, and what limits its speed.
 """
 
 
@@ -109,13 +116,13 @@ class BlackboxCommand(ScrapyCommand):
         group.add_argument(
             "--run",
             metavar="ID",
-            help="why, show, replay, accept: the run, if not the newest",
+            help="why, show, replay, accept, diff, slow: the run, if not the newest",
         )
         group.add_argument(
             "--request",
             type=not_empty,
             metavar="ID",
-            help="why, show, replay: the request, instead of a URL",
+            help="why, show, replay, diff: the request, instead of a URL",
         )
         group.add_argument(
             "--open",
@@ -148,7 +155,7 @@ class BlackboxCommand(ScrapyCommand):
             "--field",
             metavar="NAME",
             type=not_empty,
-            help="compare only this field of the items",
+            help="replay: compare only this field. diff: the field that is empty",
         )
         group.add_argument(
             "-a",

@@ -45,12 +45,17 @@ class Example:
 
 def describe_drop(name: str, percent: int) -> str:
     """Tell people about a lost field that a recording names."""
-    callback, _, rest = name.partition("/")
-    item_class, _, field_name = rest.rpartition("/")
+    callback, item_class, field_name = split_drop_name(name)
     return (
         f'"{field_name}" was filled in only {percent}% of the {item_class} items of '
         f"{callback}. In earlier runs nearly all had it."
     )
+
+
+def split_drop_name(name: str) -> tuple[str, str, str]:
+    """The callback, the item class and the field. Only the field can have a "/"."""
+    callback, item_class, field_name = [*name.split("/", 2), "", ""][:3]
+    return callback, item_class, field_name
 
 
 def drop_name(callback: str, item_class: str, name: str) -> str:

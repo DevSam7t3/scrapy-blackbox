@@ -170,6 +170,14 @@ def gaps(run: Run) -> list[str]:
     return found
 
 
+def misses_requests(run: Run) -> bool:
+    """Whether requests took place that the recording knowingly does not have."""
+    names = ("exported_requests", "requests_only_counted", "requests_not_selected")
+    return run.limit_step >= LimitStep.GOOD_REQUESTS or any(
+        _count(run, name) for name in (*names, "rows_lost")
+    )
+
+
 def _count(run: Run, name: str) -> int:
     stats = json.loads(run.row["stats_json"] or "{}")
     return int(stats.get(f"blackbox/{name}", 0))

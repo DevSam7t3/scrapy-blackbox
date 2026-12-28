@@ -177,6 +177,7 @@ class Recorder:
             (signals.request_scheduled, recorder.request_scheduled),
             (signals.request_dropped, recorder.request_dropped),
             (signals.request_reached_downloader, recorder.request_reached_downloader),
+            (signals.headers_received, recorder.headers_received),
             (signals.request_left_downloader, recorder.request_left_downloader),
             (signals.response_downloaded, recorder.response_downloaded),
             (signals.response_received, recorder.response_received),
@@ -530,6 +531,11 @@ class Recorder:
         if record := self._open.get(request.id):
             record.state = State.DOWNLOADING
             record.t_reached = self._now()
+
+    @guarded
+    def headers_received(self, request: Request) -> None:
+        if record := self._open.get(request.id):
+            record.t_headers = self._now()
 
     @guarded
     def request_left_downloader(self, request: Request) -> None:

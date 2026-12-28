@@ -36,7 +36,7 @@ class Site:
 
 class _Handler(BaseHTTPRequestHandler):
     """Routes: /redirect, /flaky (503 once, then 200), /missing (404),
-    /slow... (waits a second).
+    /slow... (waits a second), /body-slow (only its body takes a while).
 
     Every other path returns the product page.
     """
@@ -69,6 +69,9 @@ class _Handler(BaseHTTPRequestHandler):
         if location:
             self.send_header("Location", location)
         self.end_headers()
+        if self.path.startswith("/body-slow"):
+            self.wfile.flush()
+            time.sleep(0.3)
         self.wfile.write(body)
 
     def log_message(self, format: str, *args: object) -> None:

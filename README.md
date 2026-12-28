@@ -129,6 +129,8 @@ scrapy blackbox replay <spider>             # run the current code on saved page
 scrapy blackbox replay <spider> --watch     # again each time you save the code
 scrapy blackbox export <spider> --failed    # write the failed pages to one file
 scrapy blackbox report <spider> --open      # see the crawl in your browser
+scrapy blackbox diff <spider> --field price # why is it empty? compare with a good page
+scrapy blackbox slow <spider>               # what limits the speed of the crawl?
 scrapy blackbox accept <spider>             # the site changed: empty fields are right
 scrapy blackbox runs [spider]               # list the recordings
 scrapy blackbox clean [spider]              # show what can be deleted
@@ -150,7 +152,7 @@ folder: `--file shop.db`.
 A run that is still being recorded is never deleted.
 
 The commands can print JSON with `--json`. The exit code is 0
-if all is well, 1 if `why` or `replay` found a problem, and 2 if there was nothing to
+if all is well, 1 if `why`, `replay` or `diff` found a problem, and 2 if there was nothing to
 work with. A page that fails as in the crawl is a problem too. If a
 spider sets `BLACKBOX_DIR` in its `custom_settings`, tell the commands with `--dir`.
 
@@ -251,6 +253,66 @@ def blackbox_replay_setup(self):
   not tracked.
 - Page objects of scrapy-poet work. An item that a page object builds with a second
   download, before the callback starts, cannot be replayed.
+
+## Compare with a good page
+
+A field is empty, and you do not know what changed on the site:
+
+```sh
+scrapy blackbox diff shop --field price
+```
+
+```text
+Bad page:  https://shop.example/p/123
+Good page: https://shop.example/p/123
+
+          bad page                good page
+  run     20261227-091502-3f2a1c  20261220-090114-a81f07
+  status  200                     200
+  size    142 KB                  140 KB
+  title   Relay                   Relay
+  price   (empty)                 £9.50
+
+Likely cause: the selector. The bad page has the value in a new place. If that is the
+right one, the selector needs a change.
+
+In the good page: div.product > p.price
+                  "£9.50"
+In the bad page:  div.product > p.cost
+                  "£9.50"
+
+What differs inside of div.product  (- good page, + bad page):
+  div.product
+    h1.name
+-   p.price   <- here
++   p.cost   <- here
+```
+
+- The bad page is the newest one of the run that lacks the field, or the one whose URL you
+  give. Without `--field` it is a required field, or one that the run lost.
+- The good page has the same item in an earlier run, or else another item of the same
+  callback. On a list, only the part of the page around the item is compared. The last good pages are [never deleted](#limits), so there is one even
+  if the site has been broken for weeks.
+- It works with HTML, XML and JSON. Only tags, ids, classes and a few attributes such as
+  `itemprop` are compared, and not the text.
+- **The cause is likely, not certain.** If the pages do not show it, for example because the
+  spider calculates the value, the answer is "unknown".
+
+## Find out what is slow
+
+`scrapy blackbox slow shop` divides the time of a crawl into stages, and names the one that
+most likely limits it: the server, your own limits such as `DOWNLOAD_DELAY`, the callbacks
+or the item pipelines. It also lists the slowest callbacks and domains, and the time lost to
+retries.
+
+- Times of pages overlap, so they do not add up to the time of the crawl. While a normal
+  callback or pipeline runs, everything else waits. So a second in your code counts more
+  than a second of one of many downloads.
+- The time of an `async` callback includes what it awaits, except for downloads.
+- If your code blocks, such as a pipeline or `start()` with `time.sleep()`, downloads seem to
+  take longer too, since Scrapy only notices their end afterwards.
+- It needs the level `events` or `full`. If a recording does not have all requests, it only
+  shows the times of the saved ones, and names no bottleneck.
 
 ## Settings
 
