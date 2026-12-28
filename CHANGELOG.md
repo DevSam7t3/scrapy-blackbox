@@ -5,6 +5,8 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0a1] - 2026-12-28
+
 ### Added
 
 - `BLACKBOX_WATCH_FIELDS`: a warning if a field is suddenly empty that was filled in
@@ -83,7 +85,8 @@ The first alpha. Replay is not available yet.
   pages of each callback is kept.
 - `meta`, dates, decimals, tuples and item objects are saved with their types.
 
-[Unreleased]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.1.0a3...HEAD
+[Unreleased]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.2.0a1...HEAD
+[0.2.0a1]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.1.0a3...v0.2.0a1
 [0.1.0a3]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.1.0a2...v0.1.0a3
 [0.1.0a2]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.1.0a1...v0.1.0a2
 [0.1.0a1]: https://github.com/DevSam7t3/scrapy-blackbox/releases/tag/v0.1.0a1

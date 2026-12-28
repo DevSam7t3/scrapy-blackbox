@@ -59,8 +59,6 @@ def _read_rule(number: int, value: Any) -> Rule:
 
     if not isinstance(value, dict):
         raise mistake("it is not a dict")
-    if not value.keys() & set(MATCHERS):
-        raise mistake(f"it needs at least one of {', '.join(MATCHERS)}")
     matchers: dict[str, Any] = {}
     options: dict[str, Any] = {}
     for name, given in value.items():
@@ -76,6 +74,8 @@ def _read_rule(number: int, value: Any) -> Rule:
         else:
             known = ", ".join((*MATCHERS, *RULE_OPTIONS))
             raise mistake(f"unknown name {name!r}. Known are {known}")
+    if not matchers:
+        raise mistake(f"it needs at least one of {', '.join(MATCHERS)}")
     if "url" in matchers:
         try:
             matchers["url"] = re.compile(matchers["url"])
