@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from urllib.parse import urlsplit
 
+from scrapy_blackbox.inputs import callback_text
 from scrapy_blackbox.limits import DESCRIPTIONS, LimitStep
 from scrapy_blackbox.outcomes import ItemOutcome, Kind, Reason, State
 from scrapy_blackbox.store.queries import Recording, Row
@@ -54,11 +55,6 @@ class Explanation:
     items: list[Row]
     errors: list[Row]
     notes: list[str] = field(default_factory=list)
-
-
-def callback_text(name: str) -> str:
-    """Scrapy calls ``_parse`` if a request has no callback. Spiders have parse."""
-    return "parse" if name == "_parse" else name
 
 
 def explain(

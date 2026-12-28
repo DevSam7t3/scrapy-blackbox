@@ -18,7 +18,7 @@ from scrapy.http import HtmlResponse, Response
 from scrapy.utils.request import fingerprint
 from twisted.internet.error import DNSLookupError
 
-from scrapy_blackbox.replay import PageResult, replay
+from scrapy_blackbox.replay import PageResult, ReplayOptions, replay
 from scrapy_blackbox.replay.compare import Outcome
 from scrapy_blackbox.replay.network import ConnectionBlockedError, block_connections
 from scrapy_blackbox.store.reader import RecordingError
@@ -184,7 +184,7 @@ def test_twisted_cannot_look_up_names(
 
     before = reactor.nameResolver
 
-    (result,) = crawl_thread.run(replay(Replayed, path))
+    (result,) = crawl_thread.run(replay(Replayed, path)).pages
 
     assert result.items == [{"is_blocked": True}]
     assert "blocked a connection to secret.shop.example" in caplog.text
@@ -217,7 +217,13 @@ def test_a_cancelled_replay_stays_offline_and_raises(
     async def run() -> None:
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(
-                replay(PersistentSpider, path, None, {"port": 9}), 0.15
+                replay(
+                    PersistentSpider,
+                    path,
+                    None,
+                    ReplayOptions(spider_args={"port": 9}),
+                ),
+                0.15,
             )
 
     crawl_thread.run(run())
@@ -240,7 +246,8 @@ def test_a_callback_that_waits_for_ever_is_given_up(
     path = record(ProductSpider)
 
     async def run() -> tuple[list[PageResult], bool]:
-        results = await replay(WaitingSpider, path, patience=0.2)
+        options = ReplayOptions(patience=0.2)
+        results = (await replay(WaitingSpider, path, None, options)).pages
         try:
             socket.getaddrinfo("127.0.0.1", 1)
             is_blocked = False
@@ -576,16 +583,13 @@ def test_a_method_of_scrapy_is_not_called(
 
 
 def test_unknown_arguments_are_mentioned(
-    record: Record,
-    replay_offline: Replay,
-    caplog: pytest.LogCaptureFixture,
-    crawl_thread: CrawlThread,
+    record: Record, crawl_thread: CrawlThread
 ) -> None:
     path = record(ProductSpider)
 
-    crawl_thread.run(replay(ProductSpider, path))
+    report = crawl_thread.run(replay(ProductSpider, path))
 
-    assert "started by a script" in caplog.text
+    assert "started by a script" in report.notes[0]
 
 
 @pytest.mark.parametrize("arguments", ['{"n": 5}', '{"crawler": "x"}', "[]"])
@@ -616,3 +620,25 @@ def test_a_secret_is_not_in_the_error_of_an_unknown_request(
     messages = [r.getMessage() for r in caplog.records if r.name == "project"]
     assert len(messages) == 1
     assert "made-up-secret" not in messages[0]
+
+
+def test_a_damaged_body_only_affects_its_own_page(
+    record: Record, replay_offline: Replay
+) -> None:
+    class TwoPagesSpider(ProductSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request(self.site.url("/product"))
+            yield Request(self.site.url("/slow"), self.parse_long)
+
+        def parse_long(self, response: Response) -> Iterator[Any]:
+            yield {"a": 1}
+
+    path = record(TwoPagesSpider)
+    # Both pages have the same body, so give one of them a damaged body.
+    change(path, "INSERT INTO bodies VALUES ('damaged', 1, x'00')")
+    change(path, "UPDATE pages SET body_hash = 'damaged' WHERE url LIKE '%/slow'")
+
+    results = replay_offline(TwoPagesSpider, path)
+
+    assert [r.outcome for r in results] == [Outcome.SAME, Outcome.CANNOT_REPLAY]
+    assert "is damaged" in str(results[1].error)

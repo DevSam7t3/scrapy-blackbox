@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Collection
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
 from scrapy import Request, Spider
 from scrapy.http import Response
+from scrapy.spiders import CrawlSpider
 
 from scrapy_blackbox.codec import EncodedFields, Encoder, JsonObject
 from scrapy_blackbox.policy import META_KEY
@@ -181,8 +183,27 @@ class InputReader:
 # a class such as CrawlSpider overrides it.
 DEFAULT_CALLBACK = "_parse"
 
+# The one that a CrawlSpider uses for all of its rules.
+CALLBACK_OF_RULES = "_callback"
+
 
 def callback_name(callback: Callable[..., Any] | None) -> str:
     if callback is None:
         return DEFAULT_CALLBACK
     return str(getattr(callback, "__name__", type(callback).__name__))
+
+
+def name_of_callback(request: Request, spider: Spider) -> str:
+    """The function of the spider that will parse the response."""
+    rule: Any = request.meta.get("rule")
+    if isinstance(spider, CrawlSpider) and request.callback == spider._callback:
+        # Scrapy uses one callback for all rules, and calls theirs from it.
+        with suppress(IndexError, TypeError):
+            own: Any = spider._rules[rule].callback
+            return callback_name(own) if own else CALLBACK_OF_RULES
+    return callback_name(request.callback)
+
+
+def callback_text(name: str) -> str:
+    """Scrapy calls ``_parse`` if a request has no callback. Spiders have parse."""
+    return "parse" if name == "_parse" else name

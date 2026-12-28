@@ -7,13 +7,22 @@ import sqlite3
 import zlib
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 from scrapy_blackbox.codec import JsonObject
-from scrapy_blackbox.pages import InlineAnswer, RecordedPage, SavedResponse
+from scrapy_blackbox.inputs import callback_text
+from scrapy_blackbox.pages import (
+    FollowedRequest,
+    InlineAnswer,
+    PackedBody,
+    RaisedError,
+    RecordedPage,
+    SavedResponse,
+    followed_request,
+)
 from scrapy_blackbox.redact import is_redacted
 from scrapy_blackbox.responses import DOWNLOAD_ERRORS, RESPONSE_CLASSES
 from scrapy_blackbox.store.schema import SCHEMA_VERSION
@@ -23,16 +32,33 @@ class RecordingError(Exception):
     """A recording is missing, damaged, or not a recording."""
 
 
-PAGES = """
+PAGE_TO_REPLAY = """
 SELECT pages.*, bodies.data AS body, requests.method, requests.priority,
-    requests.url AS request_url, errors.type AS error_type,
-    errors.message AS error_text
+    requests.url AS request_url, requests.callback AS shown_callback,
+    errors.type AS error_type, errors.message AS error_text
 FROM pages JOIN bodies ON bodies.hash = pages.body_hash
 LEFT JOIN requests ON requests.id = pages.request_id
 LEFT JOIN errors ON errors.page_id = pages.id AND errors.stage = 'callback'
+WHERE pages.id = ?
+"""
+
+# Every page that a replay can use, in the order they arrived.
+REPLAYABLE = """
+SELECT pages.id, pages.request_id, pages.reasons_json, requests.tags_json,
+    coalesce(requests.callback, pages.input_callback) AS callback
+FROM pages JOIN bodies ON bodies.hash = pages.body_hash
+LEFT JOIN requests ON requests.id = pages.request_id
 WHERE pages.is_finished AND pages.input_callback IS NOT NULL
-GROUP BY pages.id
 ORDER BY pages.id
+"""
+
+COUNT_PARSED = "SELECT COUNT(*) FROM pages WHERE callback_ms IS NOT NULL"
+
+# The requests that callbacks yielded.
+FOLLOWED = """
+SELECT parent_id, method, url, callback, fingerprint FROM requests
+WHERE kind IN ('callback', 'retry') AND parent_id IS NOT NULL
+ORDER BY t_yielded
 """
 
 # Every attempt of a request that a callback awaited, in the order they were made.
@@ -51,7 +77,7 @@ WHERE pages.id = ?
 
 # Items that another middleware made are not what the callback yielded.
 ITEMS = """
-SELECT page_id, data_json, item_class FROM items
+SELECT page_id, data_json, item_class, missing_json FROM items
 WHERE position IS NOT NULL AND data_json IS NOT NULL
 ORDER BY page_id, position
 """
@@ -81,24 +107,76 @@ def open_recording(path: Path) -> Iterator[sqlite3.Connection]:
         raise RecordingError(f"Cannot read the recording {path}: {error}") from error
 
 
-def load_pages(path: Path) -> list[RecordedPage]:
-    """Load every page that a replay can use, in the order they arrived."""
+@dataclass(frozen=True, slots=True)
+class PageChoice:
+    """Which pages of a recording to load. Everything that is set must fit."""
+
+    request_ids: frozenset[str] | None = None
+    callback: str | None = None
+    tag: str | None = None
+    only_failed: bool = False
+    # Failed pages come first if there are more.
+    limit: int | None = None
+
+    def select(self, rows: list[sqlite3.Row]) -> list[int]:
+        """The ids of the chosen pages, in the order of the rows."""
+        chosen = [row for row in rows if self._fits(row)]
+        if self.limit is not None and len(chosen) > self.limit:
+            chosen.sort(key=lambda row: row["reasons_json"] == "[]")
+            chosen = chosen[: self.limit]
+        return sorted(row["id"] for row in chosen)
+
+    def _fits(self, row: sqlite3.Row) -> bool:
+        return (
+            (self.request_ids is None or row["request_id"] in self.request_ids)
+            and self.callback in (None, row["callback"], callback_text(row["callback"]))
+            and (self.tag is None or self.tag in json.loads(row["tags_json"] or "[]"))
+            and not (self.only_failed and row["reasons_json"] == "[]")
+        )
+
+
+ALL_PAGES = PageChoice()
+
+
+def load_pages(path: Path, choice: PageChoice = ALL_PAGES) -> list[RecordedPage]:
+    """Load the chosen pages that a replay can use, in the order they arrived."""
     with open_recording(path) as connection:
         items: dict[int, list[JsonObject]] = {}
         classes: dict[int, list[str]] = {}
-        for page_id, data, item_class in connection.execute(ITEMS):
+        missing: dict[int, set[str]] = {}
+        for page_id, data, item_class, names in connection.execute(ITEMS):
+            missing.setdefault(page_id, set()).update(json.loads(names or "[]"))
             items.setdefault(page_id, []).append(_json_object(data))
             if item_class is not None:
                 classes.setdefault(page_id, []).append(item_class)
+        followed: dict[str, list[FollowedRequest]] = {}
+        for parent_id, *request in connection.execute(FOLLOWED):
+            followed.setdefault(parent_id, []).append(followed_request(*request))
         answers = _load_answers(connection)
-        return [
-            replace(
-                _to_page(row, answers.get(row["request_id"], [])),
-                items=items.get(row["id"], []),
-                item_classes=classes.get(row["id"], []),
+        pages = []
+        for page_id in choice.select(connection.execute(REPLAYABLE).fetchall()):
+            row = connection.execute(PAGE_TO_REPLAY, [page_id]).fetchone()
+            page = _to_page(row, answers.get(row["request_id"], []))
+            requests = followed.get(row["request_id"], [])
+            # Requests are missing at the level "failures", or if a crawl was killed.
+            is_complete = len(requests) == row["n_requests"]
+            pages.append(
+                replace(
+                    page,
+                    items=items.get(page_id, []),
+                    item_classes=classes.get(page_id, []),
+                    requests=requests if is_complete else None,
+                    missing_fields=sorted(missing.get(page_id, ())),
+                )
             )
-            for row in connection.execute(PAGES)
-        ]
+        return pages
+
+
+def count_pages(path: Path) -> tuple[int, int]:
+    """How many pages a callback parsed, and how many of them can be replayed."""
+    with open_recording(path) as connection:
+        (n_parsed,) = connection.execute(COUNT_PARSED).fetchone()
+        return n_parsed, len(connection.execute(REPLAYABLE).fetchall())
 
 
 def load_spider_args(path: Path) -> dict[str, str] | None:
@@ -190,7 +268,7 @@ def _to_response(row: Any) -> SavedResponse:
         response_class=row["response_class"],
         headers=_json_object(row["headers_json"]),
         encoding=row["encoding"],
-        body=zlib.decompress(row["body"]),
+        body=PackedBody(row["body"]),
     )
 
 
@@ -212,13 +290,18 @@ def _to_page(row: Any, answers: list[InlineAnswer]) -> RecordedPage:
         cb_kwargs=_json_object(row["input_kwargs_json"]),
         meta=_json_object(row["input_meta_json"]),
         items=[],
-        error_type=row["error_type"],
-        error_text=row["error_text"],
+        error=RaisedError(row["error_type"], row["error_text"])
+        if row["error_type"]
+        else None,
         replay_problem=row["replay_problem"],
         losses=[*json.loads(row["losses_json"]), *hidden],
         request_url=row["request_url"],
         method=row["method"] or "GET",
         priority=row["priority"] or 0,
+        request_id=row["request_id"],
+        shown_callback=callback_text(row["shown_callback"] or row["input_callback"]),
+        reasons=json.loads(row["reasons_json"] or "[]"),
+        n_requests=row["n_requests"],
         answers=answers,
     )
 

@@ -18,6 +18,12 @@ from scrapy_blackbox.commands.common import (
     CommandError,
     Context,
 )
+from scrapy_blackbox.commands.replay import (
+    argument,
+    not_empty,
+    positive_number,
+    replay_command,
+)
 from scrapy_blackbox.commands.runs import runs
 from scrapy_blackbox.commands.show import show
 from scrapy_blackbox.commands.text import json_text, printable
@@ -33,6 +39,7 @@ SUBCOMMANDS: dict[str, tuple[Subcommand, range]] = {
     "clean": (clean, range(2)),
     "why": (why, range(1, 3)),
     "show": (show, range(1, 3)),
+    "replay": (replay_command, range(1, 2)),
 }
 
 DESCRIPTION = """
@@ -40,6 +47,8 @@ runs [spider]: list the recordings.
 clean [spider]: show which old recordings can be deleted. Add --yes to do it.
 why <spider> <url>: explain what happened to a page.
 show <spider> <url>: print a saved page, or open it with --open.
+replay <spider>: run the current code on the saved pages, without the network, and
+    show what is different.
 """
 
 
@@ -47,6 +56,9 @@ class BlackboxCommand(ScrapyCommand):
     """Has several subcommands, so that it takes only one name."""
 
     requires_project = False
+    # A replay prepares its own event loop. The other commands need none, and must work
+    # if a spider cannot be imported.
+    requires_crawler_process = False
     default_settings = {"LOG_ENABLED": False}  # noqa: RUF012
 
     def syntax(self) -> str:
@@ -64,10 +76,13 @@ class BlackboxCommand(ScrapyCommand):
         group.add_argument("--dir", help="folder with the recordings")
         group.add_argument("--json", action="store_true", help="print JSON")
         group.add_argument(
-            "--run", metavar="ID", help="why, show: the run, if not the newest"
+            "--run", metavar="ID", help="why, show, replay: the run, if not the newest"
         )
         group.add_argument(
-            "--request", metavar="ID", help="why, show: the request, instead of a URL"
+            "--request",
+            type=not_empty,
+            metavar="ID",
+            help="why, show, replay: the request, instead of a URL",
         )
         group.add_argument(
             "--open", action="store_true", help="show: open the page in a browser"
@@ -77,6 +92,46 @@ class BlackboxCommand(ScrapyCommand):
             "--all",
             action="store_true",
             help="clean: delete every run that has ended, also protected ones",
+        )
+
+        group = parser.add_argument_group(title="Which pages to replay, and how")
+        group.add_argument("--url", type=not_empty, help="only this page")
+        group.add_argument(
+            "--callback", metavar="NAME", type=not_empty, help="only its pages"
+        )
+        group.add_argument("--tag", type=not_empty, help="only pages with this tag")
+        group.add_argument(
+            "--failed", action="store_true", help="only pages that failed in the crawl"
+        )
+        group.add_argument(
+            "--limit",
+            metavar="N",
+            type=positive_number,
+            help="at most so many pages, failed ones first",
+        )
+        group.add_argument(
+            "--field",
+            metavar="NAME",
+            type=not_empty,
+            help="compare only this field of the items",
+        )
+        group.add_argument(
+            "-a",
+            dest="argument",
+            metavar="NAME=VALUE",
+            type=argument,
+            action="append",
+            help="replace an argument of the recorded spider",
+        )
+        group.add_argument(
+            "--no-spider-middlewares",
+            action="store_true",
+            help="without the spider middlewares of the project",
+        )
+        group.add_argument(
+            "--no-selectors",
+            action="store_true",
+            help="do not look for selectors that match nothing",
         )
 
     def run(self, args: list[str], opts: Namespace) -> None:

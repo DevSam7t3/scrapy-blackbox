@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +15,22 @@ from scrapy.settings import Settings
 
 from scrapy_blackbox.config import Config
 from scrapy_blackbox.redact import is_redacted
+from scrapy_blackbox.replay.compare import FieldChoice
 from scrapy_blackbox.replay.network import block_connections
-from scrapy_blackbox.replay.offline import OfflineAddon
-from scrapy_blackbox.replay.session import SESSION_SETTING, PageResult, Session
-from scrapy_blackbox.store.reader import load_pages, load_spider_args
+from scrapy_blackbox.replay.offline import SPIDER_MIDDLEWARES_SETTING, OfflineAddon
+from scrapy_blackbox.replay.report import ReplayReport
+from scrapy_blackbox.replay.selectors import tracker
+from scrapy_blackbox.replay.session import (
+    SESSION_SETTING,
+    Session,
+    selectors_of_current_page,
+)
+from scrapy_blackbox.store.reader import (
+    ALL_PAGES,
+    PageChoice,
+    load_pages,
+    load_spider_args,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,58 +41,80 @@ ADDON_ORDER = 1_000_000
 STOP_SECONDS = 5
 
 
+@dataclass(frozen=True, slots=True)
+class ReplayOptions:
+    """What to replay, and how."""
+
+    pages: PageChoice = ALL_PAGES
+    # Replace the arguments of the recorded run by name.
+    spider_args: Mapping[str, Any] = field(default_factory=dict)
+    # Compare only this field, and no requests.
+    only_field: str | None = None
+    # Without them, the callbacks run as if the project had none.
+    use_spider_middlewares: bool = True
+    track_selectors: bool = True
+    # The replay gives up if nothing happens for so many seconds.
+    patience: float = 60
+
+
+DEFAULT_OPTIONS = ReplayOptions()
+
+
 async def replay(
     spider_class: type[Spider],
     recording: Path,
     settings: Settings | None = None,
-    spider_args: Mapping[str, Any] | None = None,
-    *,
-    patience: float = 60,
-) -> list[PageResult]:
-    """Run the spider's current callbacks on every page of a recording.
-
-    The spider gets the arguments of the recorded run, and ``spider_args`` replace
-    them by name. The replay gives up if nothing happens for ``patience`` seconds.
+    options: ReplayOptions = DEFAULT_OPTIONS,
+) -> ReplayReport:
+    """Run the spider's current callbacks on the pages of a recording.
 
     The recording chooses which methods of the spider are called, and with which
     arguments, so only replay recordings that you trust.
     """
     saved_args = load_spider_args(recording)
-    if saved_args is None and not spider_args:
-        logger.warning(
+    notes = []
+    if saved_args is None and not options.spider_args:
+        notes.append(
             "The recorded crawl was started by a script, so its spider arguments "
-            "are not known. If it had any, pass them to the replay."
+            "are not known. If it had any, pass them with -a."
         )
-    arguments = {**(saved_args or {}), **(spider_args or {})}
+    arguments = {**(saved_args or {}), **options.spider_args}
     hidden = [
         f"spider argument {name!r}: redacted"
         for name, value in (saved_args or {}).items()
         if arguments[name] is value and is_redacted(value)
     ]
     pages = [
-        replace(page, losses=[*page.losses, *hidden]) for page in load_pages(recording)
+        replace(page, losses=[*page.losses, *hidden])
+        for page in load_pages(recording, options.pages)
     ]
     crawler = AsyncCrawlerRunner(settings).create_crawler(spider_class)
     config = Config.from_settings(crawler.settings)
-    session = Session(pages, config.redactor(), config.ignore_fields)
+    fields = FieldChoice(frozenset(config.ignore_fields), options.only_field)
+    session = Session(pages, config, fields)
     overrides = {
         SESSION_SETTING: session,
         # Set before add-ons load, so that ours does not install the recorder.
         "BLACKBOX_ENABLED": False,
+        SPIDER_MIDDLEWARES_SETTING: options.use_spider_middlewares,
         "ADDONS": {**crawler.settings.getdict("ADDONS"), OfflineAddon: ADDON_ORDER},
     }
     crawler.settings.setdict(overrides, "cmdline")
 
     release = block_connections(session.connection_blocked)
+    if options.track_selectors:
+        tracker.start(selectors_of_current_page)
     crawl = asyncio.ensure_future(crawler.crawl_async(**arguments))
     # Not before the spider's code has really stopped.
     crawl.add_done_callback(lambda _: release())
+    if options.track_selectors:
+        crawl.add_done_callback(lambda _: tracker.stop())
     try:
-        await _wait_for(crawl, session, patience)
+        await _wait_for(crawl, session, options.patience)
     finally:
         if not crawl.done():
             await _stop(crawler)
-    return session.finish()
+    return ReplayReport(session.finish(), list(session.blocked), notes)
 
 
 async def _wait_for(

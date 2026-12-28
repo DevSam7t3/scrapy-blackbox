@@ -24,7 +24,13 @@ E = TypeVar("E", bound=StrEnum)
 PREFIX = "BLACKBOX_"
 
 # Settings that replay sets by itself. Users do not configure them.
-INTERNAL_SETTINGS = frozenset({"BLACKBOX_REPLAY", "BLACKBOX_REPLAY_SESSION"})
+INTERNAL_SETTINGS = frozenset(
+    {
+        "BLACKBOX_REPLAY",
+        "BLACKBOX_REPLAY_SESSION",
+        "BLACKBOX_REPLAY_SPIDER_MIDDLEWARES",
+    }
+)
 
 DEFAULT_CONTENT_TYPES = (
     "text/*",

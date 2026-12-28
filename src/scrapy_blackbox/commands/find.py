@@ -72,6 +72,29 @@ def find_request(context: Context, arguments: list[str]) -> Iterator[Found]:
         yield Found(recording, run, request, earlier_runs, notes)
 
 
+def find_attempts(context: Context, arguments: list[str]) -> list[str]:
+    """The ids of all requests for a URL, or of the one with the chosen id."""
+    spider, *urls = arguments
+    if context.options.url and context.options.request:
+        raise CommandError("Give either a URL, or a request with --request")
+    run, *earlier_runs = context.runs_from_chosen(spider)
+    with open_recording(run.path) as connection:
+        recording = Recording(connection)
+        if not urls:
+            request = recording.request(context.options.request)
+            if request is None:
+                raise CommandError(
+                    f"No request {context.options.request} in run {run.id}"
+                )
+            rows = [request]
+        else:
+            spellings = _spellings(urls[0], _redactor(context, run))
+            rows, _ = recording.find(spellings)
+            if not rows:
+                raise _never_seen(run, earlier_runs, spellings)
+        return [recording.last_attempt(row)["id"] for row in rows]
+
+
 def _spellings(url: str, redactor: Redactor) -> list[str]:
     """The ways in which a recording can hold this URL.
 

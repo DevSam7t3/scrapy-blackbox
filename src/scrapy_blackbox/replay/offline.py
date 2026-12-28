@@ -7,9 +7,8 @@ import inspect
 import json
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import suppress
-from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Self
 
@@ -21,12 +20,24 @@ from scrapy.settings import BaseSettings, default_settings
 from scrapy.utils.misc import load_object
 
 from scrapy_blackbox.codec import Encoder, JsonObject, decode_fields
+from scrapy_blackbox.codec import is_empty as is_empty_data
 from scrapy_blackbox.error_text import error_message
-from scrapy_blackbox.inputs import BODY_LOSSES, DEFAULT_CALLBACK, loss_of_argument
+from scrapy_blackbox.inputs import (
+    BODY_LOSSES,
+    DEFAULT_CALLBACK,
+    loss_of_argument,
+    name_of_callback,
+)
 from scrapy_blackbox.ordering import order_after_all, order_before_all
-from scrapy_blackbox.pages import RecordedPage
+from scrapy_blackbox.outcomes import Reason
+from scrapy_blackbox.pages import (
+    FollowedRequest,
+    RaisedError,
+    RecordedPage,
+    followed_request,
+)
 from scrapy_blackbox.redact import REDACTED
-from scrapy_blackbox.replay.compare import Comparison, Outcome, compare_items
+from scrapy_blackbox.replay.compare import Output, compare
 from scrapy_blackbox.replay.session import PageInReplay, Session, current_page
 from scrapy_blackbox.replay.watch import (
     watch_request_headers,
@@ -39,6 +50,13 @@ logger = logging.getLogger(__name__)
 
 # A spider can have this method to do what its start() does before the requests.
 SETUP_METHOD = "blackbox_replay_setup"
+
+# Whether the spider middlewares of the project take part.
+SPIDER_MIDDLEWARES_SETTING = "BLACKBOX_REPLAY_SPIDER_MIDDLEWARES"
+
+# lxml has its own class for text, which behaves like any other text. Every rule of
+# a CrawlSpider saves such a text in meta.
+HARMLESS_LOSS = "_ElementUnicodeResult saved as str"
 
 # Every scheme that Scrapy can download, also when it runs without a reactor.
 URL_SCHEMES = ("data", "file", "ftp", "ftps", "http", "https", "s3")
@@ -79,6 +97,9 @@ class OfflineAddon:
             "EXTENSIONS_BASE": {},
             "ITEM_PIPELINES": {},
             "JOBDIR": None,
+            # The installed reactor runs the replay, whatever a spider prefers.
+            "ASYNCIO_EVENT_LOOP": None,
+            "TWISTED_REACTOR": default_settings.TWISTED_REACTOR,
             # It would hold page objects that were made from other pages.
             "SCRAPY_POET_CACHE": None,
         }
@@ -87,6 +108,9 @@ class OfflineAddon:
         settings.setdict(overrides, "cmdline")
 
         spider = "SPIDER_MIDDLEWARES"
+        if not settings.getbool(SPIDER_MIDDLEWARES_SETTING, True):
+            # Those of Scrapy are needed to run a callback at all.
+            settings.set(spider, {}, "cmdline")
         settings.set_in_component_priority_dict(
             spider, InjectRecordedPages, order_before_all(settings, spider)
         )
@@ -148,7 +172,10 @@ class ServeRecordedPages:
         if page is not None:
             # Scrapy can start a request while the callback of another page runs.
             current_page.set(None)
-            response = build_response(page.page, request)
+            try:
+                response = build_response(page.page, request)
+            except Exception as error:
+                raise self._not_recorded(request, f"is damaged: {error}") from error
             return watch_response(response, "response", page.note_unsaved_value)
         waiting = current_page.get()
         if waiting is None:
@@ -292,7 +319,7 @@ class CollectOutput:
         self._session = Session.of(crawler)
         # Recorded items lost their secrets, so replayed ones must lose them too.
         self._encoder = Encoder(self._session.redactor)
-        self._outputs: dict[PageInReplay, _Output] = {}
+        self._outputs: dict[PageInReplay, Output] = {}
 
     @classmethod
     def from_crawler(cls, crawler: Crawler) -> Self:
@@ -315,24 +342,22 @@ class CollectOutput:
         self, response: Response | None, result: AsyncIterator[Any]
     ) -> AsyncIterator[Any]:
         page = self._session.page_of(response)
-        output = _Output()
+        output = Output()
         if page is not None:
             # Needed as well if the callback raises an error later.
             self._outputs[page] = output
         async for element in result:
             # Convert each item at once, as the recorder does, because the
             # callback may change it later.
-            if element is not None and not isinstance(element, Request):
+            if isinstance(element, Request):
+                assert output.requests is not None
+                output.requests.append(self._describe_request(element))
+            elif element is not None:
                 output.items.append(self._encoder.item(element))
                 output.classes.append(type(element).__name__)
 
         if page is not None:
-            comparison = self._compare(page, output)
-            has_error = page.page.error_type is not None
-            if has_error and comparison.outcome is not Outcome.BROKEN:
-                # It raised an error when it was recorded, and now it does not.
-                comparison = replace(comparison, outcome=Outcome.FIXED)
-            self._session.add_result(page, comparison, output.items)
+            self._finish(page, output)
 
         # An async generator needs a yield, even if it never runs.
         nothing: tuple[Any, ...] = ()
@@ -344,68 +369,92 @@ class CollectOutput:
     ) -> tuple[()]:
         page = self._session.page_of(response)
         if page is not None:
-            self._add_failure(page, exception)
+            self._finish(page, self._outputs.get(page, Output()), exception)
         # Handled here, so that CloseSpider does not end the whole replay.
         return ()
 
-    def _add_failure(self, page: PageInReplay, exception: Exception) -> None:
-        recorded_type = page.page.error_type
-        output = self._outputs.get(page, _Output())
-        # CloseSpider is a normal way to stop, so it was not saved as an error.
-        is_normal = isinstance(exception, CloseSpider) and not recorded_type
-        has_same_type = type(exception).__name__ == recorded_type
-        has_same_text = has_same_type and self._has_same_text(page.page, exception)
+    def _finish(
+        self, page: PageInReplay, now: Output, exception: Exception | None = None
+    ) -> None:
+        """Compare the page with its recording."""
+        recorded = page.page
+        before = Output(
+            items=self._encoder.clean(recorded.items),
+            # Unknown in a damaged recording, and then not compared.
+            classes=recorded.item_classes,
+            requests=recorded.requests,
+            n_requests=recorded.n_requests,
+            error=_comparable(recorded.error),
+        )
+        # CloseSpider is a normal way to stop, so it is not saved as an error.
+        stops_spider = isinstance(exception, CloseSpider)
+        if exception is not None and not stops_spider:
+            text = error_message(exception, self._session.redactor)
+            now.error = _comparable(RaisedError(type(exception).__name__, text))
+        before.failures = self._failures(recorded, before, set(recorded.reasons))
+        is_empty = not (now.items or now.requests or recorded.answers or stops_spider)
+        has_empty_output = is_empty and self._session.config.empty_is_failure
+        reasons = {Reason.EMPTY_OUTPUT} if has_empty_output else set()
+        now.failures = self._failures(recorded, now, reasons)
+
         attribute = _missing_attribute(exception, self._crawler.spider)
-        if is_normal or has_same_text:
-            comparison = self._compare(page, output)
-        elif attribute is not None:
+        if attribute is not None and now.error != before.error:
             page.problem = page.problem or (
                 f"the spider has no attribute {attribute!r}. If start() sets it, set "
                 f"it in {SETUP_METHOD}() too, because a replay does not run start()"
             )
-            comparison = Comparison(Outcome.CANNOT_REPLAY)
-        elif has_same_type:
-            comparison = self._compare(page, output)
-            if comparison.outcome is Outcome.SAME:
-                comparison = Comparison(Outcome.CHANGED)
-        else:
-            comparison = Comparison(Outcome.BROKEN)
-        self._session.add_result(page, comparison, output.items, repr(exception))
-
-    def _has_same_text(self, page: RecordedPage, exception: Exception) -> bool:
-        if page.error_text is None:
-            return True
-        text = error_message(exception, self._session.redactor)
-        return _without_addresses(text) == _without_addresses(page.error_text)
-
-    def _compare(self, page: PageInReplay, output: _Output) -> Comparison:
-        recorded = self._encoder.clean(page.page.items)
         # Not every read is noticed, but its value can be.
-        has_removed_value = _count_redacted(output.items) > _count_redacted(recorded)
+        has_removed_value = _count_redacted(now.items) > _count_redacted(before.items)
         if has_removed_value and not page.doubts:
             page.add_doubt("an item has a value that was removed from the recording")
-        comparison = compare_items(recorded, output.items, self._session.ignored_fields)
-        has_other_classes = page.page.item_classes not in ([], output.classes)
-        if has_other_classes and comparison.outcome is Outcome.SAME:
-            return Comparison(Outcome.CHANGED)
-        return comparison
+        comparison = compare(before, now, self._session.fields)
+        error = None if exception is None else repr(exception)
+        self._session.add_result(page, comparison, now.items, error)
 
+    def _failures(
+        self, page: RecordedPage, output: Output, reasons: Iterable[str]
+    ) -> frozenset[str]:
+        """Everything that makes this output count as a failure."""
+        only = self._session.fields.only
+        failures = {"error"} if output.error is not None else set()
+        if Reason.EMPTY_OUTPUT in reasons and only is None:
+            failures.add(Reason.EMPTY_OUTPUT)
+        required = self._session.config.required_fields
+        for item, item_class in zip(output.items, output.classes, strict=False):
+            names = {
+                *required.get(item_class, ()),
+                *required.get("*", ()),
+                *page.missing_fields,
+            }
+            failures |= {
+                f"missing {name}"
+                for name in names
+                if only in (None, name) and is_empty_data(item.get(name))
+            }
+        return frozenset(failures)
 
-@dataclass(slots=True)
-class _Output:
-    """The items that a callback yielded so far."""
-
-    items: list[JsonObject] = field(default_factory=list)
-    classes: list[str] = field(default_factory=list)
+    def _describe_request(self, request: Request) -> FollowedRequest:
+        spider = self._crawler.spider
+        assert spider is not None
+        callback = name_of_callback(request, spider)
+        url = self._session.redactor.url(request.url)
+        fingerprint = None
+        with suppress(Exception):
+            fingerprinter = self._crawler.request_fingerprinter
+            # A copy, because Scrapy remembers the fingerprint of an object.
+            fingerprint = fingerprinter.fingerprint(request.copy()).hex()
+        return followed_request(request.method, url, callback, fingerprint)
 
 
 def _count_redacted(items: list[JsonObject]) -> int:
     return json.dumps(items).count(REDACTED)
 
 
-def _without_addresses(text: str) -> str:
+def _comparable(error: RaisedError | None) -> RaisedError | None:
     """Remove the places in memory, which are different in every run."""
-    return re.sub(r"0x[0-9a-fA-F]+", "0x", text)
+    if error is None or error.text is None:
+        return error
+    return error._replace(text=re.sub(r"0x[0-9a-fA-F]+", "0x", error.text))
 
 
 def _losses_left(page: RecordedPage, response: Response) -> list[str]:
@@ -419,11 +468,15 @@ def _losses_left(page: RecordedPage, response: Response) -> list[str]:
     return [
         loss
         for loss in page.losses
-        if loss not in BODY_LOSSES and not loss.startswith(made_again)
+        if loss not in BODY_LOSSES
+        and not loss.startswith(made_again)
+        and not loss.endswith(HARMLESS_LOSS)
     ]
 
 
-def _missing_attribute(exception: Exception, spider: Spider | None) -> str | None:
+def _missing_attribute(
+    exception: Exception | None, spider: Spider | None
+) -> str | None:
     """The attribute that the spider itself does not have, if that is the error."""
     if isinstance(exception, AttributeError) and exception.obj is spider:
         return exception.name

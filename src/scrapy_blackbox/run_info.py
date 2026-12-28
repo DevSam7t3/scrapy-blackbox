@@ -61,7 +61,8 @@ def _spider_args(redactor: Redactor) -> dict[str, str] | None:
     them too, but also everything else that the spider stores there. They are not
     known if a script started the crawl.
     """
-    if not {"crawl", "runspider"} & set(sys.argv):
+    # Scrapy removes the name of its command from sys.argv.
+    if not {"crawl", "runspider"} & {*sys.orig_argv, *sys.argv}:
         return None
     arguments: dict[str, str] = {}
     options = iter(sys.argv)

@@ -6,6 +6,7 @@ from collections import Counter
 from hashlib import sha256
 
 from scrapy_blackbox.config import BodyMode, RecordLevel
+from scrapy_blackbox.inputs import CALLBACK_OF_RULES
 from scrapy_blackbox.outcomes import BodyState, Reason
 from scrapy_blackbox.records import MIDDLEWARE_STAGE, Page
 
@@ -25,7 +26,9 @@ def failure_reasons(page: Page, empty_is_failure: bool) -> set[Reason]:
         or page.has_inline_requests
         or page.closes_spider
     )
-    is_empty = page.has_started and page.is_finished and not has_output
+    # A rule of a CrawlSpider without a callback only looks for more links.
+    is_parsed = page.has_started and page.request.callback != CALLBACK_OF_RULES
+    is_empty = is_parsed and page.is_finished and not has_output
     if is_empty and empty_is_failure and page.error is None:
         reasons.add(Reason.EMPTY_OUTPUT)
     if any(item.missing for item in page.items):
