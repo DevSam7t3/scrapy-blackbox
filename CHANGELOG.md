@@ -5,6 +5,13 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `scrapy blackbox replay --watch` replays again each time you save the code.
+- `scrapy blackbox export` writes a recording, or only some pages of it, to one file. The
+  other commands read it with `--file`.
+- `BLACKBOX_EXPORT_URI` uploads each recording at the end of the crawl, for example to S3.
+
 ## [0.2.0a1] - 2026-12-28
 
 ### Added

@@ -126,6 +126,8 @@ scrapy blackbox why <spider> <url>          # what happened to this page?
 scrapy blackbox show <spider> <url>         # print the saved page
 scrapy blackbox show <spider> <url> --open  # open it in a browser
 scrapy blackbox replay <spider>             # run the current code on saved pages
+scrapy blackbox replay <spider> --watch     # again each time you save the code
+scrapy blackbox export <spider> --failed    # write the failed pages to one file
 scrapy blackbox accept <spider>             # the site changed: empty fields are right
 scrapy blackbox runs [spider]               # list the recordings
 scrapy blackbox clean [spider]              # show what can be deleted
@@ -139,6 +141,9 @@ query. If the recording does not say what happened, `why` says so.
 `show --open` displays the page without its scripts, images and external styles,
 because a saved page comes from somebody else's website. The file that it opens
 stays in the temporary folder of your computer.
+
+Every command that reads one run can use an export or a copied recording instead of the
+folder: `--file shop.db`.
 
 `clean --all --yes` also deletes protected runs, of every spider if you name none.
 A run that is still being recorded is never deleted.
@@ -168,6 +173,30 @@ some with `--limit`. `--field price` compares only that field, and fields in
 `BLACKBOX_IGNORE_FIELDS` never count. The spider gets the `-a` arguments of the crawl,
 which you can replace with `-a`.
 
+### While you write a spider
+
+Record a few pages once, and then let the replay run again each time you save a file:
+
+```sh
+scrapy crawl shop -s BLACKBOX_ENABLED=1 -s BLACKBOX_BODY=all -s CLOSESPIDER_PAGECOUNT=20
+scrapy blackbox replay shop --watch
+```
+
+```text
+14:02:11  20 pages: 18 same, 2 broken  (1.4 s)
+  now broken: 2 pages, parse_product: "price" is empty now
+    https://shop.example/p/123
+    https://shop.example/p/124
+  matched nothing:
+    shop/spiders/shop.py:13  .price-old::text  2 of 18 pages of parse_product
+```
+
+It replays 20 pages, failed ones first, unless you give another `--limit`. After the first
+time it shows only what is different from the last one. A mistake in the code is shown,
+and it goes on watching. All Python files of the project are watched.
+
+### What to know
+
 If your `start()` prepares something that callbacks need, give the spider a method that
 does the same. It can be `async`:
 
@@ -175,8 +204,6 @@ does the same. It can be `async`:
 def blackbox_replay_setup(self):
     self.currency = "EUR"
 ```
-
-What to know:
 
 - **Only replay recordings that you trust.** They choose which methods of the spider
   are called, and with which arguments.
@@ -215,6 +242,7 @@ value that is not allowed stops the spider at the start.
 | `BLACKBOX_IGNORE_FIELDS` | `[]` | Fields that a replay does not compare, such as a date |
 | `BLACKBOX_EMPTY_IS_FAILURE` | `True` | A callback that yields nothing counts as a failure |
 | `BLACKBOX_DIR` | `"blackbox"` | The folder for recordings, inside `.scrapy` unless it is absolute |
+| `BLACKBOX_EXPORT_URI` | `None` | Where to upload each recording. See [Recordings from a server](#recordings-from-a-server) |
 | `BLACKBOX_KEEP_RUNS` | `10` | How many runs to keep for each spider, besides protected ones |
 | `BLACKBOX_MAX_RUN_MB` | `500` | The size limit of a run |
 | `BLACKBOX_MAX_BODY_KB` | `5120` | Larger pages are recorded without their body |
@@ -262,6 +290,33 @@ If this is right, tell the recorder: scrapy blackbox accept shop
 - For monitors such as Spidermon, Scrapy's statistics have the number of warnings in
   `blackbox/field_warnings`, and the share in percent in
   `blackbox/dropped_field/<callback>/<item class>/<field>`.
+
+## Recordings from a server
+
+`scrapy blackbox export shop` writes the newest recording to one file, also while the crawl
+is running. With `--failed`, `--url`, `--callback`, `--tag` or `--limit` it only holds these
+pages, the pages that their callbacks awaited, and the requests that led to them. Copy the
+file to your computer, and use it there:
+
+```sh
+scrapy blackbox export shop --failed -o failed.db
+scrapy blackbox replay shop --file failed.db
+```
+
+If the disk of the server is temporary, let every crawl upload its recording at the end:
+
+```python
+BLACKBOX_EXPORT_URI = "s3://my-bucket/recordings/%(spider)s/%(run_id)s.db"
+```
+
+- It uses the storages of Scrapy's feed exports, with their settings and requirements: S3,
+  Google Cloud Storage, FTP, local folders, and those in `FEED_STORAGES`.
+- `%(spider)s`, `%(run_id)s` and `%(time)s` are filled in.
+- If the upload fails, that is logged and counted in `blackbox/uploads_failed`. The crawl
+  is not affected, and the local file stays.
+
+An export holds the same private data as the recording. Read [Privacy](#privacy) before you
+send it to somebody.
 
 ## Rules
 

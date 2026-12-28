@@ -29,6 +29,10 @@ SAVED_SETTINGS = (
 )
 
 
+# The address in a rule can hold a secret, and that of an upload a login.
+SETTINGS_WITH_SECRETS = ("BLACKBOX_RULES", "BLACKBOX_EXPORT_URI")
+
+
 def describe_run(
     crawler: Crawler, spider: Spider, redactor: Redactor
 ) -> dict[str, Any]:
@@ -53,8 +57,7 @@ def _saved_settings(settings: BaseSettings) -> dict[str, Any]:
     names = [
         name
         for name in map(str, settings)
-        # The address in a rule can hold a secret.
-        if name.startswith("BLACKBOX_") and name != "BLACKBOX_RULES"
+        if name.startswith("BLACKBOX_") and name not in SETTINGS_WITH_SECRETS
     ]
     return {name: settings.get(name) for name in (*SAVED_SETTINGS, *names)}
 

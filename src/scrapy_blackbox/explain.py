@@ -118,6 +118,8 @@ def _is_without_callback(first_attempt: Row, page: Row) -> bool:
 
 def gaps(run: Run) -> list[str]:
     """Why a request can be missing in a recording, although it took place."""
+    if _count(run, "exported_requests"):
+        return ["This export only has some pages. See the complete recording."]
     settings = json.loads(run.row["settings_json"] or "{}")
     found: list[str] = []
     if run.status is Status.RUNNING:

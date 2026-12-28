@@ -11,6 +11,7 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial, wraps
 from inspect import signature
+from pathlib import Path
 from threading import Thread
 from time import monotonic
 from typing import Any, ParamSpec, Self, TypeVar
@@ -76,6 +77,7 @@ from scrapy_blackbox.store.runs import (
     list_finished_runs,
 )
 from scrapy_blackbox.store.writer import RunWriter
+from scrapy_blackbox.upload import Uploader
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +143,7 @@ class Recorder:
         self._writer: RunWriter | None = None
         self._journal: Journal
         self._cleaner: Thread | None = None
+        self._uploader: Uploader | None = None
         self._run: dict[str, Any] = {}
         self._limit_step = LimitStep.NOTHING
         self._good_callbacks: set[str] = set()
@@ -203,6 +206,7 @@ class Recorder:
             logger.exception("Cannot start a recording. This run is not recorded.")
             return
         self.is_on = True
+        self._prepare_upload(run_id)
         self._connect_to_engine()
         # In a thread, because this can read and delete large files.
         self._cleaner = Thread(
@@ -226,6 +230,39 @@ class Recorder:
             self._count("rows_lost", self._writer.lost_rows)
         if is_complete:
             logger.info("Saved the recording %s", self._writer.path)
+        if self._uploader is not None:
+            await self._upload(self._uploader, self._writer.path)
+
+    def _prepare_upload(self, run_id: str) -> None:
+        """Find mistakes now, and not after hours of crawling."""
+        uri = self._config.export_uri
+        if uri is None:
+            return
+        try:
+            self._uploader = Uploader(self._crawler, uri, run_id, self._redactor)
+        except Exception as error:
+            self._count("uploads_failed")
+            logger.error(
+                "The recording of this run will not be uploaded. "
+                "BLACKBOX_EXPORT_URI does not work: %s",
+                self._message_of(error),
+            )
+
+    async def _upload(self, uploader: Uploader, path: Path) -> None:
+        """Send the recording away. The local file stays, whatever happens."""
+        try:
+            await uploader.upload(path)
+        except Exception as error:
+            self._count("uploads_failed")
+            logger.error(
+                "Cannot upload the recording to %s. It is still in %s. %s",
+                uploader.target,
+                path,
+                uploader.describe(error),
+            )
+        else:
+            self._count("uploads")
+            logger.info("Uploaded the recording to %s", uploader.target)
 
     @guarded
     def _finish_record(self, record: RequestRecord) -> None:

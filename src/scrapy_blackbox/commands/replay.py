@@ -12,6 +12,7 @@ import traceback
 from argparse import ArgumentTypeError
 from collections import Counter, defaultdict
 from collections.abc import Callable, Coroutine
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -28,7 +29,7 @@ from scrapy_blackbox.commands.common import (
     CommandError,
     Context,
 )
-from scrapy_blackbox.commands.find import find_attempts
+from scrapy_blackbox.commands.find import choose_pages
 from scrapy_blackbox.commands.text import (
     columns,
     json_text,
@@ -38,11 +39,13 @@ from scrapy_blackbox.commands.text import (
     shorten,
     value_text,
 )
+from scrapy_blackbox.commands.watch import DEFAULT_LIMIT, STARTED_BY_WATCH, watch
 from scrapy_blackbox.redact import REDACTED, is_redacted
 from scrapy_blackbox.replay import PageResult, ReplayOptions, ReplayReport, replay
 from scrapy_blackbox.replay.compare import Comparison, ItemPair, Outcome
 from scrapy_blackbox.replay.report import EmptySelector
-from scrapy_blackbox.store.reader import PageChoice, RecordingError, count_pages
+from scrapy_blackbox.source_code import is_library_file
+from scrapy_blackbox.store.reader import RecordingError, count_pages
 from scrapy_blackbox.store.runs import Run
 
 T = TypeVar("T")
@@ -88,9 +91,19 @@ def argument(text: str) -> tuple[str, str]:
 
 def replay_command(context: Context, arguments: list[str]) -> int:
     (spider_name,) = arguments
+    is_started_by_watch = STARTED_BY_WATCH in os.environ
+    if context.options.watch and not is_started_by_watch:
+        if context.options.json:
+            raise CommandError("--watch has no JSON output")
+        # Mistakes such as a missing recording end the command.
+        context.runs_from_chosen(spider_name)
+        return watch()
     run, *_ = context.runs_from_chosen(spider_name)
+    pages = choose_pages(context, run, spider_name)
+    if is_started_by_watch and pages.limit is None:
+        pages = replace(pages, limit=DEFAULT_LIMIT)
     options = ReplayOptions(
-        pages=_choose_pages(context, run, spider_name),
+        pages=pages,
         spider_args=dict(context.options.argument or []),
         only_field=context.options.field,
         use_spider_middlewares=not context.options.no_spider_middlewares,
@@ -111,6 +124,9 @@ def replay_command(context: Context, arguments: list[str]) -> int:
             f"{hidden} more {_plural('page', hidden)} cannot be replayed, because the "
             "recording does not have the body or the input."
         )
+    if is_started_by_watch:
+        print(json_text(_to_json(run, spider_name, report) | {"files": own_files()}))
+        return FINE
     print(
         json_text(_to_json(run, spider_name, report))
         if context.options.json
@@ -168,21 +184,6 @@ def _check_field(report: ReplayReport, name: str | None) -> None:
         names = sorted({known for item in items for known in item})
         known_names = _names(names) or "nothing"
         raise CommandError(f'No item has a field "{name}". They have {known_names}.')
-
-
-def _choose_pages(context: Context, run: Run, spider: str) -> PageChoice:
-    options = context.options
-    request_ids = None
-    if options.url or options.request:
-        arguments = [spider, options.url] if options.url else [spider]
-        request_ids = frozenset(find_attempts(context, arguments))
-    return PageChoice(
-        request_ids=request_ids,
-        callback=options.callback,
-        tag=options.tag,
-        only_failed=options.failed,
-        limit=options.limit,
-    )
 
 
 def prepare_event_loop(settings: Settings) -> None:
@@ -459,6 +460,20 @@ def _plural(word: str, count: int) -> str:
 # JSON
 
 
+def own_files() -> list[str]:
+    """The files of the project that are loaded."""
+    files = (getattr(module, "__file__", None) for module in [*sys.modules.values()])
+    package = str(Path(__file__).parents[1])
+    return sorted(
+        file
+        for file in files
+        if isinstance(file, str)
+        and file.endswith(".py")
+        and not is_library_file(file)
+        and not file.startswith(package)
+    )
+
+
 def _to_json(run: Run, spider: str, report: ReplayReport) -> dict[str, Any]:
     counts = Counter(page.outcome for page in report.pages)
     return {
@@ -473,6 +488,7 @@ def _to_json(run: Run, spider: str, report: ReplayReport) -> dict[str, Any]:
                 "file": selector.place.file,
                 "line": selector.place.line,
                 "selector": selector.place.query,
+                "where": _where_text(selector),
                 "callback": selector.callback,
                 "pages": selector.n_pages,
                 "empty_pages": selector.n_empty,
@@ -491,6 +507,7 @@ def _page_to_json(page: PageResult) -> dict[str, Any]:
         "request": page.page.request_id,
         "callback": page.page.shown_callback,
         "outcome": page.outcome,
+        "difference": "" if page.outcome is Outcome.SAME else _difference(page),
         "still_fails": page.still_fails,
         "error": page.error,
         "doubts": page.doubts,

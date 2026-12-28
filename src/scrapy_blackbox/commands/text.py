@@ -94,7 +94,7 @@ def _without_tags(data: Any) -> Any:
     return _without_tags(data[VALUE])
 
 
-_LIBRARY = re.compile(rf'  File "[^"]*{LIBRARY_FOLDER}', re.IGNORECASE)
+_LIBRARY = re.compile(rf'  File "(<frozen |[^"]*{LIBRARY_FOLDER})', re.IGNORECASE)
 
 
 def own_frames(traceback: str) -> str:

@@ -186,6 +186,17 @@ def test_pages_can_be_chosen(
     assert {name for name in outcomes(capsys) if name in "123"} == expected
 
 
+def test_a_limit_chooses_pages_of_every_callback(replay: Command, capsys: Any) -> None:
+    replay(parsing.CatalogSpider, "--json", "--limit", "3")
+    pages = json.loads(capsys.readouterr().out)["pages"]
+
+    assert sorted(page["callback"] for page in pages) == [
+        "parse_next",
+        "parse_product",
+        "parse_product",
+    ]
+
+
 def test_one_page_can_be_chosen_by_url_or_request(
     replay: Command, capsys: Any, site: Site
 ) -> None:

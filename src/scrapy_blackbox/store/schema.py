@@ -142,17 +142,21 @@ INDEXES = {
 UNIQUE = {"field_stats": ("callback", "item_class", "field")}
 
 
-def create_script() -> str:
-    """The SQL that creates every table and index."""
-    statements = [f"PRAGMA user_version = {SCHEMA_VERSION}"]
+def create_script(schema: str = "main") -> str:
+    """The SQL that creates every table and index, in this database."""
+    statements = [f"PRAGMA {schema}.user_version = {SCHEMA_VERSION}"]
     for table, columns in TABLES.items():
         definitions = ", ".join(f"{name} {kind}" for name, kind in columns.items())
-        statements.append(f"CREATE TABLE {table} ({definitions})")
+        statements.append(f"CREATE TABLE {schema}.{table} ({definitions})")
     for table, names in INDEXES.items():
-        statements += [f"CREATE INDEX {table}_{n} ON {table} ({n})" for n in names]
+        statements += [
+            f"CREATE INDEX {schema}.{table}_{n} ON {table} ({n})" for n in names
+        ]
     for table, columns_of_key in UNIQUE.items():
         key = ", ".join(columns_of_key)
-        statements.append(f"CREATE UNIQUE INDEX {table}_key ON {table} ({key})")
+        statements.append(
+            f"CREATE UNIQUE INDEX {schema}.{table}_key ON {table} ({key})"
+        )
     return ";\n".join(statements)
 
 

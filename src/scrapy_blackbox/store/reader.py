@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import zlib
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
@@ -115,15 +116,14 @@ class PageChoice:
     callback: str | None = None
     tag: str | None = None
     only_failed: bool = False
-    # Failed pages come first if there are more.
+    # If there are more, failed pages come first, and then some of each callback.
     limit: int | None = None
 
-    def select(self, rows: list[sqlite3.Row]) -> list[int]:
+    def select(self, rows: list[sqlite3.Row]) -> list[Any]:
         """The ids of the chosen pages, in the order of the rows."""
         chosen = [row for row in rows if self._fits(row)]
         if self.limit is not None and len(chosen) > self.limit:
-            chosen.sort(key=lambda row: row["reasons_json"] == "[]")
-            chosen = chosen[: self.limit]
+            chosen = _most_useful_first(chosen)[: self.limit]
         return sorted(row["id"] for row in chosen)
 
     def _fits(self, row: sqlite3.Row) -> bool:
@@ -133,6 +133,16 @@ class PageChoice:
             and (self.tag is None or self.tag in json.loads(row["tags_json"] or "[]"))
             and not (self.only_failed and row["reasons_json"] == "[]")
         )
+
+
+def _most_useful_first(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
+    seen: Counter[tuple[bool, str]] = Counter()
+    keys: dict[Any, tuple[bool, int]] = {}
+    for row in rows:
+        is_good = row["reasons_json"] == "[]"
+        keys[row["id"]] = (is_good, seen[is_good, row["callback"]])
+        seen[is_good, row["callback"]] += 1
+    return sorted(rows, key=lambda row: keys[row["id"]])
 
 
 ALL_PAGES = PageChoice()
