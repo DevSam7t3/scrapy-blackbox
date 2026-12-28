@@ -47,7 +47,7 @@ from scrapy_blackbox.inputs import (
 )
 from scrapy_blackbox.journal import Journal
 from scrapy_blackbox.limits import DESCRIPTIONS, LimitStep, limit_step
-from scrapy_blackbox.options import RecordLevel
+from scrapy_blackbox.options import RecordLevel, ReportMode
 from scrapy_blackbox.outcomes import BodyState, ItemOutcome, Kind, Reason, State
 from scrapy_blackbox.policy import META_KEY, Decision, Policy, with_inherited
 from scrapy_blackbox.records import (
@@ -60,6 +60,7 @@ from scrapy_blackbox.records import (
     current_item,
     current_request,
 )
+from scrapy_blackbox.report import ReportOptions, write_report
 from scrapy_blackbox.responses import (
     content_type,
     encoding,
@@ -74,7 +75,9 @@ from scrapy_blackbox.store.runs import (
     clean_folder,
     find_baseline,
     folder_name,
+    has_failures,
     list_finished_runs,
+    read_run,
 )
 from scrapy_blackbox.store.writer import RunWriter
 from scrapy_blackbox.upload import Uploader
@@ -230,8 +233,32 @@ class Recorder:
             self._count("rows_lost", self._writer.lost_rows)
         if is_complete:
             logger.info("Saved the recording %s", self._writer.path)
+        if self._config.report is not ReportMode.OFF:
+            if is_asyncio_available():
+                await asyncio.to_thread(self._write_report, self._writer.path)
+            else:
+                self._write_report(self._writer.path)
         if self._uploader is not None:
             await self._upload(self._uploader, spider)
+
+    def _write_report(self, path: Path) -> None:
+        """Write the HTML report next to the recording. Never raises an error."""
+        try:
+            run = read_run(path)
+            if self._config.report is ReportMode.FAILURES and not has_failures(run):
+                return
+            target = path.with_suffix(".html")
+            max_bytes = self._config.report_max_mb * 1024 * 1024
+            options = ReportOptions(
+                has_bodies=self._config.report_bodies, max_bytes=max_bytes
+            )
+            write_report(run, target, options)
+        except Exception:
+            self._count("reports_failed")
+            logger.exception("Cannot write the report. The recording is not affected.")
+        else:
+            self._count("reports")
+            logger.info("Wrote the report %s", target)
 
     def _prepare_upload(self, spider: Spider, path: Path) -> None:
         """Find mistakes now, and not after hours of crawling."""

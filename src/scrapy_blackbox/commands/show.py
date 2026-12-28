@@ -12,9 +12,8 @@ from pathlib import Path
 
 from scrapy_blackbox.commands.common import FINE, CommandError, Context
 from scrapy_blackbox.commands.find import find_request
-from scrapy_blackbox.commands.text import json_text, printable
-from scrapy_blackbox.commands.why import BODY_TEXTS
-from scrapy_blackbox.outcomes import BodyState
+from scrapy_blackbox.outcomes import BODY_TEXTS, BodyState
+from scrapy_blackbox.text import json_text, printable
 
 # A saved page comes from somebody else's website, which must not learn that it
 # was opened. The sandbox stops scripts and forms, and the policy stops images,

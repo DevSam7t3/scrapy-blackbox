@@ -63,21 +63,59 @@ def explain(
     request: Row,
     find_elsewhere: Callable[[str], Row | None] = lambda _: None,
 ) -> Explanation:
-    """Explain a request. The answer is the first that fits.
+    """Explain a request, with the way that led to it.
 
     ``find_elsewhere`` looks for a parent in earlier runs, because a crawl that
     was resumed continues with the requests of the run before.
     """
+    result = find_result(recording, run, request)
+    chain = _chain(recording, run, request, find_elsewhere)
+    notes = result.notes
+    if result.is_awaited and len(chain) > len(result.attempts):
+        waiting = chain[-len(result.attempts) - 1]
+        notes = [f"A callback awaited it, for {waiting['url']}", *notes]
+    if chain[0]["is_chain_cut"]:
+        notes.append("The chain is longer. Its older part was not saved.")
+    elif chain[0]["parent_id"] is not None:
+        notes.append("The request before the first one is not in the recordings.")
+    return Explanation(
+        answer=result.answer,
+        summary=result.summary,
+        request=request,
+        attempts=result.attempts,
+        chain=chain,
+        page=result.page,
+        items=result.items,
+        errors=result.errors,
+        notes=notes,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Result:
+    """How a request ended, without the way that led to it."""
+
+    answer: Answer
+    summary: str
+    request: Row
+    attempts: list[Row]
+    page: Row | None
+    items: list[Row]
+    errors: list[Row]
+    notes: list[str]
+
+    @property
+    def is_awaited(self) -> bool:
+        return bool(self.attempts[0]["kind"] == Kind.INLINE)
+
+
+def find_result(recording: Recording, run: Run, request: Row) -> Result:
+    """Find out how a request ended. The answer is the first that fits."""
     page = recording.page(request)
     items = recording.items(request, page)
     errors = recording.errors(request)
     attempts = recording.attempts(request)
-    chain = _chain(recording, run, request, find_elsewhere)
     notes: list[str] = []
-    is_awaited = attempts[0]["kind"] == Kind.INLINE
-    if is_awaited and len(chain) > len(attempts):
-        waiting = chain[-len(attempts) - 1]
-        notes.append(f"A callback awaited it, for {waiting['url']}")
     last = recording.last_attempt(request)
     if page is None and last["id"] != request["id"]:
         status = request["http_status"] or request["error_type"] or "nothing"
@@ -85,28 +123,14 @@ def explain(
         summary = f"the answer was {status}. Request {last['id']} continued it"
     elif page is None:
         answer, summary = _explain_request(recording, run, request, errors, notes)
-    elif is_awaited or _is_without_callback(attempts[0], page):
+    elif attempts[0]["kind"] == Kind.INLINE or _is_without_callback(attempts[0], page):
         answer = Answer.WORKED
         summary = f"downloaded, with status {page['status']}"
     else:
         answer, summary = _explain_page(request, page, items, errors)
     if answer is Answer.UNKNOWN:
         notes += gaps(run)
-    if chain[0]["is_chain_cut"]:
-        notes.append("The chain is longer. Its older part was not saved.")
-    elif chain[0]["parent_id"] is not None:
-        notes.append("The request before the first one is not in the recordings.")
-    return Explanation(
-        answer=answer,
-        summary=summary,
-        request=request,
-        attempts=attempts,
-        chain=chain,
-        page=page,
-        items=items,
-        errors=errors,
-        notes=notes,
-    )
+    return Result(answer, summary, request, attempts, page, items, errors, notes)
 
 
 def _is_without_callback(first_attempt: Row, page: Row) -> bool:

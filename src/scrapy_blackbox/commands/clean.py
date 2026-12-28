@@ -10,7 +10,6 @@ from scrapy.settings import SETTINGS_PRIORITIES, Settings
 
 from scrapy_blackbox.commands.common import FINE, NOTHING_FOUND, Context
 from scrapy_blackbox.commands.runs import describe
-from scrapy_blackbox.commands.text import json_text, one_line, size_text
 from scrapy_blackbox.config import Config
 from scrapy_blackbox.store.runs import (
     Run,
@@ -20,6 +19,7 @@ from scrapy_blackbox.store.runs import (
     protected_runs,
     runs_to_delete,
 )
+from scrapy_blackbox.text import json_text, one_line, size_text
 
 KEEP_RUNS = "BLACKBOX_KEEP_RUNS"
 COMMAND_LINE_PRIORITY = SETTINGS_PRIORITIES["cmdline"]

@@ -174,7 +174,11 @@ def _copy(connection: sqlite3.Connection, target: Path, ids: Iterable[str]) -> N
     connection.execute(AWAITED)
     connection.execute(PARENTS)
     for table, condition in COPIES.items():
-        columns = ", ".join(TABLES[table])
+        # A recording of an earlier version can have fewer columns.
+        known = {
+            row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
+        }
+        columns = ", ".join(name for name in TABLES[table] if name in known)
         connection.execute(
             f"INSERT INTO export.{table} ({columns}) "
             f"SELECT {columns} FROM main.{table} {condition}"

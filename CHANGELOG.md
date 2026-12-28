@@ -5,6 +5,13 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `scrapy blackbox report` writes a recording as one HTML file that explains the crawl in a
+  browser. `replay --html` adds the results of a replay.
+- `BLACKBOX_REPORT` writes a report after each crawl, or only after one with failures. The
+  metadata and rules can include or hide single requests with `report`.
+
 ### Fixed
 
 - An FTP server that does not answer no longer keeps a spider from ending.

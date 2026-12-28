@@ -128,6 +128,7 @@ scrapy blackbox show <spider> <url> --open  # open it in a browser
 scrapy blackbox replay <spider>             # run the current code on saved pages
 scrapy blackbox replay <spider> --watch     # again each time you save the code
 scrapy blackbox export <spider> --failed    # write the failed pages to one file
+scrapy blackbox report <spider> --open      # see the crawl in your browser
 scrapy blackbox accept <spider>             # the site changed: empty fields are right
 scrapy blackbox runs [spider]               # list the recordings
 scrapy blackbox clean [spider]              # show what can be deleted
@@ -152,6 +153,31 @@ The commands can print JSON with `--json`. The exit code is 0
 if all is well, 1 if `why` or `replay` found a problem, and 2 if there was nothing to
 work with. A page that fails as in the crawl is a problem too. If a
 spider sets `BLACKBOX_DIR` in its `custom_settings`, tell the commands with `--dir`.
+
+## Report
+
+`scrapy blackbox report shop --open` writes the newest recording as one HTML file, and opens
+it in your browser. It works offline, and needs no server and no Python to look at it.
+
+1. **Overview:** how many pages need attention, and the problems, the most frequent one
+   first. Each one leads to its pages.
+2. **Pages** and **Items:** lists that you can search and filter.
+3. **One page:** what went wrong, its items, how the spider got there, and further down the
+   saved page, the headers and the times.
+4. **Replay:** `scrapy blackbox replay shop --html` adds what your current code changes, with
+   the old and new values and the selectors that match nothing.
+
+To get a report after each crawl, set `BLACKBOX_REPORT` to `"failures"` (only if something
+went wrong) or `"always"`. It is saved next to the recording, and deleted with it.
+
+- If it gets larger than `BLACKBOX_REPORT_MAX_MB`, saved pages are left out first and good
+  requests next. The overview says how many. Failures come first.
+- `meta["blackbox"]` and rules can have `"report": True` to always include a request, or
+  `"report": False` to hide it.
+- Saved pages are shown without scripts, images and styles of the site, and cannot connect to
+  anything.
+- The file holds the same private data as the recording. Use `--no-bodies` to leave the saved
+  pages out before you share it, but the items are still in it.
 
 ## Replay
 
@@ -245,6 +271,9 @@ value that is not allowed stops the spider at the start.
 | `BLACKBOX_EMPTY_IS_FAILURE` | `True` | A callback that yields nothing counts as a failure |
 | `BLACKBOX_DIR` | `"blackbox"` | The folder for recordings, inside `.scrapy` unless it is absolute |
 | `BLACKBOX_EXPORT_URI` | `None` | Where to upload each recording. See [Recordings from a server](#recordings-from-a-server) |
+| `BLACKBOX_REPORT` | `"off"` | Write a [report](#report) after each crawl: `"off"`, `"failures"` or `"always"` |
+| `BLACKBOX_REPORT_MAX_MB` | `25` | The size limit of a report |
+| `BLACKBOX_REPORT_BODIES` | `True` | Put saved pages in the report |
 | `BLACKBOX_KEEP_RUNS` | `10` | How many runs to keep for each spider, besides protected ones |
 | `BLACKBOX_MAX_RUN_MB` | `500` | The size limit of a run |
 | `BLACKBOX_MAX_BODY_KB` | `5120` | Larger pages are recorded without their body |
@@ -339,7 +368,7 @@ BLACKBOX_RULES = [
 - `callback` is the exact name, `url` a regular expression that is searched in the URL (or
   in the `key` of the request), `domain` includes subdomains, and `tag` is one of the tags
   in the metadata. All that a rule names must fit.
-- The options are `record`, `body`, `sample`, `required` and `tags`.
+- The options are `record`, `body`, `sample`, `required`, `tags` and `report`.
 - Metadata wins over a rule, and a rule wins over the settings, one option at a time.
 - A mistake in a rule stops the spider at the start.
 
@@ -376,6 +405,7 @@ yield Request(
 | `tags`, `note` | Labels of your own, shown by `why --json` |
 | `required` | Required fields for the items of this request, instead of the setting |
 | `redact` | More keys of `meta` and `cb_kwargs` to hide |
+| `report` | `True` or `False`: always or never show this request in a [report](#report) |
 | `inherit` | Pass these options on to the requests that the callback yields or awaits. Their own ones win. `key` and `note` are never passed on, and `redact` is added |
 
 Metadata cannot change the limits for safety: what is removed, and the size and type

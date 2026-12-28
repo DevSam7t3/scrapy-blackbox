@@ -18,6 +18,7 @@ from scrapy.utils.project import data_path
 from scrapy_blackbox.options import (
     BodyMode,
     RecordLevel,
+    ReportMode,
     clean_names,
     clean_names_to_hide,
 )
@@ -69,6 +70,9 @@ class Config:
     max_run_mb: int = 500
     buffer_mb: int = 64
     content_types: tuple[str, ...] = DEFAULT_CONTENT_TYPES
+    report: ReportMode = ReportMode.OFF
+    report_max_mb: int = 25
+    report_bodies: bool = True
     redact_headers: tuple[str, ...] = ()
     redact_params: tuple[str, ...] = ()
     redact_meta: tuple[str, ...] = ()
@@ -254,6 +258,9 @@ _PARSERS: dict[str, Parser] = {
     "max_run_mb": _whole_number(1),
     "buffer_mb": _whole_number(1),
     "content_types": _names,
+    "report": _choice(ReportMode),
+    "report_max_mb": _whole_number(1),
+    "report_bodies": _boolean,
     "redact_headers": _names_to_hide,
     "redact_params": _names_to_hide,
     "redact_meta": _names_to_hide,

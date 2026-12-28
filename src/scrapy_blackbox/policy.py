@@ -33,6 +33,8 @@ class Decision:
     required: tuple[str, ...] | None = None
     # More meta and cb_kwargs keys to hide. This can only add to the defaults.
     redact: tuple[str, ...] = ()
+    # Whether an HTML report must have or must not have this request.
+    report: bool | None = None
     # The rule that was used, if one fits.
     rule: Rule | None = None
     # What the requests that the callback yields get as well. See ``inherit``.

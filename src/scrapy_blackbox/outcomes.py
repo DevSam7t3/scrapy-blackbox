@@ -67,3 +67,22 @@ class BodyState(StrEnum):
     OFF = "off"
     # Its page is only in the export because it led to another one.
     NOT_EXPORTED = "not_exported"
+
+
+# What to tell people about each state.
+BODY_TEXTS = {
+    BodyState.SAVED: "saved",
+    BodyState.SAMPLED_OUT: "not saved, because the page was good. See BLACKBOX_SAMPLE",
+    BodyState.TOO_LARGE: "not saved, because it is too large. See BLACKBOX_MAX_BODY_KB",
+    BodyState.WRONG_TYPE: (
+        "not saved, because of its type. See BLACKBOX_CONTENT_TYPES"
+    ),
+    BodyState.BUFFER_FULL: (
+        "lost, because too many pages were waiting. See BLACKBOX_BUFFER_MB"
+    ),
+    BodyState.CAP_REACHED: (
+        "not saved, because the recording is too large. See BLACKBOX_MAX_RUN_MB"
+    ),
+    BodyState.OFF: "not saved, because the settings or the request asked for that",
+    BodyState.NOT_EXPORTED: "not in this export, and neither are its items",
+}

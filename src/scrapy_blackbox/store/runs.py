@@ -98,20 +98,21 @@ class Run:
     def id(self) -> str:
         return self.original_id or self.path.stem
 
-    @property
-    def dropped_fields(self) -> list[str]:
-        """The fields that the run warned about."""
+    def drops(self) -> list[tuple[str, int]]:
+        """The fields that the run warned about, with their fill rate in percent."""
         try:
             stats = json.loads(self.row["stats_json"] or "{}")
         except (KeyError, ValueError):
             return []
         return sorted(
-            {
-                name[len(DROPPED_FIELD) :]
-                for name in stats
-                if name.startswith(DROPPED_FIELD)
-            }
+            (name[len(DROPPED_FIELD) :], percent)
+            for name, percent in stats.items()
+            if name.startswith(DROPPED_FIELD)
         )
+
+    @property
+    def dropped_fields(self) -> list[str]:
+        return [name for name, _ in self.drops()]
 
     @property
     def can_be_deleted(self) -> bool:
@@ -152,6 +153,10 @@ def count_rows(run: Run) -> dict[str, int]:
     """How much a run saved. This reads the whole file."""
     with open_recording(run.path) as connection:
         return dict(connection.execute(COUNTS).fetchone())
+
+
+def has_failures(run: Run) -> bool:
+    return count_rows(run)["failures"] > 0 or bool(run.dropped_fields)
 
 
 def protected_runs(runs: list[Run]) -> set[Path]:
@@ -238,6 +243,9 @@ def delete_run(run: Run) -> None:
         raise
     for suffix in ("", "-wal", "-shm"):
         run.path.with_name(run.path.name + suffix).unlink(missing_ok=True)
+    for suffix in (".html", "-replay.html"):
+        # Its reports are of no use without it.
+        run.path.with_name(run.path.stem + suffix).unlink(missing_ok=True)
 
 
 def clean_folder(folder: Path, keep: int) -> None:

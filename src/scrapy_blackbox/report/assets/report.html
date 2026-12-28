@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-{{script_hash}}'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{title}}</title>
+<style>
+{{style}}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="bar">
+  <div class="bar-inner">
+    <a class="brand" href="#/" id="brand"></a>
+    <nav aria-label="Views" id="nav"></nav>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <noscript><p class="lead">This report needs JavaScript. It runs only on this page and does not connect to anything.</p></noscript>
+</main>
+<div id="status" class="toast" role="status" aria-live="polite"></div>
+<script type="application/json" id="data">{{data}}</script>
+{{bodies}}
+<script>{{script}}</script>
+</body>
+</html>

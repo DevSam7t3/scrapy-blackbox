@@ -24,6 +24,15 @@ class BodyMode(StrEnum):
     ALL = "all"
 
 
+class ReportMode(StrEnum):
+    """When a crawl ends with an HTML report."""
+
+    OFF = "off"
+    # Only if something went wrong.
+    FAILURES = "failures"
+    ALWAYS = "always"
+
+
 def clean_names(value: Any) -> tuple[str, ...]:
     """Check a list of names, and remove the spaces around them.
 
@@ -79,6 +88,7 @@ RULE_OPTIONS: Parsers = {
     "sample": _share,
     "tags": clean_names,
     "required": clean_names,
+    "report": _boolean,
 }
 
 META_OPTIONS: Parsers = RULE_OPTIONS | {

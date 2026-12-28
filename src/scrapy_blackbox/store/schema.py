@@ -48,6 +48,8 @@ TABLES: dict[str, dict[str, str]] = {
         "priority": "INTEGER",
         "tags_json": "TEXT",
         "note": "TEXT",
+        # 1 or 0 if the project wants it in an HTML report, or not.
+        "report": "INTEGER",
         "record_level": "TEXT",
         "state": "TEXT",
         "http_status": "INTEGER",

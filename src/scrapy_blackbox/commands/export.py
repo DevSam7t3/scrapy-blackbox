@@ -7,10 +7,10 @@ from pathlib import Path
 
 from scrapy_blackbox.commands.common import FINE, CommandError, Context
 from scrapy_blackbox.commands.find import choose_pages
-from scrapy_blackbox.commands.text import json_text, one_line, size_text
 from scrapy_blackbox.store.export import ExportError
 from scrapy_blackbox.store.export import export as write_export
 from scrapy_blackbox.store.runs import Status, folder_name
+from scrapy_blackbox.text import json_text, one_line, size_text
 
 
 def export(context: Context, arguments: list[str]) -> int:

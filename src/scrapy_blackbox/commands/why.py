@@ -12,7 +12,16 @@ from urllib.parse import urlsplit
 from scrapy_blackbox.codec import TYPE
 from scrapy_blackbox.commands.common import FAILURE_FOUND, FINE, Context
 from scrapy_blackbox.commands.find import find_in_earlier_runs, find_request
-from scrapy_blackbox.commands.text import (
+from scrapy_blackbox.explain import (
+    Answer,
+    Explanation,
+    explain,
+    output_text,
+)
+from scrapy_blackbox.inputs import callback_text
+from scrapy_blackbox.outcomes import BODY_TEXTS, BodyState, ItemOutcome
+from scrapy_blackbox.store.queries import Row
+from scrapy_blackbox.text import (
     columns,
     json_text,
     one_line,
@@ -22,38 +31,12 @@ from scrapy_blackbox.commands.text import (
     size_text,
     value_text,
 )
-from scrapy_blackbox.explain import (
-    Answer,
-    Explanation,
-    explain,
-    output_text,
-)
-from scrapy_blackbox.inputs import callback_text
-from scrapy_blackbox.outcomes import BodyState, ItemOutcome
-from scrapy_blackbox.store.queries import Row
 
 # How much of the start and the end of a long chain is printed.
 FIRST_LINKS = 3
 LAST_LINKS = 10
 
 MAX_ITEMS = 5
-
-BODY_TEXTS = {
-    BodyState.SAVED: "saved",
-    BodyState.SAMPLED_OUT: "not saved, because the page was good. See BLACKBOX_SAMPLE",
-    BodyState.TOO_LARGE: "not saved, because it is too large. See BLACKBOX_MAX_BODY_KB",
-    BodyState.WRONG_TYPE: (
-        "not saved, because of its type. See BLACKBOX_CONTENT_TYPES"
-    ),
-    BodyState.BUFFER_FULL: (
-        "lost, because too many pages were waiting. See BLACKBOX_BUFFER_MB"
-    ),
-    BodyState.CAP_REACHED: (
-        "not saved, because the recording is too large. See BLACKBOX_MAX_RUN_MB"
-    ),
-    BodyState.OFF: "not saved, because the settings or the request asked for that",
-    BodyState.NOT_EXPORTED: "not in this export, and neither are its items",
-}
 
 
 def why(context: Context, arguments: list[str]) -> int:

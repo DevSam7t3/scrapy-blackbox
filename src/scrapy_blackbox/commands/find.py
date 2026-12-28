@@ -12,13 +12,13 @@ from scrapy import Request
 
 from scrapy_blackbox.codec import decode
 from scrapy_blackbox.commands.common import CommandError, Context
-from scrapy_blackbox.commands.text import one_line
 from scrapy_blackbox.explain import gaps
 from scrapy_blackbox.outcomes import State
 from scrapy_blackbox.redact import Redactor
 from scrapy_blackbox.store.queries import Recording, Row
 from scrapy_blackbox.store.reader import PageChoice, RecordingError, open_recording
 from scrapy_blackbox.store.runs import Run
+from scrapy_blackbox.text import one_line
 
 # How many earlier runs are searched for a request.
 MAX_EARLIER_RUNS = 20
