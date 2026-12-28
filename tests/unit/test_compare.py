@@ -4,11 +4,14 @@ from typing import Any
 
 import pytest
 
+from scrapy_blackbox.pages import FollowedRequest, RaisedError
 from scrapy_blackbox.replay.compare import (
+    ALL_FIELDS,
+    Comparison,
     FieldChoice,
     Outcome,
-    compare_items,
-    compare_requests,
+    Output,
+    compare,
 )
 
 FULL = {"name": "Relay", "price": "9.50"}
@@ -16,6 +19,12 @@ NO_PRICE = {"name": "Relay", "price": None}
 NO_NAME = {"name": "", "price": "9.50"}
 UNSAVED = {"image": {"$type": "not saved", "value": "its type is a:B"}}
 LOOKS_UNSAVED = {"text": '"$type": "not saved"'}
+
+
+def compare_items(
+    recorded: list[Any], replayed: list[Any], fields: FieldChoice = ALL_FIELDS
+) -> Comparison:
+    return compare(Output(recorded), Output(replayed), fields)
 
 
 @pytest.mark.parametrize(
@@ -83,28 +92,125 @@ def test_only_the_chosen_field_counts() -> None:
     assert compare_items([FULL], [NO_NAME], fields).outcome is Outcome.BROKEN
 
 
+def requests(names: str) -> list[FollowedRequest]:
+    return [FollowedRequest(name, "no body") for name in names]
+
+
 @pytest.mark.parametrize(
     ("recorded", "n_recorded", "replayed", "outcome"),
     [
-        (["a", "b"], 2, ["b", "a"], Outcome.SAME),
-        (["a", "b"], 2, ["a"], Outcome.BROKEN),
-        (["a"], 1, ["b"], Outcome.CHANGED),
-        (["a"], 1, ["a", "b"], Outcome.CHANGED),
-        ([], 0, ["a"], Outcome.FIXED),
+        ("ab", 2, "ba", Outcome.SAME),
+        ("ab", 2, "a", Outcome.BROKEN),
+        ("a", 1, "b", Outcome.CHANGED),
+        ("a", 1, "ab", Outcome.CHANGED),
+        ("", 0, "a", Outcome.FIXED),
         # Only the number is known.
-        (None, 2, ["x", "y"], Outcome.SAME),
-        (None, 2, ["x"], Outcome.BROKEN),
+        (None, 2, "xy", Outcome.SAME),
+        (None, 2, "x", Outcome.BROKEN),
     ],
 )
 def test_followed_requests(
-    recorded: list[str] | None, n_recorded: int, replayed: list[str], outcome: Outcome
+    recorded: str | None, n_recorded: int, replayed: str, outcome: Outcome
 ) -> None:
-    comparison = compare_requests(compare_items([], []), recorded, n_recorded, replayed)
+    known = None if recorded is None else requests(recorded)
+    before = Output(requests=known, n_requests=n_recorded)
 
-    assert comparison.outcome is outcome
+    assert compare(before, Output(requests=requests(replayed))).outcome is outcome
+
+
+def test_requests_that_differ_in_their_body() -> None:
+    pages = [FollowedRequest("POST /search", number) for number in "123"]
+    same_page = [FollowedRequest("POST /search", "1")] * 3
+    unknown = [FollowedRequest("POST /search", None)] * 3
+    before = Output(requests=pages, n_requests=3)
+
+    comparison = compare(before, Output(requests=same_page))
+
+    assert comparison.outcome is Outcome.CHANGED
+    assert comparison.has_other_bodies
+    assert compare(before, Output(requests=unknown)).outcome is Outcome.SAME
+
+
+ERROR = RaisedError("ValueError", "boom")
+FAILING = frozenset({"error"})
+NO_PRICE_YET = frozenset({"missing price"})
+
+
+@pytest.mark.parametrize(
+    ("before", "now", "outcome", "still_fails"),
+    [
+        # The same error, but one more item.
+        (
+            Output(error=ERROR, failures=FAILING),
+            Output([FULL], error=ERROR, failures=FAILING),
+            Outcome.CHANGED,
+            True,
+        ),
+        # No error any more, but nothing else either.
+        (
+            Output(error=ERROR, failures=FAILING),
+            Output(failures=frozenset({"empty_output"})),
+            Outcome.CHANGED,
+            True,
+        ),
+        # Another field has a value now, but not the required one.
+        (
+            Output([{"price": None, "note": None}], failures=NO_PRICE_YET),
+            Output([{"price": None, "note": "n"}], failures=NO_PRICE_YET),
+            Outcome.CHANGED,
+            True,
+        ),
+        # One field is repaired, and another one is different.
+        (
+            Output([{"price": "9.50", "note": None}]),
+            Output([{"price": "WRONG", "note": "n"}]),
+            Outcome.CHANGED,
+            False,
+        ),
+        # Nothing was wrong before.
+        (
+            Output(requests=requests("a"), n_requests=1),
+            Output([{"price": None}], requests=requests("a")),
+            Outcome.CHANGED,
+            False,
+        ),
+        (
+            Output([NO_PRICE], failures=NO_PRICE_YET),
+            Output([FULL]),
+            Outcome.FIXED,
+            False,
+        ),
+        (
+            Output([NO_PRICE], failures=NO_PRICE_YET),
+            Output([NO_PRICE], failures=NO_PRICE_YET),
+            Outcome.SAME,
+            True,
+        ),
+    ],
+)
+def test_a_page_is_only_fixed_if_all_is_well(
+    before: Output, now: Output, outcome: Outcome, still_fails: bool
+) -> None:
+    comparison = compare(before, now)
+
+    assert (comparison.outcome, comparison.still_fails) == (outcome, still_fails)
 
 
 def test_fewer_requests_matter_more_than_a_repaired_field() -> None:
-    items = compare_items([NO_PRICE], [FULL])
+    before = Output([NO_PRICE], requests=None, n_requests=3)
 
-    assert compare_requests(items, None, 3, []).outcome is Outcome.BROKEN
+    assert compare(before, Output([FULL])).outcome is Outcome.BROKEN
+
+
+def test_the_order_of_items_does_not_matter() -> None:
+    items = [{"id": number} for number in range(5)]
+
+    assert compare_items(items, items[::-1]).outcome is Outcome.SAME
+
+
+def test_a_new_item_does_not_move_all_others() -> None:
+    rows = [{"id": number, "price": number or None} for number in range(6)]
+
+    comparison = compare_items(rows[1:], [*rows[2:], {"id": 9, "price": 9}])
+
+    assert comparison.different_items == [(rows[1], {"id": 9, "price": 9})]

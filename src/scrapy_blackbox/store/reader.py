@@ -15,10 +15,13 @@ from typing import Any
 from scrapy_blackbox.codec import JsonObject
 from scrapy_blackbox.inputs import callback_text
 from scrapy_blackbox.pages import (
+    FollowedRequest,
     InlineAnswer,
+    PackedBody,
+    RaisedError,
     RecordedPage,
     SavedResponse,
-    describe_request,
+    followed_request,
 )
 from scrapy_blackbox.redact import is_redacted
 from scrapy_blackbox.responses import DOWNLOAD_ERRORS, RESPONSE_CLASSES
@@ -53,7 +56,7 @@ COUNT_PARSED = "SELECT COUNT(*) FROM pages WHERE callback_ms IS NOT NULL"
 
 # The requests that callbacks yielded.
 FOLLOWED = """
-SELECT parent_id, method, url, callback FROM requests
+SELECT parent_id, method, url, callback, fingerprint FROM requests
 WHERE kind IN ('callback', 'retry') AND parent_id IS NOT NULL
 ORDER BY t_yielded
 """
@@ -74,7 +77,7 @@ WHERE pages.id = ?
 
 # Items that another middleware made are not what the callback yielded.
 ITEMS = """
-SELECT page_id, data_json, item_class FROM items
+SELECT page_id, data_json, item_class, missing_json FROM items
 WHERE position IS NOT NULL AND data_json IS NOT NULL
 ORDER BY page_id, position
 """
@@ -140,13 +143,15 @@ def load_pages(path: Path, choice: PageChoice = ALL_PAGES) -> list[RecordedPage]
     with open_recording(path) as connection:
         items: dict[int, list[JsonObject]] = {}
         classes: dict[int, list[str]] = {}
-        for page_id, data, item_class in connection.execute(ITEMS):
+        missing: dict[int, set[str]] = {}
+        for page_id, data, item_class, names in connection.execute(ITEMS):
+            missing.setdefault(page_id, set()).update(json.loads(names or "[]"))
             items.setdefault(page_id, []).append(_json_object(data))
             if item_class is not None:
                 classes.setdefault(page_id, []).append(item_class)
-        followed: dict[str, list[str]] = {}
+        followed: dict[str, list[FollowedRequest]] = {}
         for parent_id, *request in connection.execute(FOLLOWED):
-            followed.setdefault(parent_id, []).append(describe_request(*request))
+            followed.setdefault(parent_id, []).append(followed_request(*request))
         answers = _load_answers(connection)
         pages = []
         for page_id in choice.select(connection.execute(REPLAYABLE).fetchall()):
@@ -161,6 +166,7 @@ def load_pages(path: Path, choice: PageChoice = ALL_PAGES) -> list[RecordedPage]
                     items=items.get(page_id, []),
                     item_classes=classes.get(page_id, []),
                     requests=requests if is_complete else None,
+                    missing_fields=sorted(missing.get(page_id, ())),
                 )
             )
         return pages
@@ -262,7 +268,7 @@ def _to_response(row: Any) -> SavedResponse:
         response_class=row["response_class"],
         headers=_json_object(row["headers_json"]),
         encoding=row["encoding"],
-        body=zlib.decompress(row["body"]),
+        body=PackedBody(row["body"]),
     )
 
 
@@ -284,8 +290,9 @@ def _to_page(row: Any, answers: list[InlineAnswer]) -> RecordedPage:
         cb_kwargs=_json_object(row["input_kwargs_json"]),
         meta=_json_object(row["input_meta_json"]),
         items=[],
-        error_type=row["error_type"],
-        error_text=row["error_text"],
+        error=RaisedError(row["error_type"], row["error_text"])
+        if row["error_type"]
+        else None,
         replay_problem=row["replay_problem"],
         losses=[*json.loads(row["losses_json"]), *hidden],
         request_url=row["request_url"],

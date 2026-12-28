@@ -2,9 +2,34 @@
 
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from scrapy_blackbox.codec import JsonObject
+
+
+class FollowedRequest(NamedTuple):
+    """A request that a callback yielded."""
+
+    text: str
+    # Tells apart requests that only differ in their body, if that is known.
+    fingerprint: str | None = None
+
+
+class RaisedError(NamedTuple):
+    type: str
+    text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PackedBody:
+    """A compressed body. All pages of a large recording do not fit in memory."""
+
+    data: bytes
+
+    def unpack(self) -> bytes:
+        return zlib.decompress(self.data)
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,7 +42,7 @@ class SavedResponse:
     # Header names with a list of values.
     headers: JsonObject
     encoding: str | None
-    body: bytes
+    body: bytes | PackedBody
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,8 +79,7 @@ class RecordedPage(SavedResponse):
     meta: JsonObject
     items: list[JsonObject]
     # The error that the callback raised, if it did.
-    error_type: str | None = None
-    error_text: str | None = None
+    error: RaisedError | None = None
     # Why the page cannot be replayed at all, if that is so.
     replay_problem: str | None = None
     # What a replay cannot restore exactly, and why. Never holds the values.
@@ -76,8 +100,15 @@ class RecordedPage(SavedResponse):
     # How many requests the callback yielded, if that is known.
     n_requests: int | None = None
     # The requests themselves, if the recording has all of them.
-    requests: list[str] | None = None
+    requests: list[FollowedRequest] | None = None
+    # Required fields that at least one of the items did not have.
+    missing_fields: list[str] = field(default_factory=list)
 
 
-def describe_request(method: str, url: str, callback: str) -> str:
-    return f"{method} {url} for {callback}"
+def followed_request(
+    method: str, url: str, callback: str, fingerprint: str | None
+) -> FollowedRequest:
+    """Without a body the text says everything, so a fingerprint is not needed."""
+    has_body = method not in ("GET", "HEAD")
+    text = f"{method} {url} for {callback}"
+    return FollowedRequest(text, fingerprint if has_body else "no body")

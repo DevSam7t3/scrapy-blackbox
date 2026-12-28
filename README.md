@@ -141,7 +141,7 @@ A run that is still being recorded is never deleted.
 
 `why`, `replay`, `runs` and `clean` can print JSON with `--json`. The exit code is 0
 if all is well, 1 if `why` or `replay` found a problem, and 2 if there was nothing to
-work with. If a
+work with. A page that fails as in the crawl is a problem too. If a
 spider sets `BLACKBOX_DIR` in its `custom_settings`, tell the commands with `--dir`.
 
 ## Replay
@@ -152,12 +152,12 @@ pipelines and the downloads do not run. Your spider middlewares do.
 
 | Result | Meaning |
 |---|---|
-| `same` | No difference. The page can still fail as it did before |
-| `fixed` | A field or an item was missing, or there was an error, and now it is fine |
+| `same` | No difference. The order of items and requests does not matter |
+| `fixed` | A value or an item was missing, or there was an error. Now all is well, and nothing else is different |
 | `broken` | A field, an item or a followed request is lost, or there is a new error |
-| `changed` | Another difference, such as another price |
+| `changed` | Another difference, such as another price, or a page that still fails in another way |
 | `uncertain` | A difference, but the callback used something that is not in the recording |
-| `cannot replay` | The reason is shown, such as a page that was never downloaded |
+| `cannot replay` | The reason is shown, such as a request that the callback awaits for the first time |
 
 Choose pages with `--url`, `--request`, `--callback`, `--tag` or `--failed`, and at most
 some with `--limit`. `--field price` compares only that field, and fields in
@@ -183,8 +183,13 @@ What to know:
 - State that callbacks build up, such as a set of seen products, can differ, because
   only the saved pages are replayed.
 - If a script started the crawl, its spider arguments are not saved. Pass them with `-a`.
-- Selectors are found in calls of `css()` and `xpath()`. `re()` alone, `jmespath`, JSON
-  and the declarative fields of web-poet are not tracked.
+- Followed requests are compared by method, URL, body and callback, but not by their
+  `meta`, `cb_kwargs` or headers.
+- A value that is different in every run, such as `list(set(...))` or the current time,
+  is `changed`. Put its field in `BLACKBOX_IGNORE_FIELDS`.
+- Selectors are found in calls of `css()` and `xpath()`. `re()` alone, `jmespath`, JSON,
+  link extractors, code in Twisted threads and the declarative fields of web-poet are
+  not tracked.
 - Page objects of scrapy-poet work. An item that a page object builds with a second
   download, before the callback starts, cannot be replayed.
 

@@ -25,7 +25,7 @@ from scrapy.http import (
     XmlResponse,
 )
 
-from scrapy_blackbox.pages import InlineAnswer, SavedResponse
+from scrapy_blackbox.pages import InlineAnswer, PackedBody, SavedResponse
 
 # A recording names one of these classes. It never names an import path, because
 # a file from someone else must not choose which code is loaded.
@@ -92,7 +92,7 @@ def build_response(page: SavedResponse, request: Request) -> Response:
         page.url,
         status=page.status,
         headers=headers,
-        body=page.body,
+        body=page.body.unpack() if isinstance(page.body, PackedBody) else page.body,
         request=request,
         **options,
     )

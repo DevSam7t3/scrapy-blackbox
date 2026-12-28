@@ -91,7 +91,7 @@ async def replay(
     crawler = AsyncCrawlerRunner(settings).create_crawler(spider_class)
     config = Config.from_settings(crawler.settings)
     fields = FieldChoice(frozenset(config.ignore_fields), options.only_field)
-    session = Session(pages, config.redactor(), fields)
+    session = Session(pages, config, fields)
     overrides = {
         SESSION_SETTING: session,
         # Set before add-ons load, so that ours does not install the recorder.

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import re
 import sys
+import traceback
 from argparse import ArgumentTypeError
 from collections import Counter, defaultdict
 from collections.abc import Callable, Coroutine
@@ -15,7 +18,8 @@ from typing import Any, TypeVar
 from scrapy import Spider
 from scrapy.settings import Settings
 from scrapy.spiderloader import get_spider_loader
-from scrapy.utils.reactor import is_asyncio_reactor_installed, is_reactor_installed
+from scrapy.utils.log import configure_logging
+from scrapy.utils.reactor import install_reactor, is_reactor_installed
 
 from scrapy_blackbox.codec import TYPE
 from scrapy_blackbox.commands.common import (
@@ -29,20 +33,19 @@ from scrapy_blackbox.commands.text import (
     columns,
     json_text,
     one_line,
+    own_frames,
     printable,
     shorten,
     value_text,
 )
+from scrapy_blackbox.redact import REDACTED, is_redacted
 from scrapy_blackbox.replay import PageResult, ReplayOptions, ReplayReport, replay
 from scrapy_blackbox.replay.compare import Comparison, ItemPair, Outcome
 from scrapy_blackbox.replay.report import EmptySelector
-from scrapy_blackbox.store.reader import PageChoice, count_pages
+from scrapy_blackbox.store.reader import PageChoice, RecordingError, count_pages
 from scrapy_blackbox.store.runs import Run
 
 T = TypeVar("T")
-
-# Everything else shows a difference or a failure.
-FINE_OUTCOMES = (Outcome.SAME, Outcome.FIXED)
 
 # The most important ones first.
 OUTCOMES_IN_DETAIL = (
@@ -53,10 +56,21 @@ OUTCOMES_IN_DETAIL = (
     Outcome.FIXED,
 )
 
+INTERRUPTED = "The replay was interrupted."
+
 MAX_GROUPS = 10
+MAX_NAMES = 8
+MAX_URL_LENGTH = 300
 MAX_URLS = 3
 MAX_VALUES = 5
 MAX_SELECTORS = 10
+
+
+def not_empty(text: str) -> str:
+    """An empty option often comes from a variable of a script that is not set."""
+    if not text.strip():
+        raise ArgumentTypeError("it is empty")
+    return text
 
 
 def positive_number(text: str) -> int:
@@ -88,38 +102,72 @@ def replay_command(context: Context, arguments: list[str]) -> int:
             f"Run {run.id} has no page that can be replayed. A replay needs pages "
             'that were recorded at the level "full" with their body.'
         )
-    spider_class = _load_spider(context, spider_name)
-    settings = Settings()
-    settings.update(context.settings)
-    try:
-        report = run_in_event_loop(
-            lambda: replay(spider_class, run.path, settings, options)
-        )
-    except (CommandError, asyncio.CancelledError):
-        raise
-    except Exception as error:
-        raise CommandError(
-            f"The spider could not start: {type(error).__name__}: {error}"
-        ) from error
+    report = _run(context, run, spider_name, options)
     if not report.pages:
-        raise CommandError(
-            f"No replayable page of run {run.id} fits these options. It has "
-            f"{n_replayable}."
-        )
-    if n_parsed > n_replayable:
+        raise CommandError(_no_page_text(run, options, n_replayable))
+    _check_field(report, options.only_field)
+    if hidden := n_parsed - n_replayable:
         report.notes.append(
-            f"{n_parsed - n_replayable} more pages cannot be replayed, because the "
-            "recording does not have their body or their input."
+            f"{hidden} more {_plural('page', hidden)} cannot be replayed, because the "
+            "recording does not have the body or the input."
         )
     print(
         json_text(_to_json(run, spider_name, report))
         if context.options.json
         else _to_text(run, spider_name, report)
     )
-    is_fine = all(
-        page.outcome in FINE_OUTCOMES and not page.still_fails for page in report.pages
-    )
-    return FINE if is_fine else FAILURE_FOUND
+    return FINE if all(page.is_fine for page in report.pages) else FAILURE_FOUND
+
+
+def _run(
+    context: Context, run: Run, spider_name: str, options: ReplayOptions
+) -> ReplayReport:
+    settings = Settings()
+    settings.update(context.settings)
+    # What the spider prints must not end up in our own output.
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            prepare_event_loop(settings)
+            spider_class = _load_spider(settings, spider_name)
+            return run_in_event_loop(
+                lambda: replay(spider_class, run.path, settings, options)
+            )
+        except (CommandError, RecordingError):
+            raise
+        except KeyboardInterrupt as error:
+            raise CommandError(INTERRUPTED) from error
+        except SystemExit as error:
+            raise CommandError(
+                f"The spider ended the program with SystemExit({error.code!r})."
+            ) from error
+        except Exception as error:
+            text = f"{type(error).__name__}: {error}"
+            for name, value in options.spider_args.items():
+                if is_redacted(
+                    context.config.redactor().spider_args({name: value})[name]
+                ):
+                    text = text.replace(value, REDACTED)
+            raise CommandError(f"The spider could not start: {text}") from error
+
+
+def _no_page_text(run: Run, options: ReplayOptions, n_replayable: int) -> str:
+    text = f"No replayable page of run {run.id} fits these options."
+    if options.pages.request_ids is not None:
+        return (
+            f"{text} The body of this page is not saved, or a callback only awaited "
+            "it. Then replay the page of that callback."
+        )
+    return f"{text} It has {n_replayable}."
+
+
+def _check_field(report: ReplayReport, name: str | None) -> None:
+    if name is None:
+        return
+    items = [item for page in report.pages for item in (*page.page.items, *page.items)]
+    if not any(name in item for item in items):
+        names = sorted({known for item in items for known in item})
+        known_names = _names(names) or "nothing"
+        raise CommandError(f'No item has a field "{name}". They have {known_names}.')
 
 
 def _choose_pages(context: Context, run: Run, spider: str) -> PageChoice:
@@ -137,27 +185,33 @@ def _choose_pages(context: Context, run: Run, spider: str) -> PageChoice:
     )
 
 
-def _load_spider(context: Context, name: str) -> type[Spider]:
+def prepare_event_loop(settings: Settings) -> None:
+    """Do this before loading any spider, because its module can use the reactor."""
+    configure_logging(settings)
+    if not settings.getbool("TWISTED_REACTOR_ENABLED"):
+        asyncio.set_event_loop(asyncio.new_event_loop())
+    elif not is_reactor_installed():
+        # Also if the project prefers another reactor, which a replay cannot use.
+        install_reactor()
+
+
+def _load_spider(settings: Settings, name: str) -> type[Spider]:
     # Commands do not always run in the folder that Python imports from.
     if os.getcwd() not in sys.path:
         sys.path.insert(0, os.getcwd())
     try:
-        spider: type[Spider] = get_spider_loader(Settings(context.settings)).load(name)
-    except KeyError as error:
-        raise CommandError(f"The project has no spider named {name}") from error
+        loader = get_spider_loader(settings)
     except Exception as error:
-        text = f"{type(error).__name__}: {error}"
-        raise CommandError(f"The spiders cannot be loaded. {text}") from error
-    return spider
+        place = own_frames(traceback.format_exc())
+        raise CommandError(f"The spiders cannot be loaded.\n{place}") from error
+    if name not in loader.list():
+        raise CommandError(f"The project has no spider named {name}")
+    return loader.load(name)
 
 
 def run_in_event_loop(start: Callable[[], Coroutine[Any, Any, T]]) -> T:
-    """Run a coroutine in the event loop that Scrapy prepared for its commands."""
     if not is_reactor_installed():
-        loop = asyncio.get_event_loop_policy().get_event_loop()
-        return loop.run_until_complete(start())
-    if not is_asyncio_reactor_installed():
-        raise CommandError("A replay needs the asyncio reactor. See TWISTED_REACTOR.")
+        return asyncio.get_event_loop().run_until_complete(start())
     from twisted.internet import reactor as installed_reactor
 
     # Its type depends on the platform.
@@ -172,7 +226,7 @@ def run_in_event_loop(start: Callable[[], Coroutine[Any, Any, T]]) -> T:
     reactor.callWhenRunning(begin)
     reactor.run()
     if not results or not results[0].done():
-        raise CommandError("The replay was interrupted.")
+        raise CommandError(INTERRUPTED)
     return results[0].result()
 
 
@@ -188,8 +242,8 @@ def _to_text(run: Run, spider: str, report: ReplayReport) -> str:
     still_failing = sum(page.still_fails for page in report.pages)
     notes = report.notes.copy()
     if still_failing:
-        text = "fails" if still_failing == 1 else "fail"
-        notes.insert(0, f'{still_failing} of the "same" pages still {text} as before.')
+        text = "page fails" if still_failing == 1 else "pages fail"
+        notes.insert(0, f"{still_failing} {text} as in the crawl, or in another way.")
     notes += [f"A connection to {target} was blocked." for target in report.blocked]
     lines += [one_line(f"Note: {note}") for note in notes]
     paragraphs = ["\n".join(lines), *_groups_text(report.pages)]
@@ -197,12 +251,17 @@ def _to_text(run: Run, spider: str, report: ReplayReport) -> str:
     return "\n\n".join(paragraphs)
 
 
+_URL = re.compile(r"https?://[^\s'\"<>)]+")
+
+
 def _groups_text(pages: list[PageResult]) -> list[str]:
     """Describe pages with the same difference together."""
     groups: dict[tuple[Outcome, str, str], list[PageResult]] = defaultdict(list)
     for page in pages:
         if page.outcome is not Outcome.SAME:
-            key = (page.outcome, page.page.shown_callback, _difference(page))
+            # Errors often name the page, which must not make a group of its own.
+            difference = _URL.sub("<url>", _difference(page))
+            key = (page.outcome, page.page.shown_callback, difference)
             groups[key].append(page)
     ordered = sorted(
         groups.items(),
@@ -224,7 +283,9 @@ def _group_text(
             f"{outcome}: {n_pages} {_plural('page', n_pages)}, {callback}: {difference}"
         )
     ]
-    lines += [f"  {one_line(page.page.url)}" for page in pages[:MAX_URLS]]
+    lines += [
+        f"  {shorten(page.page.url, MAX_URL_LENGTH)}" for page in pages[:MAX_URLS]
+    ]
     if n_pages > MAX_URLS:
         lines.append(f"  ... and {n_pages - MAX_URLS} more")
     lines += [f"    {one_line(line)}" for line in _example(pages[0].comparison)]
@@ -237,8 +298,12 @@ def _difference(page: PageResult) -> str:
         return page.error or "unknown reason"
     comparison = page.comparison
     parts = []
-    if page.error is not None and not page.still_fails:
-        parts.append(f"it raises {shorten(page.error)}")
+    if comparison.has_other_error:
+        parts.append(
+            f"it raises {shorten(page.error)}"
+            if page.error
+            else "it raises no error now"
+        )
     before, after = comparison.n_items
     if before != after:
         parts.append(f"{before} {_plural('item', before)} before, {after} now")
@@ -248,16 +313,21 @@ def _difference(page: PageResult) -> str:
         parts.append(f"{_names(comparison.filled_fields)} has a value now")
     if other := _fields_with_other_values(comparison):
         parts.append(f"{_names(other)} has another value")
+    if comparison.has_other_classes:
+        parts.append("another item class")
     before, after = comparison.n_requests
     if before != after:
         parts.append(f"{before} {_plural('request', before)} before, {after} now")
     elif comparison.new_requests:
         parts.append("it follows other requests")
+    elif comparison.has_other_bodies:
+        parts.append("it follows requests with another body")
+    if not parts:
+        parts.append("an item has a value that could not be saved")
     if page.doubts:
         parts.append(f"but {', '.join(page.doubts)}")
-    if not parts:
-        is_fixed = page.outcome is Outcome.FIXED
-        parts.append("it raises no error now" if is_fixed else "another item class")
+    if comparison.still_fails:
+        parts.append("and the page still fails")
     return ", ".join(parts)
 
 
@@ -266,8 +336,14 @@ def _example(comparison: Comparison) -> list[str]:
     lines = [
         line for pair in comparison.different_items for line in _changed_values(pair)
     ]
-    lines += [f"no longer follows {text}" for text in comparison.lost_requests]
-    lines += [f"now follows {text}" for text in comparison.new_requests]
+    lines += [
+        f"no longer follows {shorten(text, MAX_URL_LENGTH)}"
+        for text in comparison.lost_requests
+    ]
+    lines += [
+        f"now follows {shorten(text, MAX_URL_LENGTH)}"
+        for text in comparison.new_requests
+    ]
     if len(lines) > MAX_VALUES:
         hidden = len(lines) - MAX_VALUES
         lines[MAX_VALUES:] = [f"... and {hidden} more differences"]
@@ -280,10 +356,24 @@ def _changed_values(pair: ItemPair) -> list[str]:
         item = before or after or {}
         return [f"{'new' if before is None else 'lost'} item: {_item_text(item)}"]
     return [
-        f"{name}: {value_text(before.get(name))} -> {value_text(after.get(name))}"
+        f"{name}: {' -> '.join(_two_texts(before.get(name), after.get(name)))}"
         for name in {**before, **after}
         if _json(before.get(name)) != _json(after.get(name))
     ]
+
+
+def _two_texts(before: Any, after: Any) -> tuple[str, str]:
+    """Show two different values so that the difference can be seen."""
+    texts = value_text(before), value_text(after)
+    if texts[0] != texts[1]:
+        return texts
+    # They only differ after the part that is shown, or both count as empty.
+    old, new = _json(before), _json(after)
+    pairs = enumerate(zip(old, new, strict=False))
+    first_difference = next((i for i, (a, b) in pairs if a != b), 0)
+    start = max(0, first_difference - 20)
+    dots = "..." if start else ""
+    return shorten(dots + old[start:]), shorten(dots + new[start:])
 
 
 def _item_text(item: dict[str, Any]) -> str:
@@ -327,8 +417,7 @@ def _selector_table(title: str, selectors: list[EmptySelector]) -> str:
         [
             f"{_short_path(selector.place.file)}:{selector.place.line}",
             shorten(selector.place.query),
-            f"{selector.n_empty} of {selector.n_pages} "
-            f"{_plural('page', selector.n_pages)} of {selector.callback}",
+            _where_text(selector),
         ]
         for selector in selectors[:MAX_SELECTORS]
     ]
@@ -338,6 +427,18 @@ def _selector_table(title: str, selectors: list[EmptySelector]) -> str:
     return printable("\n".join(lines))
 
 
+def _where_text(selector: EmptySelector) -> str:
+    pages = f"{_plural('page', selector.n_pages)} of {selector.callback}"
+    parts = []
+    if selector.n_empty:
+        parts.append(f"{selector.n_empty} of {selector.n_pages} {pages}")
+    if selector.n_partial:
+        parts.append(
+            f"some matches on {selector.n_partial} of {selector.n_pages} {pages}"
+        )
+    return ", ".join(parts)
+
+
 def _short_path(file: str) -> str:
     path = Path(file)
     folder = Path.cwd()
@@ -345,7 +446,10 @@ def _short_path(file: str) -> str:
 
 
 def _names(names: list[str]) -> str:
-    return ", ".join(f'"{name}"' for name in names)
+    shown = [f'"{name}"' for name in names[:MAX_NAMES]]
+    if len(names) > MAX_NAMES:
+        shown.append(f"{len(names) - MAX_NAMES} more")
+    return ", ".join(shown)
 
 
 def _plural(word: str, count: int) -> str:
@@ -372,6 +476,7 @@ def _to_json(run: Run, spider: str, report: ReplayReport) -> dict[str, Any]:
                 "callback": selector.callback,
                 "pages": selector.n_pages,
                 "empty_pages": selector.n_empty,
+                "partly_empty_pages": selector.n_partial,
                 "is_suspicious": selector.is_suspicious,
             }
             for selector in report.empty_selectors()
@@ -397,4 +502,7 @@ def _page_to_json(page: PageResult) -> dict[str, Any]:
         ],
         "lost_requests": comparison.lost_requests,
         "new_requests": comparison.new_requests,
+        "has_other_request_bodies": comparison.has_other_bodies,
+        "has_other_item_classes": comparison.has_other_classes,
+        "has_other_error": comparison.has_other_error,
     }

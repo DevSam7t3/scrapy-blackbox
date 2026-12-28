@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from scrapy_blackbox.pages import PackedBody, RaisedError
 from scrapy_blackbox.store import writer as writer_module
 from scrapy_blackbox.store.reader import RecordingError, load_pages
 from scrapy_blackbox.store.schema import SCHEMA_VERSION
@@ -20,12 +21,17 @@ MEGABYTE = 1024 * 1024
 
 def test_pages_survive_a_round_trip_in_order(tmp_path: Path) -> None:
     path = tmp_path / "new-folder" / "run.db"
-    failed = replace(PAGE, error_type="ValueError", items=[], request_id="2")
+    failed = replace(PAGE, error=RaisedError("ValueError"), items=[], request_id="2")
     failed = replace(failed, replay_problem="a lambda")
 
     write_pages(path, [PAGE, failed])
 
-    assert load_pages(path) == [PAGE, failed]
+    pages = load_pages(path)
+    bodies = [page.body.unpack() for page in pages if isinstance(page.body, PackedBody)]
+    assert bodies == [PAGE.body, PAGE.body]
+    assert [replace(page, body=b"") for page in pages] == [
+        replace(page, body=b"") for page in (PAGE, failed)
+    ]
 
 
 def test_equal_bodies_are_stored_once(tmp_path: Path) -> None:
@@ -168,8 +174,6 @@ def test_loading_a_missing_file_does_not_create_it(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "damage",
     [
-        "UPDATE bodies SET data = x'00'",
-        "UPDATE bodies SET data = 'text'",
         "UPDATE pages SET status = 'x'",
         "UPDATE pages SET response_class = 'os.system'",
         "UPDATE pages SET input_meta_json = '[]'",

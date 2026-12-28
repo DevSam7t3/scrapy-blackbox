@@ -183,6 +183,9 @@ class InputReader:
 # a class such as CrawlSpider overrides it.
 DEFAULT_CALLBACK = "_parse"
 
+# The one that a CrawlSpider uses for all of its rules.
+CALLBACK_OF_RULES = "_callback"
+
 
 def callback_name(callback: Callable[..., Any] | None) -> str:
     if callback is None:
@@ -197,7 +200,7 @@ def name_of_callback(request: Request, spider: Spider) -> str:
         # Scrapy uses one callback for all rules, and calls theirs from it.
         with suppress(IndexError, TypeError):
             own: Any = spider._rules[rule].callback
-            return callback_name(own) if own else "_callback"
+            return callback_name(own) if own else CALLBACK_OF_RULES
     return callback_name(request.callback)
 
 

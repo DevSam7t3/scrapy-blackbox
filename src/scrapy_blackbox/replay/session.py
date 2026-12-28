@@ -13,8 +13,9 @@ from scrapy.crawler import Crawler
 from scrapy.http import Response
 
 from scrapy_blackbox.codec import JsonObject
+from scrapy_blackbox.config import Config
 from scrapy_blackbox.pages import InlineAnswer, RecordedPage
-from scrapy_blackbox.redact import Redactor, is_redacted
+from scrapy_blackbox.redact import is_redacted
 from scrapy_blackbox.replay.compare import Comparison, FieldChoice, Outcome
 from scrapy_blackbox.replay.report import PageResult
 from scrapy_blackbox.replay.selectors import SelectorUse
@@ -88,11 +89,12 @@ class Session:
     def __init__(
         self,
         pages: Iterable[RecordedPage],
-        redactor: Redactor,
+        config: Config,
         fields: FieldChoice,
     ) -> None:
         self.pages = [PageInReplay(page, list(page.answers)) for page in pages]
-        self.redactor = redactor
+        self.config = config
+        self.redactor = config.redactor()
         self.fields = fields
         # Requests are recognised by id, because spiders can copy everything else.
         self._by_request: dict[int, PageInReplay] = {}

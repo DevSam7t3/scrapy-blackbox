@@ -25,6 +25,9 @@ and [Semantic Versioning](https://semver.org/).
   happened for requests with `dont_filter=True` in projects whose fingerprints
   include something that a downloader middleware adds, such as a header.
 - A page is no longer lost if its callback awaits `response.request` again.
+- A page of a `CrawlSpider` rule without a callback is no longer a failure if it has no
+  links.
+- `why`, `runs`, `clean` and `show` also work if a spider cannot be imported.
 
 ## [0.1.0a2] - 2026-12-27
 

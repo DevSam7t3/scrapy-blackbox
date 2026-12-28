@@ -20,6 +20,7 @@ from scrapy_blackbox.commands.common import (
 )
 from scrapy_blackbox.commands.replay import (
     argument,
+    not_empty,
     positive_number,
     replay_command,
 )
@@ -55,6 +56,9 @@ class BlackboxCommand(ScrapyCommand):
     """Has several subcommands, so that it takes only one name."""
 
     requires_project = False
+    # A replay prepares its own event loop. The other commands need none, and must work
+    # if a spider cannot be imported.
+    requires_crawler_process = False
     default_settings = {"LOG_ENABLED": False}  # noqa: RUF012
 
     def syntax(self) -> str:
@@ -76,6 +80,7 @@ class BlackboxCommand(ScrapyCommand):
         )
         group.add_argument(
             "--request",
+            type=not_empty,
             metavar="ID",
             help="why, show, replay: the request, instead of a URL",
         )
@@ -90,9 +95,11 @@ class BlackboxCommand(ScrapyCommand):
         )
 
         group = parser.add_argument_group(title="Which pages to replay, and how")
-        group.add_argument("--url", help="only this page")
-        group.add_argument("--callback", metavar="NAME", help="only its pages")
-        group.add_argument("--tag", help="only pages with this tag")
+        group.add_argument("--url", type=not_empty, help="only this page")
+        group.add_argument(
+            "--callback", metavar="NAME", type=not_empty, help="only its pages"
+        )
+        group.add_argument("--tag", type=not_empty, help="only pages with this tag")
         group.add_argument(
             "--failed", action="store_true", help="only pages that failed in the crawl"
         )
@@ -103,7 +110,10 @@ class BlackboxCommand(ScrapyCommand):
             help="at most so many pages, failed ones first",
         )
         group.add_argument(
-            "--field", metavar="NAME", help="compare only this field of the items"
+            "--field",
+            metavar="NAME",
+            type=not_empty,
+            help="compare only this field of the items",
         )
         group.add_argument(
             "-a",

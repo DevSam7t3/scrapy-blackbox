@@ -620,3 +620,25 @@ def test_a_secret_is_not_in_the_error_of_an_unknown_request(
     messages = [r.getMessage() for r in caplog.records if r.name == "project"]
     assert len(messages) == 1
     assert "made-up-secret" not in messages[0]
+
+
+def test_a_damaged_body_only_affects_its_own_page(
+    record: Record, replay_offline: Replay
+) -> None:
+    class TwoPagesSpider(ProductSpider):
+        async def start(self) -> AsyncIterator[Any]:
+            yield Request(self.site.url("/product"))
+            yield Request(self.site.url("/slow"), self.parse_long)
+
+        def parse_long(self, response: Response) -> Iterator[Any]:
+            yield {"a": 1}
+
+    path = record(TwoPagesSpider)
+    # Both pages have the same body, so give one of them a damaged body.
+    change(path, "INSERT INTO bodies VALUES ('damaged', 1, x'00')")
+    change(path, "UPDATE pages SET body_hash = 'damaged' WHERE url LIKE '%/slow'")
+
+    results = replay_offline(TwoPagesSpider, path)
+
+    assert [r.outcome for r in results] == [Outcome.SAME, Outcome.CANNOT_REPLAY]
+    assert "is damaged" in str(results[1].error)

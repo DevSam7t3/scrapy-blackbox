@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from parsel import Selector
-from scrapy import Spider
+from scrapy import Request, Spider
 from scrapy.http import Response
 
 from scrapy_blackbox.replay.compare import Outcome
@@ -35,20 +35,18 @@ class OneSpiderLoader:
 
     @classmethod
     def from_settings(cls, settings: Any) -> OneSpiderLoader:
+        if isinstance(cls.spider, Exception):
+            raise cls.spider
         return cls()
 
-    def load(self, name: str) -> type[Spider]:
-        if isinstance(self.spider, Exception):
-            raise self.spider
-        if name != self.spider.name:
-            raise KeyError(name)
+    def load(self, name: str) -> Any:
         return self.spider
 
     def find_by_request(self, request: Any) -> list[str]:
         return []
 
     def list(self) -> Any:
-        return []
+        return ["site"]
 
 
 @pytest.fixture
@@ -62,6 +60,10 @@ def replay(
     catalog: Path, crawl_thread: CrawlThread, site: Site, monkeypatch: Any
 ) -> Command:
     """Replay the catalog with the code of the given spider."""
+    # The reactor of the tests is already running, in another thread.
+    monkeypatch.setattr(
+        "scrapy_blackbox.commands.replay.prepare_event_loop", lambda settings: None
+    )
     monkeypatch.setattr(
         "scrapy_blackbox.commands.replay.run_in_event_loop",
         lambda start: crawl_thread.run(start()),
@@ -138,7 +140,7 @@ def test_an_unchanged_spider_still_has_its_failure(
 
     assert exit_code == 1
     assert "Replayed 6 pages of site" in output
-    assert 'Note: 1 of the "same" pages still fails as before.' in output
+    assert "Note: 1 page fails as in the crawl, or in another way." in output
     problem, optional = output.split("Also empty, which can be normal:")
     assert ".gone::text" in problem.partition("Selectors that matched nothing")[2]
     assert "1 of 1 page of parse_product" in problem
@@ -197,8 +199,7 @@ def test_one_page_can_be_chosen_by_url_or_request(
 def test_one_field_can_be_chosen(replay: Command, capsys: Any) -> None:
     exit_code = replay(parsing.LostLinkSpider, "--field", "number")
 
-    # The page without a price failed in the crawl, and that did not change.
-    assert exit_code == 1
+    assert exit_code == 0
     assert "broken" not in capsys.readouterr().out
 
 
@@ -249,11 +250,12 @@ class NeedsArgument(parsing.RepairedCatalogSpider):
 @pytest.mark.parametrize(
     ("spider", "options", "message"),
     [
-        (SyntaxError("bad code"), [], "cannot be loaded. SyntaxError: bad code"),
+        (SyntaxError("bad code"), [], "SyntaxError: bad code"),
         (NeedsArgument, [], "could not start: TypeError"),
         (parsing.CatalogSpider, ["--callback", "nothing"], "fits these options"),
         (parsing.CatalogSpider, ["--url", "http://a.example/"], "Never seen in run"),
         (parsing.CatalogSpider, ["--request", "5"], "No request 5"),
+        (parsing.CatalogSpider, ["--field", "prise"], 'They have "number", "price"'),
     ],
 )
 def test_a_replay_that_cannot_start(
@@ -269,7 +271,7 @@ def test_an_argument_can_be_given(replay: Command) -> None:
     assert replay(NeedsArgument, "-a", "category=relays") == 0
 
 
-@pytest.mark.parametrize("options", [["--limit", "0"], ["-a", "category"]])
+@pytest.mark.parametrize("options", [["--limit", "0"], ["-a", "x"], ["--url", ""]])
 def test_an_option_in_the_wrong_form(replay: Command, options: list[str]) -> None:
     with pytest.raises(SystemExit):
         replay(parsing.CatalogSpider, *options)
@@ -283,17 +285,118 @@ def test_why_shows_how_to_replay(catalog: Path, capsys: Any, site: Site) -> None
     assert last_line == f"Replay: scrapy blackbox replay site --url {url}"
 
 
+# Selectors that are hard to judge
+
+
+class RowsSpider(SiteSpider):
+    """A list in which one row of six has its price in another element."""
+
+    fallback = True
+
+    def parse(self, response: Response) -> Any:
+        rows = "".join(f"<p><b>{n}</b><i>{n}.00</i></p>" for n in range(5))
+        page = Selector(f"{rows}<p><b>5</b><em>5.00</em></p>")
+        for row in page.css("p"):
+            price = row.css("i::text").get()
+            if price is None and self.fallback:
+                price = row.css("em::text").get()
+            yield {"name": row.css("b::text").get(), "price": price}
+
+
+class NoFallbackSpider(RowsSpider):
+    fallback = False
+
+
+class VariableSpider(SiteSpider):
+    def parse(self, response: Response) -> Any:
+        query = "//h1[@class=$selector]/text()"
+        yield {"name": response.xpath(query, selector="name").get()}
+
+
+def test_a_selector_that_fails_in_some_rows(
+    record: Record, replay_offline: Any
+) -> None:
+    from scrapy_blackbox.replay import ReplayReport
+
+    results = replay_offline(NoFallbackSpider, record(RowsSpider))
+    (selector,) = ReplayReport(results).empty_selectors()
+
+    assert results[0].comparison.emptied_fields == ["price"]
+    assert selector.place.query == "i::text"
+    assert (selector.n_empty, selector.n_partial) == (0, 1)
+    assert selector.is_suspicious
+
+
+def test_an_xpath_can_have_a_variable_with_any_name(
+    record: Record, replay_offline: Replay
+) -> None:
+    (result,) = replay_offline(VariableSpider, record(VariableSpider))
+
+    assert (result.outcome, result.items) == (Outcome.SAME, [{"name": "Relay"}])
+
+
+class HidingSpider(parsing.RepairedCatalogSpider):
+    """The same broken selector changes one page and breaks another one."""
+
+    def parse_product(self, response: Response, number: int) -> Any:
+        response.css(".note::text").get()
+        default = "unknown" if number == 1 else None
+        price = response.css(".pricex::text").get(default=default)
+        yield {"number": number, "price": price}
+        yield Request(self.site.url(f"/next/{number}"), self.parse_next)
+
+
+def test_a_changed_page_does_not_excuse_a_selector(
+    replay: Command, capsys: Any
+) -> None:
+    replay(HidingSpider, "--json")
+    selectors = json.loads(capsys.readouterr().out)["empty_selectors"]
+
+    assert ".pricex::text" in [s["selector"] for s in selectors if s["is_suspicious"]]
+
+
+# Programs
+
+
+class PrintingSpider(parsing.RepairedCatalogSpider):
+    def parse_product(self, response: Response, number: int) -> Any:
+        print("hello from the spider")
+        yield from super().parse_product(response, number)
+
+
+def test_what_a_spider_prints_is_not_part_of_the_json(
+    replay: Command, capsys: Any
+) -> None:
+    replay(PrintingSpider, "--json")
+    captured = capsys.readouterr()
+
+    assert json.loads(captured.out)["counts"]["fixed"] == 1
+    assert "hello from the spider" in captured.err
+
+
 SETTINGS = """
 SPIDER_MODULES = ["shop"]
 COMMANDS_MODULE = "scrapy_blackbox.commands"
-TWISTED_REACTOR_ENABLED = {has_reactor}
+ADDONS = {"scrapy_blackbox.Addon": 500}
+LOG_LEVEL = "ERROR"
 """
 
 SPIDER = """
+import sys
 from scrapy import Request, Spider
 
 class Shop(Spider):
     name = "site"
+
+    def __init__(self, category="none", **kwargs):
+        super().__init__(**kwargs)
+        self.category = category
+
+    async def start(self):
+        yield Request("data:text/html,<b>1</b>")
+
+    def parse(self, response):
+        yield {"category": self.category, "price": response.css("b::text").get()}
 
     def parse_product(self, response, number):
         yield {"number": number, "price": response.css(".price::text").get()}
@@ -303,28 +406,78 @@ class Shop(Spider):
         yield {"price": "1.00"}
 """
 
+Scrapy = Callable[..., subprocess.CompletedProcess[str]]
 
-@pytest.mark.parametrize("has_reactor", [True, False])
-def test_the_command_in_a_real_project(
-    catalog: Path, tmp_path: Path, has_reactor: bool
-) -> None:
+
+@pytest.fixture
+def scrapy(tmp_path: Path) -> Scrapy:
+    """Runs the scrapy command in a project of its own."""
     project = tmp_path / "project"
     project.mkdir()
     (project / "scrapy.cfg").write_text("[settings]\ndefault = shop_settings\n")
-    (project / "shop_settings.py").write_text(SETTINGS.format(has_reactor=has_reactor))
+    (project / "shop_settings.py").write_text(SETTINGS)
     (project / "shop.py").write_text(SPIDER)
     source = Path(__file__).parents[2] / "src"
-    options = ["--dir", str(catalog)]
 
-    process = subprocess.run(
-        [sys.executable, "-m", "scrapy", "blackbox", "replay", "site", *options],
-        cwd=project,
-        env={"PYTHONPATH": str(source), "PATH": ""},
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    def run(*arguments: str, spider: str = SPIDER) -> Any:
+        (project / "shop.py").write_text(spider)
+        return subprocess.run(
+            [sys.executable, "-m", "scrapy", *arguments],
+            cwd=project,
+            env={"PYTHONPATH": str(source), "PATH": "", "PYTHONDONTWRITEBYTECODE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "TWISTED_REACTOR_ENABLED=True",
+        "TWISTED_REACTOR_ENABLED=False",
+        "TWISTED_REACTOR=twisted.internet.selectreactor.SelectReactor",
+    ],
+)
+def test_the_command_in_a_real_project(
+    catalog: Path, scrapy: Scrapy, setting: str
+) -> None:
+    process = scrapy("blackbox", "replay", "site", "--dir", str(catalog), "-s", setting)
 
     assert "fixed: 1 page" in process.stdout, process.stderr
     assert process.returncode == 0
+
+
+def test_the_arguments_of_a_real_crawl_are_used_again(scrapy: Scrapy) -> None:
+    crawl = scrapy("crawl", "site", "-a", "category=relays", "-s", "BLACKBOX_ENABLED=1")
+    process = scrapy("blackbox", "replay", "site", "--json")
+    data = json.loads(process.stdout)
+
+    assert crawl.returncode == 0, crawl.stderr
+    assert (data["counts"]["same"], data["notes"]) == (1, []), process.stderr
+
+
+@pytest.mark.parametrize(
+    ("spider", "message"),
+    [
+        (SPIDER + "\ndef", "SyntaxError"),
+        (SPIDER + "\nimport os; os.environ['SHOP_API_KEY']", "KeyError"),
+        (SPIDER.replace('name = "site"', 'name = "other"'), "no spider named site"),
+        (
+            SPIDER.replace('yield {"number"', 'raise SystemExit(0); yield {"number"'),
+            "SystemExit(0)",
+        ),
+    ],
+)
+def test_a_project_that_cannot_run(
+    catalog: Path, scrapy: Scrapy, spider: str, message: str
+) -> None:
+    options = ("site", "--dir", str(catalog))
+    process = scrapy("blackbox", "replay", *options, spider=spider)
+
+    assert message in process.stdout
+    assert process.returncode == 2
+    assert "Traceback" not in process.stderr

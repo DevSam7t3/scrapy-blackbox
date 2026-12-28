@@ -65,19 +65,24 @@ class _Tracker:
             self._undo()
             self._undo = None
 
+    def current_page(self) -> SelectorUse | None:
+        return self._find_page() if self._n_users else None
+
     def _replace_methods(self) -> None:
         original_css, original_xpath = Selector.css, Selector.xpath
 
-        def css(selector: Any, query: str) -> Any:
+        def css(self: Any, query: str) -> Any:
             token = _css_query.set(query)
             try:
-                return original_css(selector, query)
+                return original_css(self, query)
             finally:
                 _css_query.reset(token)
 
-        def xpath(selector: Any, query: str, *args: Any, **kwargs: Any) -> Any:
-            result = original_xpath(selector, query, *args, **kwargs)
-            page = self._find_page() if self._n_users else None
+        # The names are those of parsel, because the variables of an XPath are
+        # keyword arguments with any other name.
+        def xpath(self: Any, query: str, *args: Any, **kwargs: Any) -> Any:
+            result = original_xpath(self, query, *args, **kwargs)
+            page = tracker.current_page()
             if page is not None:
                 _note(page, _css_query.get() or query, bool(result))
             return result
@@ -86,8 +91,8 @@ class _Tracker:
             Selector.css = original_css  # type: ignore[method-assign]
             Selector.xpath = original_xpath  # type: ignore[method-assign]
 
-        Selector.css = css  # type: ignore[method-assign,assignment]
-        Selector.xpath = xpath  # type: ignore[method-assign,assignment]
+        Selector.css = css  # type: ignore[method-assign]
+        Selector.xpath = xpath  # type: ignore[method-assign]
         self._undo = undo
 
 
@@ -95,7 +100,11 @@ def _note(page: SelectorUse, query: str, has_matched: bool) -> None:
     frame: Any = sys._getframe(2)
     while frame is not None:
         file = frame.f_code.co_filename
-        if not is_library_file(file) and not file.startswith(OWN_FOLDER):
+        if file.startswith(OWN_FOLDER) and file != __file__:
+            # Outside of the callback. The selector belongs to Scrapy, for example
+            # to the rule of a CrawlSpider.
+            return
+        if not is_library_file(file) and file != __file__:
             break
         frame = frame.f_back
     if frame is None:

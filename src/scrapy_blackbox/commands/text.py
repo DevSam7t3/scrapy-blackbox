@@ -28,11 +28,9 @@ def one_line(text: str) -> str:
     return printable(" ".join(text.split()))
 
 
-def shorten(text: str) -> str:
+def shorten(text: str, length: int = MAX_VALUE_LENGTH) -> str:
     text = one_line(text)
-    if len(text) <= MAX_VALUE_LENGTH:
-        return text
-    return f"{text[:MAX_VALUE_LENGTH]}..."
+    return text if len(text) <= length else f"{text[:length]}..."
 
 
 def columns(rows: list[list[str]], indent: str = "") -> str:
