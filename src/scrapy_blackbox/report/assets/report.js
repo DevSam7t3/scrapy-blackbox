@@ -254,7 +254,7 @@ function leadText() {
     else if (count && failed > 1) parts.push("They all have the same problem.");
     if (open) parts.push(`${plural(open, "more page")} ${open === 1 ? "was" : "were"} not finished before the crawl ended.`);
   } else if (open) {
-    parts.push(`The crawl ended before.${all > open ? ` The other ${format(all - open)} worked.` : ""}`);
+    parts.push(`The crawl ended before ${open === 1 ? "it was" : "they were"} done.${all > open ? ` The other ${format(all - open)} worked.` : ""}`);
   } else if (!data.is_part) {
     parts.push("Every page that the spider asked for was downloaded and parsed.");
   }
