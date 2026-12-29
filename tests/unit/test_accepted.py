@@ -32,7 +32,7 @@ def test_going_back_only_undoes_the_same_kind(tmp_path: Path) -> None:
     assert read_accepted(tmp_path).run == "2028"
 
     write_accepted(tmp_path, "2025", "films")
-    assert read_accepted(tmp_path).run == "2025"
+    assert read_accepted(tmp_path).run == "2026"
 
 
 def test_the_file_of_an_older_version_is_for_all_crawls(tmp_path: Path) -> None:

@@ -49,14 +49,13 @@ def read_accepted(folder: Path) -> Accepted:
 def write_accepted(folder: Path, run: str, kind: str) -> None:
     """Remember a run, which can be older than the one that was accepted before."""
     try:
-        before = read_accepted(folder)
+        kinds = read_accepted(folder).kinds
     except (OSError, ValueError, RecursionError):
         # It was of no use, and the user decides again.
-        before = Accepted()
+        kinds = {}
+    kinds = {**kinds, kind: run}
     # Going back undoes a mistake, but not a decision about another kind of crawl.
-    is_undone = before.run_for(kind) == before.run
-    newest = run if is_undone else max(run, before.run)
-    data = {"run": newest, "kinds": {**before.kinds, kind: run}}
+    data = {"run": max(kinds.values()), "kinds": kinds}
     path = folder / ACCEPTED_FILE
     # Replaced at once, so that a spider that starts now never reads half a file.
     temporary = path.with_name(f"{ACCEPTED_FILE}.{os.getpid()}.tmp")
