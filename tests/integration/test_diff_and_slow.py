@@ -49,11 +49,19 @@ class ProductSpider(SiteSpider):
         }
 
 
-def record(crawl: Crawl, folder: Path, html: str, **settings: Any) -> None:
+def record(
+    crawl: Crawl,
+    folder: Path,
+    html: str,
+    headers: dict[str, str] | None = None,
+    **settings: Any,
+) -> None:
     def serve(request: Request) -> Response:
         number = request.url.rpartition("/")[2]
         body = html.format(name=f"Relay {number}", price=int(number) + 10)
-        return HtmlResponse(request.url, body=body, encoding="utf-8", request=request)
+        return HtmlResponse(
+            request.url, headers=headers, body=body, encoding="utf-8", request=request
+        )
 
     crawl(ProductSpider, recorder_settings(folder) | offline(serve) | settings)
     # The names of runs start with the time in seconds, and show which is newer.
@@ -74,7 +82,7 @@ def test_a_renamed_class_with_a_protected_run_as_the_good_example(
 ) -> None:
     record(crawl, tmp_path, GOOD)
     (good_run,) = list_runs(tmp_path / "site")
-    required = {"BLACKBOX_REQUIRED_FIELDS": {"*": ["price"]}}
+    required: dict[str, Any] = {"BLACKBOX_REQUIRED_FIELDS": {"*": ["price"]}}
     for _ in range(3):
         record(crawl, tmp_path, RENAMED, **required)
     runs = list_runs(tmp_path / "site")
@@ -119,6 +127,28 @@ def test_the_likely_cause(
         assert 'has an empty "price"' in capsys.readouterr().out
     else:
         assert result_of(capsys, tmp_path, "--field", "price")["cause"] == cause
+
+
+def test_a_check_for_robots(crawl: Crawl, tmp_path: Path, capsys: Any) -> None:
+    record(crawl, tmp_path, GOOD, {"Server": "nginx", "Date": "Monday"})
+    headers = {"Server": "awselb", "Date": "Friday", "X-Amzn-Waf-Action": "challenge"}
+    record(crawl, tmp_path, BLOCKED, headers)
+
+    data = result_of(capsys, tmp_path, "--field", "price")
+
+    assert data["cause"] == "robot_check"
+    assert data["suggestion"] is None
+    assert data["headers"] == {
+        "server": {"bad": "awselb", "good": "nginx"},
+        "x-amzn-waf-action": {"bad": "challenge", "good": ""},
+    }
+
+    assert execute(tmp_path, "diff", "site", "--field", "price") == 1
+    text = capsys.readouterr().out
+    assert 'Its header "x-amzn-waf-action: challenge" says so.' in text
+    rows = [line.split() for line in text.splitlines()]
+    assert ["server", "awselb", "nginx"] in rows
+    assert ["x-amzn-waf-action", "challenge", "-"] in rows
 
 
 def test_a_damaged_earlier_recording_does_not_stop_it(

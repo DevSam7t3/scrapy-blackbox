@@ -7,6 +7,7 @@ from enum import StrEnum
 from typing import Any
 
 from scrapy_blackbox.diff.examples import Example
+from scrapy_blackbox.diff.headers import HeaderChange, compare_headers
 from scrapy_blackbox.diff.outline import Line, compare_around
 from scrapy_blackbox.diff.scope import find_scope
 from scrapy_blackbox.diff.search import (
@@ -43,6 +44,8 @@ class Cause(StrEnum):
     # The old place is empty or gone, and no new one was found.
     GONE = "gone"
     OTHER_PAGE = "other_page"
+    # A header says that a check for robots answered instead of the site.
+    ROBOT_CHECK = "robot_check"
     # The value is not in the good page, so nothing can be said.
     NOT_FOUND = "not_found"
     # The page has several items, and it is not clear which part belongs to this one.
@@ -74,11 +77,17 @@ class Comparison:
     # The element around the value that both pages have, and what differs in it
     surroundings: list[str] = field(default_factory=list)
     lines: list[Line] = field(default_factory=list)
+    # The telling headers that differ
+    headers: list[HeaderChange] = field(default_factory=list)
 
 
 def compare(good: Example, bad: Example, *, is_same_item: bool) -> Comparison:
     good_tree, bad_tree = _tree(good), _tree(bad)
-    finding = _find_cause(good, good_tree, bad, bad_tree, is_same_item=is_same_item)
+    headers = compare_headers(good, bad)
+    if any(header.robot_check for header in headers):
+        finding = Finding(Cause.ROBOT_CHECK)
+    else:
+        finding = _find_cause(good, good_tree, bad, bad_tree, is_same_item=is_same_item)
     surroundings: list[str] = []
     lines: list[Line] = []
     bad_scope = None if bad_tree is None else find_scope(bad_tree, bad)
@@ -97,6 +106,7 @@ def compare(good: Example, bad: Example, *, is_same_item: bool) -> Comparison:
         title(bad_tree),
         surroundings,
         lines,
+        headers,
     )
 
 

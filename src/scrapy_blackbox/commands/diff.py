@@ -13,7 +13,6 @@ from scrapy_blackbox.diff import (
     Cause,
     Comparison,
     Example,
-    Finding,
     Suggestion,
     compare,
     find_bad,
@@ -196,7 +195,7 @@ def _paragraphs(comparison: Comparison, notes: list[str]) -> list[str]:
         f"Bad page:  {one_line(bad.page['url'])}\n"
         f"Good page: {one_line(good.page['url'])}",
         _facts(comparison),
-        f"Likely cause: {_cause_text(finding, bad)}",
+        f"Likely cause: {_cause_text(comparison)}",
     ]
     if notes:
         result.append("\n".join(f"Note: {one_line(note)}" for note in notes))
@@ -218,19 +217,25 @@ def _paragraphs(comparison: Comparison, notes: list[str]) -> list[str]:
 
 
 def _facts(comparison: Comparison) -> str:
-    def cells(example: Example, title: str) -> list[str]:
+    headers = comparison.headers
+
+    def cells(example: Example, title: str, header_values: list[str]) -> list[str]:
         body_size = example.page["body_size"] or 0
         return [
             example.run.id,
             str(example.page["status"]),
             size_text(body_size),
             shorten(title, 40) or "-",
+            *(shorten(value, 40) or "-" for value in header_values),
             _value_cell(example),
         ]
 
-    names = ["", "run", "status", "size", "title", comparison.bad.field]
-    bad = ["bad page", *cells(comparison.bad, comparison.bad_title)]
-    good = ["good page", *cells(comparison.good, comparison.good_title)]
+    names = ["", "run", "status", "size", "title", *(h.name for h in headers)]
+    names.append(comparison.bad.field)
+    bad = ["bad page"]
+    bad += cells(comparison.bad, comparison.bad_title, [h.bad for h in headers])
+    good = ["good page"]
+    good += cells(comparison.good, comparison.good_title, [h.good for h in headers])
     return columns([list(row) for row in zip(names, bad, good, strict=True)], "  ")
 
 
@@ -243,7 +248,8 @@ def _value_cell(example: Example) -> str:
     return text
 
 
-def _cause_text(finding: Finding, bad: Example) -> str:
+def _cause_text(comparison: Comparison) -> str:
+    finding, bad = comparison.finding, comparison.bad
     what = "the value" if finding.has_same_value else "a similar value"
     match finding.cause:
         case Cause.MOVED:
@@ -276,6 +282,13 @@ def _cause_text(finding: Finding, bad: Example) -> str:
             return (
                 "it is another kind of page, such as an error, a login or a check for "
                 "robots, or the site was rebuilt. Open it with show --open."
+            )
+        case Cause.ROBOT_CHECK:
+            header = next(h for h in comparison.headers if h.robot_check)
+            return (
+                "the site wanted to check for robots and sent another page. Its header "
+                f'"{header.name}: {header.robot_check}" says so. The selector may '
+                "still be right."
             )
         case Cause.NOT_FOUND:
             return (
@@ -338,6 +351,10 @@ def _to_json(comparison: Comparison) -> dict[str, Any]:
         "good": _example_json(
             comparison.good, comparison.good_title, comparison.finding.good_place
         ),
+        "headers": {
+            header.name: {"bad": header.bad, "good": header.good}
+            for header in comparison.headers
+        },
         "surroundings": comparison.surroundings,
         "structure": [
             {"sign": line.sign, "text": line.text, "is_value": line.is_value}
