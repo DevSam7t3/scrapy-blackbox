@@ -64,7 +64,7 @@ def find_request(context: Context, arguments: list[str]) -> Iterator[Found]:
         rows, is_same_page = recording.find(spellings)
         if not rows:
             raise _never_seen(run, earlier_runs, spellings)
-        request, notes = _choose(recording, rows)
+        request, notes = _choose(recording, rows, is_same_page=is_same_page)
         if not is_same_page:
             notes.append(
                 "No request has exactly this URL. This one differs in its query."
@@ -143,7 +143,9 @@ def _redactor(context: Context, run: Run) -> Redactor:
     return Redactor(params=[*context.config.redact_params, *names])
 
 
-def _choose(recording: Recording, rows: list[Row]) -> tuple[Row, list[str]]:
+def _choose(
+    recording: Recording, rows: list[Row], *, is_same_page: bool
+) -> tuple[Row, list[str]]:
     """The one request that tells what happened, and a note about the others."""
     # For each URL the requests that it led to. Retries lead to the same one.
     by_url: dict[str, dict[str, Row]] = {}
@@ -157,7 +159,7 @@ def _choose(recording: Recording, rows: list[Row]) -> tuple[Row, list[str]]:
         # Many pages can link to the same one. All but the first link are dropped.
         chosen += downloaded or list(requests.values())[:1]
     if len(chosen) > 1:
-        raise _several_matches(chosen)
+        raise _several_matches(chosen, is_same_page=is_same_page)
     others = sum(map(len, by_url.values())) - 1
     if not others:
         return chosen[0], []
@@ -166,10 +168,16 @@ def _choose(recording: Recording, rows: list[Row]) -> tuple[Row, list[str]]:
     return chosen[0], [note]
 
 
-def _several_matches(requests: list[Row]) -> CommandError:
+def _several_matches(requests: list[Row], *, is_same_page: bool) -> CommandError:
     names = ("id", "state", "http_status", "url")
     matches = [{name: row[name] for name in names} for row in requests]
-    lines = [f"{len(requests)} requests match. Choose one with --request:"]
+    count = len(requests)
+    lines = [
+        f"{count} requests match. Choose one with --request:"
+        if is_same_page
+        else f"No request has exactly this URL. {count} differ only in their query. "
+        "Choose one with --request:"
+    ]
     lines += [
         one_line(f"{m['id']}  {m['state']}  {m['http_status'] or '-'}  {m['url']}")
         for m in matches[:MAX_MATCHES]

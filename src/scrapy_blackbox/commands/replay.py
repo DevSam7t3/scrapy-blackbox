@@ -114,7 +114,8 @@ def replay_command(context: Context, arguments: list[str]) -> int:
     if not n_replayable:
         raise CommandError(
             f"Run {run.id} has no page that can be replayed. A replay needs pages "
-            'that were recorded at the level "full" with their body.'
+            'that were recorded at the level "full" with their body, and that a '
+            "callback handled, not an errback."
         )
     report = _run(context, run, spider_name, options)
     if not report.pages:
@@ -291,6 +292,9 @@ def _group_text(
     lines += [
         f"  {shorten(page.page.url, MAX_URL_LENGTH)}" for page in pages[:MAX_URLS]
     ]
+    if (first := _difference(pages[0])) != difference:
+        # The group names no URL, but often it is what matters.
+        lines.append(f"    {one_line(first)}")
     if n_pages > MAX_URLS:
         lines.append(f"  ... and {n_pages - MAX_URLS} more")
     lines += [f"    {one_line(line)}" for line in _example(pages[0].comparison)]

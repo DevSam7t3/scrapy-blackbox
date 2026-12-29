@@ -683,9 +683,7 @@ class Recorder:
         """Register a request that a callback awaits, or a component needs."""
         previous = self._parent_of(request, None)
         waiting = self._waiting_callback()
-        is_awaited_again = waiting is not None and waiting.id == request.id
-        if previous is not None and not is_awaited_again:
-            # An attempt of an inline request that was retried or redirected.
+        if previous is not None and _is_next_attempt(request, previous):
             record = self._register(request, previous, Kind.OTHER)
             record.awaited_by = previous.awaited_by
             self._supersede(previous)
@@ -1223,6 +1221,24 @@ class Recorder:
             traceback=self._redactor.text(last_words(lines))[-MAX_ERROR_LENGTH:],
             t=self._now(),
         )
+
+
+def _is_next_attempt(request: Request, previous: RequestRecord) -> bool:
+    """Whether an unscheduled request takes over from an earlier one.
+
+    Scrapy sets the same parent for a retry and for a new request that somebody made
+    with ``response.follow`` or ``request.replace``, also while the other one runs.
+    """
+    if previous.is_scheduled or previous.page is not None:
+        # The scheduler would get the next attempt, or none is needed.
+        return False
+    is_counted = (
+        _count_in_meta(request, "retry_times") > previous.retry_times
+        or _count_in_meta(request, "redirect_times") > previous.redirect_times
+    )
+    # A downloader middleware can also answer with another request.
+    has_ended = previous.http_status is not None or previous.error_type is not None
+    return is_counted or has_ended
 
 
 def _count_in_meta(request: Request, name: str) -> int:

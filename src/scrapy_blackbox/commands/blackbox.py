@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import os
 import sys
-from argparse import ArgumentParser, Namespace
+from argparse import ArgumentParser, Namespace, RawDescriptionHelpFormatter
 from collections.abc import Callable
 from io import TextIOWrapper
 from pathlib import Path
 
-from scrapy.commands import ScrapyCommand
+from scrapy.commands import ScrapyCommand, ScrapyHelpFormatter
 from scrapy.exceptions import UsageError
 
 from scrapy_blackbox.commands.accept import accept
@@ -57,8 +57,11 @@ SUBCOMMANDS: dict[str, tuple[Subcommand, range]] = {
     "slow": (slow, range(1, 2)),
 }
 
-# These work on all recordings of a spider.
+# These work on the folder of a spider, and not on a single file.
 ONLY_WITH_FOLDER = ("clean", "accept")
+
+# These work on all runs of a spider.
+WITHOUT_RUN = ("clean", "runs")
 
 DESCRIPTION = """
 runs [spider]: list the recordings.
@@ -76,6 +79,10 @@ diff <spider> [url]: compare a page that lacks a field with one that has it, and
     what changed around the value. Name the field with --field.
 slow <spider>: show where the time of the crawl went, and what limits its speed.
 """
+
+
+class HelpFormatter(RawDescriptionHelpFormatter, ScrapyHelpFormatter):
+    """Keeps the lines of the description, with one command in each."""
 
 
 class BlackboxCommand(ScrapyCommand):
@@ -98,6 +105,7 @@ class BlackboxCommand(ScrapyCommand):
 
     def add_options(self, parser: ArgumentParser) -> None:
         super().add_options(parser)
+        parser.formatter_class = HelpFormatter
         group = parser.add_argument_group(title="Recordings")
         group.add_argument("--dir", help="folder with the recordings")
         group.add_argument(
@@ -116,7 +124,7 @@ class BlackboxCommand(ScrapyCommand):
         group.add_argument(
             "--run",
             metavar="ID",
-            help="why, show, replay, accept, diff, slow: the run, if not the newest",
+            help="the run, if not the newest. Not for runs and clean",
         )
         group.add_argument(
             "--request",
@@ -192,10 +200,19 @@ class BlackboxCommand(ScrapyCommand):
         )
 
     def run(self, args: list[str], opts: Namespace) -> None:
-        name, *arguments = args or [""]
-        subcommand, accepted = SUBCOMMANDS.get(name, (None, range(0)))
-        if subcommand is None or len(arguments) not in accepted:
+        if not args:
             raise UsageError
+        name, *arguments = args
+        if name not in SUBCOMMANDS:
+            known = ", ".join(SUBCOMMANDS)
+            raise UsageError(
+                f"There is no command {name}, only {known}", print_help=False
+            )
+        subcommand, accepted = SUBCOMMANDS[name]
+        if len(arguments) not in accepted:
+            raise UsageError(
+                _wrong_number_text(name, arguments, accepted), print_help=False
+            )
         assert self.settings is not None
         try:
             config = Config.from_settings(self.settings)
@@ -203,6 +220,8 @@ class BlackboxCommand(ScrapyCommand):
             raise UsageError(str(error), print_help=False) from error
         if opts.file and name in ONLY_WITH_FOLDER:
             raise UsageError(f"{name} does not work with --file", print_help=False)
+        if opts.run and name in WITHOUT_RUN:
+            raise UsageError(f"{name} does not work with --run", print_help=False)
         folder = Path(opts.dir) if opts.dir else recordings_folder(config)
         # Removed, so that programs which the spider starts do not see it.
         result_file = os.environ.pop(RESULT_FILE, None)
@@ -225,6 +244,13 @@ class BlackboxCommand(ScrapyCommand):
             # The reader, such as "head", has seen enough. Without this, Python
             # would complain when it closes the output.
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+def _wrong_number_text(name: str, arguments: list[str], accepted: range) -> str:
+    if len(arguments) < accepted.start:
+        return f"Name the spider: scrapy blackbox {name} <spider>"
+    unknown = " ".join(arguments[accepted.stop - 1 :])
+    return f"{name} does not know what to do with: {unknown}"
 
 
 def _call(subcommand: Subcommand, context: Context, arguments: list[str]) -> int:

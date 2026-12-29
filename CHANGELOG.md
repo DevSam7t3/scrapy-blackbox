@@ -5,6 +5,20 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Documentation pages in `docs/`, with an example for every setting, metadata key and
+  command.
+
+### Fixed
+
+- Pages can be replayed if their callback awaits requests that come from `response.follow()` or
+  `request.replace()`. These were mistaken for retries.
+- A downloader middleware that downloads something first, such as a token, no longer hides the
+  page itself.
+- `clean` and `runs` refuse `--run`. `clean --run ... --yes` ignored it, and deleted other runs.
+- Clearer help and messages, for example for a misspelt command or spider.
+
 ## [0.4.0a1] - 2026-12-29
 
 ### Added
