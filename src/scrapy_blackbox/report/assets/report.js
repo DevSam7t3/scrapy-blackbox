@@ -213,7 +213,7 @@ function overview() {
     h("p.eyebrow", null, runLine()),
     h("h1", null, verdict()),
     h("p.lead", null, leadText()),
-    data.warnings.map((warning) => notice("bad", h("strong", null, "A field got lost"), recorded(warning))),
+    data.warnings.map(({ title, text }) => notice("bad", h("strong", null, title), recorded(text))),
     data.gaps.length > 0 && notice("open", h("strong", null, "This recording is not complete"), ...data.gaps),
     data.problems.length > 0 && problemSection(),
     data.replay && replayTeaser(),

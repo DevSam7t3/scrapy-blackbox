@@ -7,10 +7,8 @@ watched after two good runs. One of them can be a crawl of some special pages.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from scrapy_blackbox.inputs import callback_text
 from scrapy_blackbox.store.protection import (
@@ -27,9 +25,6 @@ MIN_ITEMS_TO_WARN = 30
 # An item class or callback that was not seen in so many runs is forgotten, and no
 # more runs than this are kept to show what is normal.
 MAX_RUNS_TO_REMEMBER = 10
-
-# Lies next to the recordings, so that nothing in them has to change.
-ACCEPTED_FILE = "accepted-run.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,27 +162,3 @@ def learn(oldest_first: Iterable[Example]) -> Baseline:
         },
         frozenset(in_order[-MAX_RUNS_TO_REMEMBER:]),
     )
-
-
-def read_accepted_run(folder: Path) -> str:
-    """The id of the run that the user called normal, or an empty text.
-
-    Raises ``ValueError`` or ``OSError`` if the file is damaged.
-    """
-    try:
-        text = (folder / ACCEPTED_FILE).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return ""
-    data = json.loads(text)
-    if not isinstance(data, dict) or not isinstance(data.get("run"), str):
-        raise ValueError(f"{folder / ACCEPTED_FILE} has the wrong form")
-    run: str = data["run"]
-    return run
-
-
-def write_accepted_run(folder: Path, run: str) -> None:
-    path = folder / ACCEPTED_FILE
-    # Replaced at once, so that a spider that starts now never reads half a file.
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"run": run}) + "\n", encoding="utf-8")
-    temporary.replace(path)

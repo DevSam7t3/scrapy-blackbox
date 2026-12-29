@@ -125,8 +125,8 @@ Suggestion: response.css(".cost::text").get()
 
 </details>
 
-It also **warns you by itself**: if a field was filled in nearly all items of earlier runs and
-is suddenly empty, the crawl ends with a
+It also **warns you by itself**: if a field that earlier runs nearly always had is suddenly
+empty, or if there are far fewer items than before, the crawl ends with a
 [warning](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/field-warnings.md).
 
 ---
@@ -154,7 +154,7 @@ is suddenly empty, the crawl ends with a
 |---|---|
 | Start | [Getting started](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/getting-started.md) · [Commands](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/commands.md) |
 | Repair | [Replay](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/replay.md) · [Empty fields and slow crawls](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/diff-and-slow.md) · [HTML report](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/report.md) |
-| Automate | [Field warnings](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/field-warnings.md) · [Recordings from a server](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/servers.md) |
+| Automate | [Warnings](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/field-warnings.md) · [Recordings from a server](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/servers.md) |
 | Configure | [Settings](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/settings.md) · [Rules and metadata](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/rules-and-metadata.md) |
 | Good to know | [Privacy](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/privacy.md) · [Limits](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/limits.md) |
 

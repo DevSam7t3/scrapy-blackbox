@@ -71,7 +71,7 @@ show <spider> <url>: print a saved page, or open it with --open.
 replay <spider>: run the current code on the saved pages, without the network, and
     show what is different.
 accept <spider>: the site really changed, so make the newest run the new normal for
-    warnings about empty fields.
+    warnings about empty fields and missing items.
 export <spider>: write the recording to one file, for another computer. With options
     such as --failed, only these pages and what belongs to them.
 report <spider>: write a page that shows the crawl in a browser. See --open.

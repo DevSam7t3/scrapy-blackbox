@@ -1,15 +1,10 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from scrapy_blackbox.store.baseline import (
-    ACCEPTED_FILE,
     Example,
     learn,
-    read_accepted_run,
-    write_accepted_run,
 )
 from scrapy_blackbox.store.protection import FillCounts, ItemKind
 
@@ -91,21 +86,3 @@ def test_not_every_run_is_kept_for_a_field_or_class_of_its_own() -> None:
 
     assert len(learn(examples).runs) == 10
     assert learn(rare_fields).runs == {199}
-
-
-def test_the_accepted_run_is_remembered(tmp_path: Path) -> None:
-    assert read_accepted_run(tmp_path) == ""
-
-    write_accepted_run(tmp_path, "2026")
-    write_accepted_run(tmp_path, "2027")
-
-    assert read_accepted_run(tmp_path) == "2027"
-    assert [path.name for path in tmp_path.iterdir()] == [ACCEPTED_FILE]
-
-
-@pytest.mark.parametrize("text", ["", "[]", '{"run": 5}'])
-def test_a_damaged_file_is_an_error(tmp_path: Path, text: str) -> None:
-    (tmp_path / ACCEPTED_FILE).write_text(text)
-
-    with pytest.raises(ValueError):  # noqa: PT011
-        read_accepted_run(tmp_path)

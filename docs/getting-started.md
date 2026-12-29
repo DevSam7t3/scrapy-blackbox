@@ -92,8 +92,8 @@ for items that are a `dict`:
 BLACKBOX_REQUIRED_FIELDS = {"ProductItem": ["name", "price"], "dict": ["url"]}
 ```
 
-The recorder also learns by itself which fields are normally filled. See
-[Field warnings](field-warnings.md).
+The recorder also learns by itself which fields are normally filled, and how many items there
+are. See [Warnings](field-warnings.md).
 
 ## What is recorded
 

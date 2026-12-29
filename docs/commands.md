@@ -110,8 +110,8 @@ Without `-o` the file is `<run>.html` next to the recording. `--url`, `--callbac
 
 ## accept
 
-If a site changed and a field is rightly empty now, this makes the newest run the new normal
-for [field warnings](field-warnings.md):
+If a site changed, and a field is rightly empty or there are rightly fewer items now, this
+makes the newest run the new normal for [warnings](field-warnings.md):
 
 ```sh
 scrapy blackbox accept shop
@@ -140,7 +140,8 @@ shop    20261227-091502-3f2a1c  finished  0:04:10  312    42        311    18 MB
 shop    20261220-090114-a81f07  finished  0:04:02  312    0         312    17 MB   protected
 ```
 
-`protected` runs have the last good pages of a callback. See [Limits](limits.md#disk-space).
+`protected` runs have the last good pages of a callback, or show what is normal. See
+[Limits](limits.md#disk-space).
 
 ## clean
 

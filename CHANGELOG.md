@@ -5,6 +5,16 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A crawl ends with a warning if it yields no items of a class, or far fewer than earlier
+  crawls with the same arguments. `BLACKBOX_WATCH_ITEMS = False` turns it off, and
+  `scrapy blackbox accept` makes the new number normal. `runs` and the HTML report show it.
+
+### Fixed
+
+- A damaged recording of an earlier run no longer keeps a new one from being recorded.
+
 ## [0.5.1] - 2026-12-29
 
 ### Added
