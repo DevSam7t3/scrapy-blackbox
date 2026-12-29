@@ -45,6 +45,13 @@ _CROSSED_OUT_WORDS |= {"original", "previous"}
 _CROSSED_OUT_PAIRS = {("compare", "at"), ("list", "price"), ("line", "through")}
 _PRICE_WORDS = {"price", "amount", "cost", "value"}
 _WORDS_AROUND_PRICE = _PRICE_WORDS | {"at", "out", "through", "product", "item"}
+# What a name can say about the element of a price: "old-price-label"
+_WORDS_FOR_ELEMENTS = {"label", "text", "tag", "wrapper", "box", "container", "display"}
+# Names without a sign between their words: "oldprice", "pricewas"
+_JOINED_OLD_PRICE = re.compile(
+    r"(old|was|original|previous|before)(price|amount|cost)"
+    r"|(price|amount|cost)(old|was|original|previous|before)"
+)
 # With one of these a text is a price, whatever is around the number.
 _CURRENCY = re.compile(r"[£$€¥₹]|\b(EUR|USD|GBP)\b")
 
@@ -205,17 +212,25 @@ def is_crossed_out(place: Place, field: str) -> bool:
 
 
 def _is_name_of_old_price(name: str, *, needs_price: bool = False) -> bool:
-    words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)
-    words = [word.casefold() for word in words]
+    found = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)
+    words = [part for word in found for part in _split_joined(word.casefold())]
     if not _CROSSED_OUT_PAIRS.isdisjoint(pairwise(words)):
         return True
-    others = set(words) - _CROSSED_OUT_WORDS
+    different = set(words)
+    if not different.isdisjoint(_PRICE_WORDS):
+        different -= _WORDS_FOR_ELEMENTS
+    others = different - _CROSSED_OUT_WORDS
     return (
-        len(others) < len(set(words))
+        len(others) < len(different)
         # "old-town" is no price.
         and others <= _WORDS_AROUND_PRICE
         and (not needs_price or not others.isdisjoint(_PRICE_WORDS))
     )
+
+
+def _split_joined(word: str) -> list[str]:
+    match = _JOINED_OLD_PRICE.fullmatch(word)
+    return [word] if match is None else [part for part in match.groups() if part]
 
 
 def words_of(field: str) -> list[str]:

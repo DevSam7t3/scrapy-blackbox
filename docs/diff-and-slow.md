@@ -44,6 +44,9 @@ Suggestion: response.css(".cost::text").get()
   callback. On a list, only the part of the page around the item is compared. The last good
   pages are [never deleted](limits.md#disk-space), so there is one even if the site has been
   broken for weeks.
+- The table also shows the headers `content-type`, `server`, `cf-mitigated` and
+  `x-amzn-waf-action`, if they differ. Another `server` can mean that a protection
+  answered instead of the site.
 - It works with HTML, XML and JSON. Only tags, ids, classes and a few attributes such as
   `itemprop` are compared, and not the text.
 - **The cause is likely, not certain.** If the pages do not show it, for example because the
@@ -84,6 +87,7 @@ Put it in your spider, and check it with [`replay`](replay.md) on all saved page
 | the page needs JavaScript now | The value is only inside of a script |
 | the site has no such value here | The old place has another text, such as "Sold out" |
 | the data is not on the page | The old place is empty or gone, and there is no new one |
+| a check for robots | The header `cf-mitigated` or `x-amzn-waf-action` says that Cloudflare or AWS sent another page |
 | another kind of page | An error, a login, a check for robots, or a rebuilt site |
 | unknown | The pages do not show it |
 

@@ -5,6 +5,18 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `scrapy blackbox diff` shows telling headers that differ between the two pages, such as
+  `server`. If a header of Cloudflare or AWS says that the page is a check for robots, `diff`
+  names that as the cause, and suggests no selector.
+
+### Fixed
+
+- More names of old prices are recognised, such as `oldprice` and `old-price-label`, so that
+  `diff` does not take the price before a sale for the new one.
+- `diff` can suggest a selector that goes by a label with special spaces, such as `&nbsp;`.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added

@@ -770,6 +770,22 @@ def test_good_pages_prove_a_selector_with_a_name() -> None:
     assert (result.n_same, result.n_good_found) == (0, 4)
 
 
+@pytest.mark.parametrize("label", ["Unit&nbsp;cost:", "&nbsp;Unit &#8239;cost:&#8201;"])
+def test_a_label_with_special_spaces(label: str) -> None:
+    row = f"<table><tr><td>Tax:<td>£1.00<tr><td>{label}<td>£{{0}}.00</table>"
+    others = [(row.format(n), f"£{n}.00") for n in (3, 4, 5)]
+
+    result = suggestion_for(row.format(2), "£2.00", others)
+
+    assert 'cost:"]' in result.query.text
+    assert (result.n_same, result.n_tried) == (4, 4)
+    # People must see the special spaces in the code that they copy.
+    assert result.code.isprintable()
+    code = result.code.removeprefix("response.").removesuffix(".get()")
+    selector = Selector(text=row.format(7))
+    assert eval(f"selector.{code}", {"selector": selector}).get() == "£7.00"
+
+
 def test_a_sale_does_not_rule_out_the_right_selector() -> None:
     page = "<b class=cost>£{0}.00</b>"
     on_sale = "<s class=was>£9.00</s><b class=cost>£7.00</b>"
@@ -855,6 +871,11 @@ def test_a_crossed_out_price_is_no_proof() -> None:
         ("product-old-price", "price", True),
         ("product__price--old", "price", True),
         ("PRICE-WAS", "price", True),
+        ("old-price-label", "price", True),
+        ("was-price__text", "price", True),
+        ("oldprice", "price", True),
+        ("product-oldprice", "price", True),
+        ("priceold", "price", True),
         # These mean something else.
         ("list", "price", False),
         ("price-list", "price", False),
@@ -863,8 +884,13 @@ def test_a_crossed_out_price_is_no_proof() -> None:
         ("threshold", "price", False),
         ("original-content", "price", False),
         ("regular-price", "price", False),
+        ("price-label", "price", False),
+        ("original-text", "price", False),
+        ("goldprice", "price", False),
+        ("oldpricelist", "price", False),
         # Here the old price is what the spider wants.
         ("old-price", "old_price", False),
+        ("oldprice", "old_price", False),
         ("original-title", "original_title", False),
     ],
 )
@@ -879,3 +905,54 @@ def test_names_further_outside(name: str, is_old: bool) -> None:
     tree = html(f"<div class={name}><div class=box><i><b>£9.00</b></i></div></div>")
 
     assert is_crossed_out(find_value(tree, "£9.00", "price", "")[0], "price") == is_old
+
+
+def with_headers(shown: Example, **headers: str) -> Example:
+    saved = {name.replace("_", "-"): [value] for name, value in headers.items()}
+    return replace(shown, page=shown.page | {"headers_json": json.dumps(saved)})
+
+
+@pytest.mark.parametrize(
+    ("headers", "is_check"),
+    [
+        ({"Cf_Mitigated": "challenge"}, True),
+        ({"X_Amzn_Waf_Action": "captcha"}, True),
+        ({"x_amzn_waf_action": "Challenge"}, True),
+        # Without a value that is known, the header proves nothing.
+        ({"Cf_Mitigated": "something"}, False),
+        ({"Server": "cloudflare"}, False),
+    ],
+)
+def test_a_header_can_tell_about_a_check_for_robots(
+    headers: dict[str, str], is_check: bool
+) -> None:
+    body = "<div class=a><h1>Relay</h1><p class={}>£9.50</p></div>"
+    good = with_headers(example(body.format("price"), "price", {"price": "£9.50"}))
+    bad = with_headers(
+        example(body.format("cost"), "price", {"price": None}), **headers
+    )
+
+    comparison = compare(good, bad, is_same_item=True)
+
+    assert (comparison.finding.cause is Cause.ROBOT_CHECK) == is_check
+    assert [change.bad for change in comparison.headers] == list(headers.values())
+
+
+def test_a_header_that_both_pages_have_is_no_cause() -> None:
+    page = "<p class={}>£9.50</p>"
+    good, bad = (
+        with_headers(example(page.format(name), "price", {}), cf_mitigated="challenge")
+        for name in ("price", "cost")
+    )
+    good = replace(good, value="£9.50")
+
+    comparison = compare(good, bad, is_same_item=True)
+
+    assert comparison.finding.cause is Cause.MOVED
+    assert comparison.headers == []
+
+
+def test_headers_that_were_not_saved_are_not_compared() -> None:
+    good = with_headers(example("<p>1</p>", "x", {}), server="nginx")
+
+    assert compare(good, example("<p>1</p>", "x", {}), is_same_item=True).headers == []

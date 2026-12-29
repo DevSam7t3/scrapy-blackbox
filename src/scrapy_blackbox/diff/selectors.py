@@ -37,6 +37,10 @@ _LAYOUT = re.compile(
     r"|active|left|right|center|small|large|bold|clearfix)(-(xs|sm|md|lg|xl|\d+))*"
 )
 
+# Spaces that XPath does not know as such, although people see no difference, like the
+# one of "&nbsp;". The code of a query shows them as "\\xa0".
+_SPECIAL_SPACE = re.compile(r"[^\S \t\r\n]")
+
 # Made by a tool: "css-1x9k", "Price_price__x7Kd2", "gsTqRw", "e1pl6npa6"
 _GENERATED = (
     re.compile(r"(css|sc|jss|emotion|svelte)-.*"),
@@ -91,7 +95,8 @@ def candidates(
         found = iter(()) if is_in_item else _json_queries(place)
     for query in found:
         # What cannot be printed cannot be copied.
-        if query.text.isprintable() and one_space(query.text) == query.text:
+        text = _SPECIAL_SPACE.sub("_", query.text)
+        if text.isprintable() and one_space(text) == text:
             yield query
 
 
@@ -214,12 +219,21 @@ def _by_label(
         and all(map(_NAME.fullmatch, tags))
     ):
         start = ".//" if is_in_item else "//"
-        path = (
-            f'{start}{tags[0]}[normalize-space()="{label}"]'
-            f"/following-sibling::{tags[1]}[1]"
-        )
+        text = _xpath_text(before)
+        path = f'{start}{tags[0]}[{text}="{label}"]/following-sibling::{tags[1]}[1]'
         yield Query("xpath", f"{path}/text()")
         yield Query("xpath", path, is_joined=True)
+
+
+def _xpath_text(node: Node) -> str:
+    """How XPath gets the text of an element with single spaces."""
+    spaces = set(_SPECIAL_SPACE.findall("".join(node.element.itertext())))
+    if not spaces:
+        return "normalize-space()"
+    text = "."
+    for space in sorted(spaces):
+        text = f'translate({text}, "{space}", " ")'
+    return f"normalize-space({text})"
 
 
 def _json_queries(place: Place) -> Iterator[Query]:
