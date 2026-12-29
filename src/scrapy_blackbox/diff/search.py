@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 from urllib.parse import urljoin
 
@@ -39,8 +40,11 @@ MAX_LETTERS_OF_UNIT = 6
 # A price that is no longer valid: "old-price", "priceWas", "compare-at-price", "was"
 _CROSSED_OUT_TAGS = ("s", "del", "strike")
 _CROSSED_OUT_WORDS = {"was", "old", "rrp", "msrp", "strike", "crossed", "before"}
-_CROSSED_OUT_WORDS |= {"original", "previous", "compare", "list"}
-_WORDS_AROUND_PRICE = {"price", "amount", "cost", "value", "at", "out", "through"}
+_CROSSED_OUT_WORDS |= {"original", "previous"}
+# These only mean it together, since a "price-list" is something else.
+_CROSSED_OUT_PAIRS = {("compare", "at"), ("list", "price"), ("line", "through")}
+_PRICE_WORDS = {"price", "amount", "cost", "value"}
+_WORDS_AROUND_PRICE = _PRICE_WORDS | {"at", "out", "through", "product", "item"}
 # With one of these a text is a price, whatever is around the number.
 _CURRENCY = re.compile(r"[£$€¥₹]|\b(EUR|USD|GBP)\b")
 
@@ -189,20 +193,28 @@ def is_crossed_out(place: Place, field: str) -> bool:
         return False
     nodes = place.node.path(place.scope)
     has_tag = any(re.split(r"[.#\[]", n.label)[0] in _CROSSED_OUT_TAGS for n in nodes)
-    # Further outside such a name is about something else.
-    names = [name for n in nodes[-2:] for name in re.findall(r"[.#]([\w-]+)", n.label)]
-    return has_tag or any(map(_is_name_of_old_price, names))
-
-
-def _is_name_of_old_price(name: str) -> bool:
-    words = re.findall(r"[a-z]+|[A-Z][a-z]*", name)
-    found = {word.casefold() for word in words}
-    # "list" alone is a list, and "old-town" is no price.
-    is_clear = found != {"list"} and found != {"compare"}
+    names = [re.findall(r"[.#]([\w-]+)", node.label) for node in nodes]
+    near = [name for each in names[-2:] for name in each]
+    far = [name for each in names[:-2] for name in each]
     return (
-        bool(found & _CROSSED_OUT_WORDS)
-        and found <= _CROSSED_OUT_WORDS | _WORDS_AROUND_PRICE
-        and is_clear
+        has_tag
+        or any(map(_is_name_of_old_price, near))
+        # Further outside, a name like "before" alone is about something else.
+        or any(_is_name_of_old_price(name, needs_price=True) for name in far)
+    )
+
+
+def _is_name_of_old_price(name: str, *, needs_price: bool = False) -> bool:
+    words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)
+    words = [word.casefold() for word in words]
+    if not _CROSSED_OUT_PAIRS.isdisjoint(pairwise(words)):
+        return True
+    others = set(words) - _CROSSED_OUT_WORDS
+    return (
+        len(others) < len(set(words))
+        # "old-town" is no price.
+        and others <= _WORDS_AROUND_PRICE
+        and (not needs_price or not others.isdisjoint(_PRICE_WORDS))
     )
 
 

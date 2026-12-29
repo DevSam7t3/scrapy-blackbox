@@ -851,8 +851,14 @@ def test_a_crossed_out_price_is_no_proof() -> None:
         ("list-price", "price", True),
         ("was", "price", True),
         ("strike-through", "price", True),
+        ("line-through", "price", True),
+        ("product-old-price", "price", True),
+        ("product__price--old", "price", True),
+        ("PRICE-WAS", "price", True),
         # These mean something else.
         ("list", "price", False),
+        ("price-list", "price", False),
+        ("product-price", "price", False),
         ("old-town", "city", False),
         ("threshold", "price", False),
         ("original-content", "price", False),
@@ -868,7 +874,8 @@ def test_names_of_old_prices(name: str, field: str, is_old: bool) -> None:
     assert is_crossed_out(place, field) == is_old
 
 
-def test_an_old_price_further_outside_is_no_reason() -> None:
-    tree = html("<div class=before><div class=box><b>£9.00</b></div></div>")
+@pytest.mark.parametrize(("name", "is_old"), [("before", False), ("old-price", True)])
+def test_names_further_outside(name: str, is_old: bool) -> None:
+    tree = html(f"<div class={name}><div class=box><i><b>£9.00</b></i></div></div>")
 
-    assert not is_crossed_out(find_value(tree, "£9.00", "price", "")[0], "price")
+    assert is_crossed_out(find_value(tree, "£9.00", "price", "")[0], "price") == is_old
