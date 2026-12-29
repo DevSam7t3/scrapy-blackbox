@@ -7,7 +7,7 @@
 | [Replay](replay.md) | Does my repaired code work on the saved pages? |
 | [Empty fields and slow crawls](diff-and-slow.md) | Why is a field empty? What limits the speed of a crawl? |
 | [HTML report](report.md) | How do I look at a crawl in the browser, or share it? |
-| [Field warnings](field-warnings.md) | How do I notice that a field got lost? |
+| [Warnings](field-warnings.md) | How do I notice that a field or items got lost? |
 | [Settings](settings.md) | What can I change for the whole project? |
 | [Rules and metadata](rules-and-metadata.md) | What can I change for some requests only? |
 | [Recordings from a server](servers.md) | How do I get a recording to my computer? |

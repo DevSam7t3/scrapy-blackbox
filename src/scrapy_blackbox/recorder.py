@@ -70,10 +70,14 @@ from scrapy_blackbox.responses import (
 from scrapy_blackbox.run_info import describe_run
 from scrapy_blackbox.selection import Selector, failure_reasons, initial_body_state
 from scrapy_blackbox.store.baseline import drop_name
+from scrapy_blackbox.store.item_counts import count_items
 from scrapy_blackbox.store.runs import (
     DROPPED_FIELD,
+    FEW_ITEMS,
+    Run,
     clean_folder,
     find_baseline,
+    find_item_history,
     folder_name,
     has_failures,
     list_finished_runs,
@@ -139,6 +143,7 @@ class Recorder:
         self._selector = Selector(self._config.first_n)
         self._field_stats = FieldStats()
         self._watcher = FieldWatcher()
+        self._earlier_runs: list[Run] = []
         self._save_field_stats_at = monotonic() + 1
 
         self.is_on = False
@@ -197,8 +202,9 @@ class Recorder:
         run_id = f"{now:%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
         try:
             folder = recordings_folder(self._config) / folder_name(spider.name)
+            self._earlier_runs = self._find_earlier_runs(folder)
             if self._config.watch_fields:
-                self._watcher = FieldWatcher(find_baseline(list_finished_runs(folder)))
+                self._watcher = FieldWatcher(find_baseline(self._earlier_runs))
             path = folder / f"{run_id}.db"
             self._writer = RunWriter(path, self._buffer_size)
             self._journal = Journal(self._writer, self._redactor, self._count)
@@ -330,8 +336,7 @@ class Recorder:
     def _save_end_of_run(self, reason: str) -> None:
         try:
             self._save_field_stats()
-            if self._config.watch_fields:
-                self._report_dropped_fields()
+            self._report_losses(reason)
             self._run |= {
                 "finished_at": datetime.now(UTC).isoformat(),
                 "finish_reason": reason,
@@ -343,7 +348,48 @@ class Recorder:
         except Exception:
             self.note_internal_error()
 
-    def _report_dropped_fields(self) -> None:
+    def _find_earlier_runs(self, folder: Path) -> list[Run]:
+        is_needed = self._config.watch_fields or self._config.watch_items
+        return list_finished_runs(folder) if is_needed else []
+
+    def _report_losses(self, reason: str) -> None:
+        """Warn about what earlier runs had, and this one has not."""
+        n_warnings = 0
+        if self._config.watch_fields:
+            n_warnings += self._report_dropped_fields()
+        if self._config.watch_items and self._has_all_items(reason):
+            n_warnings += self._report_few_items()
+        if n_warnings:
+            logger.warning(
+                "If this is right, tell the recorder: scrapy blackbox accept %s",
+                self._run["spider"],
+            )
+
+    def _has_all_items(self, reason: str) -> bool:
+        """Whether the number of items says something about the site.
+
+        A crawl with JOBDIR can be the rest of an earlier one.
+        """
+        is_job = bool(self._crawler.settings.get("JOBDIR"))
+        return self.is_on and reason == "finished" and not is_job
+
+    def _report_few_items(self) -> int:
+        """Warn about classes of items that are much rarer than normally."""
+        history = find_item_history(
+            self._earlier_runs,
+            self._run["spider_args"],
+            # The search for normal fields has already warned about a damaged file.
+            warns=not self._config.watch_fields,
+        )
+        drops = history.find_drops(count_items(self._field_stats.counts()))
+        for drop in drops:
+            self._crawler.stats.set_value(f"{FEW_ITEMS}{drop.item_class}", drop.items)
+            logger.warning("%s.", drop)
+        if drops:
+            self._count("item_warnings", len(drops))
+        return len(drops)
+
+    def _report_dropped_fields(self) -> int:
         """Warn about fields that are empty much more often than normally."""
         drops = self._watcher.find_drops(self._field_stats)
         for drop in drops:
@@ -354,15 +400,12 @@ class Recorder:
             logger.warning("%s.", drop)
         if drops:
             self._count("field_warnings", len(drops))
-            logger.warning(
-                "If this is right, tell the recorder: scrapy blackbox accept %s",
-                self._run["spider"],
-            )
         if self._watcher.is_learning(self._field_stats):
             logger.info(
                 "Learning which fields are normally filled, because no earlier run "
                 "has enough items to compare with."
             )
+        return len(drops)
 
     # The size limit
 

@@ -12,7 +12,8 @@ value that is not allowed stops the spider at the start.
 | `BLACKBOX_FIRST_N` | `20` | The first good pages of each callback, which are always kept |
 | `BLACKBOX_RULES` | `[]` | Other options for some requests. See [Rules](rules-and-metadata.md) |
 | `BLACKBOX_REQUIRED_FIELDS` | `{}` | Fields that must not be empty, for each item class. The class of a dict is `"dict"`, and `"*"` fits all |
-| `BLACKBOX_WATCH_FIELDS` | `True` | Warns if a field is suddenly empty. See [Field warnings](field-warnings.md) |
+| `BLACKBOX_WATCH_FIELDS` | `True` | Warns if a field is suddenly empty. See [Warnings](field-warnings.md) |
+| `BLACKBOX_WATCH_ITEMS` | `True` | Warns if a crawl yields far fewer items than earlier ones. See [Warnings](field-warnings.md#missing-items) |
 | `BLACKBOX_IGNORE_FIELDS` | `[]` | Fields that a replay does not compare, such as a date |
 | `BLACKBOX_EMPTY_IS_FAILURE` | `True` | A callback that yields nothing counts as a failure |
 | `BLACKBOX_DIR` | `"blackbox"` | The folder for recordings, inside `.scrapy` unless it is absolute |
@@ -85,6 +86,7 @@ BLACKBOX_CONTENT_TYPES = ["text/html", "application/json"]  # only these pages
 BLACKBOX_IGNORE_FIELDS = ["scraped_at"]  # different each time, so do not compare it
 BLACKBOX_EMPTY_IS_FAILURE = False  # callbacks often yield nothing, and that is right
 BLACKBOX_WATCH_FIELDS = False  # no warnings about empty fields
+BLACKBOX_WATCH_ITEMS = False  # the spider only yields new items, so few are normal
 ```
 
 Only for one spider:

@@ -24,6 +24,7 @@ from scrapy_blackbox.report.problems import (
     tone_of,
 )
 from scrapy_blackbox.store.baseline import describe_drop
+from scrapy_blackbox.store.item_counts import describe_few_items
 from scrapy_blackbox.store.queries import Recording, Row
 from scrapy_blackbox.store.reader import ALL_PAGES, PageChoice, open_recording
 from scrapy_blackbox.store.runs import Run
@@ -131,7 +132,7 @@ class _Collector:
             "run": self._describe_run(),
             "counts": self._counts(),
             "problems": [],
-            "warnings": [describe_drop(*each) for each in self._run.drops()],
+            "warnings": self._warnings(),
             "gaps": gaps(self._run),
             "stages": self._stages(),
             "callbacks": self._callbacks(),
@@ -381,6 +382,15 @@ class _Collector:
         return str(self._run.row.get("spider"))
 
     # The whole run
+
+    def _warnings(self) -> list[dict[str, str]]:
+        """What the crawl warned about when it ended."""
+        few = [describe_few_items(*each) for each in self._run.few_items()]
+        lost = [describe_drop(*each) for each in self._run.drops()]
+        return [
+            *({"title": "Items are missing", "text": text} for text in few),
+            *({"title": "A field got lost", "text": text} for text in lost),
+        ]
 
     def _describe_run(self) -> dict[str, Any]:
         row = self._run.row

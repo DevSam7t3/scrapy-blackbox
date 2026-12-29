@@ -1,4 +1,9 @@
-# Field warnings
+# Warnings
+
+At the end of a crawl, the recorder compares it with earlier ones, and warns if fields are
+suddenly empty or items are missing.
+
+## Empty fields
 
 The recorder learns from earlier runs which fields are nearly always filled. If one is
 suddenly empty in many items, the crawl ends with a warning:
@@ -20,8 +25,42 @@ If this is right, tell the recorder: scrapy blackbox accept shop
 - Crawls that were stopped do not show what is normal, unless all of them were.
 - If you often crawl only some special pages, such as one category, use another spider
   name or `BLACKBOX_WATCH_FIELDS = False` for that.
-- If the site really changed, `scrapy blackbox accept <spider>` makes the newest run the
-  new normal, or the one that you name with `--run`.
 - For monitors such as Spidermon, Scrapy's statistics have the number of warnings in
   `blackbox/field_warnings`, and the share in percent in
   `blackbox/dropped_field/<callback>/<item class>/<field>`.
+
+## Missing items
+
+If the selector of a list breaks, the spider finds no items at all, and still ends normally.
+Then the crawl ends with this warning:
+
+```text
+The crawl yielded no ProductItem items, and earlier ones at least 812.
+If this is right, tell the recorder: scrapy blackbox accept shop
+```
+
+- **No items** of a class: the warning comes after a single earlier crawl, if it had at least
+  10 of them.
+- **Few items:** the warning comes if there are fewer than half as many as in the smallest of
+  the last 10 crawls. It needs at least 3 of them with at least 30 items each, so keep
+  `BLACKBOX_KEEP_RUNS` at 3 or more.
+- Only crawls with the same arguments (`-a`) are compared, so a crawl of one category does
+  not count as a small crawl of the whole shop. If a script starts the crawl, its arguments
+  are not known.
+- A crawl that was stopped, or that uses `JOBDIR`, is not checked. It can be a part of the
+  whole.
+- A crawl with this warning does not count as normal, so the next one warns again.
+- Items that `start()` yields, and not a callback, are not counted.
+- If your spider only yields new items, a small number is normal. Turn this off with
+  `BLACKBOX_WATCH_ITEMS = False`.
+- Scrapy's statistics have the number of warnings in `blackbox/item_warnings`, and the number
+  of items in `blackbox/few_items/<item class>`.
+
+A page whose callback yields nothing counts as a failure and is saved. So you can find the
+broken selector with `scrapy blackbox runs`, and repair it with
+`scrapy blackbox replay <spider> --failed`.
+
+## If the change is right
+
+If the site really changed, `scrapy blackbox accept <spider>` makes the newest run the new
+normal for both warnings, or the one that you name with `--run`.

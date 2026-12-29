@@ -53,6 +53,7 @@ def describe(run: Run, is_protected: bool) -> dict[str, Any]:
         "protected": is_protected,
         "limit": run.limit_step.name.lower(),
         "dropped_fields": run.dropped_fields,
+        "few_items": [name for name, _ in run.few_items()],
         "path": str(run.path),
     }
 
@@ -64,6 +65,8 @@ def _to_cells(row: dict[str, Any]) -> list[str]:
     if row["dropped_fields"]:
         fields = sorted({name.rpartition("/")[2] for name in row["dropped_fields"]})
         notes.append(f"often empty: {', '.join(fields)}")
+    if row["few_items"]:
+        notes.append(f"few items: {', '.join(row['few_items'])}")
     counts = [row[name] for name in ("pages", "failures", "items")]
     return [
         row["spider"],

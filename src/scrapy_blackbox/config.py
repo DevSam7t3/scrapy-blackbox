@@ -61,6 +61,7 @@ class Config:
     rules: tuple[Rule, ...] = ()
     required_fields: dict[str, tuple[str, ...]] = field(default_factory=dict)
     watch_fields: bool = True
+    watch_items: bool = True
     ignore_fields: tuple[str, ...] = ()
     empty_is_failure: bool = True
     dir: str = "blackbox"
@@ -249,6 +250,7 @@ _PARSERS: dict[str, Parser] = {
     "rules": _rules,
     "required_fields": _names_by_class,
     "watch_fields": _boolean,
+    "watch_items": _boolean,
     "ignore_fields": _names,
     "empty_is_failure": _boolean,
     "dir": _folder,

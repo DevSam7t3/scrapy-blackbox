@@ -9,6 +9,7 @@ import platform
 import re
 import sqlite3
 import time
+from collections.abc import Hashable
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -20,6 +21,7 @@ from typing import Any
 from scrapy_blackbox.limits import LimitStep
 from scrapy_blackbox.store import baseline
 from scrapy_blackbox.store.baseline import Baseline, learn, read_accepted_run
+from scrapy_blackbox.store.item_counts import CountedRun, ItemHistory, count_items
 from scrapy_blackbox.store.protection import (
     Example,
     FillCounts,
@@ -33,6 +35,9 @@ logger = logging.getLogger(__name__)
 
 # Statistics with this start tell the fill rate of a lost field, in percent.
 DROPPED_FIELD = "blackbox/dropped_field/"
+
+# Those with this one tell the number of items of a class, if there were too few.
+FEW_ITEMS = "blackbox/few_items/"
 
 
 class RunInUseError(Exception):
@@ -111,15 +116,30 @@ class Run:
 
     def drops(self) -> list[tuple[str, int]]:
         """The fields that the run warned about, with their fill rate in percent."""
+        return self._stats_with(DROPPED_FIELD)
+
+    def few_items(self) -> list[tuple[str, int]]:
+        """The item classes that the run warned about, with the number of items."""
+        return self._stats_with(FEW_ITEMS)
+
+    def _stats_with(self, start: str) -> list[tuple[str, int]]:
         try:
             stats = json.loads(self.row["stats_json"] or "{}")
         except (KeyError, ValueError):
             return []
         return sorted(
-            (name[len(DROPPED_FIELD) :], percent)
-            for name, percent in stats.items()
-            if name.startswith(DROPPED_FIELD)
+            (name[len(start) :], value)
+            for name, value in stats.items()
+            if name.startswith(start)
         )
+
+    @property
+    def spider_args(self) -> Any:
+        """The arguments of the spider, or None if they are not known."""
+        try:
+            return json.loads(self.row["spider_args_json"] or "null")
+        except (KeyError, ValueError):
+            return None
 
     @property
     def dropped_fields(self) -> list[str]:
@@ -167,14 +187,14 @@ def count_rows(run: Run) -> dict[str, int]:
 
 
 def has_failures(run: Run) -> bool:
-    """Whether a page of a callback failed, or a field was lost."""
+    """Whether a page of a callback failed, or fields or items were lost."""
     with open_recording(run.path) as connection:
         (has_failed,) = connection.execute(HAS_FAILURES).fetchone()
-    return bool(has_failed or run.dropped_fields)
+    return bool(has_failed or run.dropped_fields or run.few_items())
 
 
 def protected_runs(runs: list[Run]) -> set[Path]:
-    """The runs that hold the last good pages of a callback.
+    """The runs that hold the last good pages of a callback, or show what is normal.
 
     ``runs`` must be the newest first, as from ``list_runs``.
     """
@@ -184,6 +204,7 @@ def protected_runs(runs: list[Run]) -> set[Path]:
         if run.can_be_deleted
     ]
     needed = last_good_examples(examples) | find_baseline(runs, warns=False).runs
+    needed |= _runs_with_normal_counts(runs)
     return {run.path for run in runs if run.path in needed}
 
 
@@ -192,9 +213,54 @@ def find_baseline(runs: list[Run], *, warns: bool = True) -> Baseline:
 
     ``runs`` must be the newest first, as from ``list_runs``.
     """
+    accepted, usable = _usable_runs(runs, warns)
+    return learn(
+        baseline.Example(
+            run.path,
+            run.fill_counts,
+            frozenset() if run.id == accepted else frozenset(run.dropped_fields),
+        )
+        for run in usable
+    )
+
+
+def find_item_history(
+    runs: list[Run], spider_args: Any, *, warns: bool = True
+) -> ItemHistory:
+    """How many items a spider normally yields with these arguments.
+
+    ``runs`` must be the newest first, as from ``list_runs``.
+    """
+    accepted, usable = _usable_runs(runs, warns)
+    return ItemHistory(
+        CountedRun(
+            run.path,
+            count_items(run.fill_counts),
+            frozenset() if run.id == accepted else frozenset(dict(run.few_items())),
+        )
+        for run in usable
+        # Such as one category. The other runs cannot be compared with it.
+        if run.spider_args == spider_args
+        # It stopped counting.
+        and run.limit_step is not LimitStep.EVERYTHING
+    )
+
+
+def _runs_with_normal_counts(runs: list[Run]) -> set[Hashable]:
+    """While items are missing, the runs that still had them must not be deleted."""
+    needed: set[Hashable] = set()
+    for run in runs:
+        for item_class, _ in run.few_items():
+            history = find_item_history(runs, run.spider_args, warns=False)
+            needed |= history.newest_runs(item_class)
+    return needed
+
+
+def _usable_runs(runs: list[Run], warns: bool) -> tuple[str, list[Run]]:
+    """The accepted run, and the runs that show what is normal, the oldest first."""
     finished = [run for run in reversed(runs) if run.status is Status.FINISHED]
     if not finished:
-        return Baseline()
+        return "", []
     accepted = _accepted_run(finished, warns)
     # The names start with the time.
     usable = [run for run in finished if run.id >= accepted]
@@ -203,15 +269,8 @@ def find_baseline(runs: list[Run], *, warns: bool = True) -> Baseline:
     reasons = {run.id: run.row.get("finish_reason") for run in usable}
     complete = {name for name, reason in reasons.items() if reason == "finished"}
     stopped = {name for name, reason in reasons.items() if reason != "shutdown"}
-    return learn(
-        baseline.Example(
-            run.path,
-            run.fill_counts,
-            frozenset() if run.id == accepted else frozenset(run.dropped_fields),
-        )
-        for run in usable
-        if run.id == accepted or run.id in (complete or stopped)
-    )
+    wanted = {accepted} | (complete or stopped)
+    return accepted, [run for run in usable if run.id in wanted]
 
 
 def _accepted_run(oldest_first: list[Run], warns: bool) -> str:

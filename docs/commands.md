@@ -110,8 +110,8 @@ Without `-o` the file is `<run>.html` next to the recording. `--url`, `--callbac
 
 ## accept
 
-If a site changed and a field is rightly empty now, this makes the newest run the new normal
-for [field warnings](field-warnings.md):
+If a site changed, and a field is rightly empty or there are rightly fewer items now, this
+makes the newest run the new normal for [warnings](field-warnings.md):
 
 ```sh
 scrapy blackbox accept shop
