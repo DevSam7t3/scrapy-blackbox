@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from scrapy_blackbox.diff.examples import Example
 from scrapy_blackbox.diff.tree import one_space
+from scrapy_blackbox.redact import REDACTED
 
 # Protections that say in a header when they answer instead of the site:
 # https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/
@@ -30,7 +31,9 @@ class HeaderChange:
 
     @property
     def is_check_for_robots(self) -> bool:
-        return self.bad.casefold() in CHECKS_FOR_ROBOTS.get(self.name, ())
+        # A header that is sent twice has two parts.
+        parts = {part.strip().casefold() for part in self.bad.split(",")}
+        return not parts.isdisjoint(CHECKS_FOR_ROBOTS.get(self.name, ()))
 
 
 def compare_headers(good: Example, bad: Example) -> list[HeaderChange]:
@@ -41,15 +44,33 @@ def compare_headers(good: Example, bad: Example) -> list[HeaderChange]:
         HeaderChange(name, good_headers.get(name, ""), bad_headers.get(name, ""))
         for name in COMPARED
     )
-    return [each for each in changes if each.good.casefold() != each.bad.casefold()]
+    return [
+        each
+        for each in changes
+        if _normal(each.good) != _normal(each.bad)
+        # The settings of the recorder changed, and not the site.
+        and REDACTED not in (each.good, each.bad)
+    ]
+
+
+def _normal(value: str) -> str:
+    """Without what makes no difference, as in "text/html;charset=UTF-8"."""
+    return value.casefold().replace(" ", "")
 
 
 def _headers(example: Example) -> dict[str, str] | None:
-    """The headers of a page, or None if they were not saved."""
-    text = example.page.get("headers_json")
-    if text is None:
+    """The headers of a page, or None if they were not saved.
+
+    They only add to the answer, so damaged ones are no reason to stop.
+    """
+    try:
+        saved = json.loads(example.page.get("headers_json") or "null")
+    except ValueError:
+        return None
+    if not isinstance(saved, dict):
         return None
     return {
         name.casefold(): one_space(", ".join(values))
-        for name, values in json.loads(text).items()
+        for name, values in saved.items()
+        if isinstance(values, list) and all(isinstance(v, str) for v in values)
     }

@@ -45,8 +45,9 @@ _CROSSED_OUT_WORDS |= {"original", "previous"}
 _CROSSED_OUT_PAIRS = {("compare", "at"), ("list", "price"), ("line", "through")}
 _PRICE_WORDS = {"price", "amount", "cost", "value"}
 _WORDS_AROUND_PRICE = _PRICE_WORDS | {"at", "out", "through", "product", "item"}
-# What a name can say about the element of a price: "old-price-label"
-_WORDS_FOR_ELEMENTS = {"label", "text", "tag", "wrapper", "box", "container", "display"}
+# What a name can say about the element of a price: "old-price-label". There is no
+# "wrapper", since it often holds the new price too.
+_WORDS_FOR_ELEMENTS = {"label", "text", "tag", "display"}
 # Names without a sign between their words: "oldprice", "pricewas"
 _JOINED_OLD_PRICE = re.compile(
     r"(old|was|original|previous|before)(price|amount|cost)"
@@ -196,7 +197,7 @@ def is_crossed_out(place: Place, field: str) -> bool:
 
     Not if the field itself is about that, such as ``old_price``.
     """
-    if _CROSSED_OUT_WORDS & set(words_of(field)):
+    if _CROSSED_OUT_WORDS & set(_words_of_name(field)):
         return False
     nodes = place.node.path(place.scope)
     has_tag = any(re.split(r"[.#\[]", n.label)[0] in _CROSSED_OUT_TAGS for n in nodes)
@@ -212,8 +213,7 @@ def is_crossed_out(place: Place, field: str) -> bool:
 
 
 def _is_name_of_old_price(name: str, *, needs_price: bool = False) -> bool:
-    found = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)
-    words = [part for word in found for part in _split_joined(word.casefold())]
+    words = _words_of_name(name)
     if not _CROSSED_OUT_PAIRS.isdisjoint(pairwise(words)):
         return True
     different = set(words)
@@ -228,9 +228,14 @@ def _is_name_of_old_price(name: str, *, needs_price: bool = False) -> bool:
     )
 
 
-def _split_joined(word: str) -> list[str]:
-    match = _JOINED_OLD_PRICE.fullmatch(word)
-    return [word] if match is None else [part for part in match.groups() if part]
+def _words_of_name(name: str) -> list[str]:
+    """The words in names such as "old-price", "oldPrice" and "oldprice"."""
+    words: list[str] = []
+    for found in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name):
+        word = found.casefold()
+        match = _JOINED_OLD_PRICE.fullmatch(word)
+        words += filter(None, match.groups()) if match else [word]
+    return words
 
 
 def words_of(field: str) -> list[str]:

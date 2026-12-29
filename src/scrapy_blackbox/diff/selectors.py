@@ -38,7 +38,7 @@ _LAYOUT = re.compile(
 )
 
 # Spaces that XPath does not know as such, although people see no difference, like the
-# one of "&nbsp;". The code of a query shows them as "\\xa0".
+# one of "&nbsp;". The code of a query shows them as "\xa0".
 _SPECIAL_SPACE = re.compile(r"[^\S \t\r\n]")
 
 # Made by a tool: "css-1x9k", "Price_price__x7Kd2", "gsTqRw", "e1pl6npa6"

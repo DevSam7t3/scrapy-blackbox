@@ -47,6 +47,9 @@ Suggestion: response.css(".cost::text").get()
 - The table also shows the headers `content-type`, `server`, `cf-mitigated` and
   `x-amzn-waf-action`, if they differ. Another `server` can mean that a protection
   answered instead of the site.
+- It only sees pages that reached a callback. Scrapy drops answers such as 403 and 405 before
+  that, unless the spider allows them with `handle_httpstatus_list`. For those, use
+  [`why`](commands.md#why).
 - It works with HTML, XML and JSON. Only tags, ids, classes and a few attributes such as
   `itemprop` are compared, and not the text.
 - **The cause is likely, not certain.** If the pages do not show it, for example because the
