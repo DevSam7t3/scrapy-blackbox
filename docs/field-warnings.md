@@ -35,24 +35,30 @@ If the selector of a list breaks, the spider finds no items at all, and still en
 Then the crawl ends with this warning:
 
 ```text
-The crawl yielded no ProductItem items, and earlier ones at least 812.
+The crawl yielded no ProductItem items, normally at least 812.
 If this is right, tell the recorder: scrapy blackbox accept shop
 ```
 
 - **No items** of a class: the warning comes after a single earlier crawl, if it had at least
   10 of them.
 - **Few items:** the warning comes if there are fewer than half as many as in the smallest of
-  the last 10 crawls. It needs at least 3 of them with at least 30 items each, so keep
-  `BLACKBOX_KEEP_RUNS` at 3 or more.
-- Only crawls with the same arguments (`-a`) are compared, so a crawl of one category does
-  not count as a small crawl of the whole shop. If a script starts the crawl, its arguments
-  are not known.
-- A crawl that was stopped, or that uses `JOBDIR`, is not checked. It can be a part of the
-  whole.
-- A crawl with this warning does not count as normal, so the next one warns again.
-- Items that `start()` yields, and not a callback, are not counted.
-- If your spider only yields new items, a small number is normal. Turn this off with
+  the last 10 crawls. It needs at least 3 of them with at least 30 items each.
+- A crawl that lost its items does not count as normal, so the next one warns again. The runs
+  that still had them are [not deleted](limits.md#disk-space) in the meantime.
+- **If your spider only yields new items,** a small number is normal. Turn this off with
   `BLACKBOX_WATCH_ITEMS = False`.
+- Only crawls with the same arguments (`-a`) are compared, so a crawl of one category does
+  not count as a small crawl of the whole shop. For an argument that is new each time, such
+  as a date, there is nothing to compare with. The `_job` of Scrapyd does not matter.
+- If you crawl with several arguments, such as 5 categories, set `BLACKBOX_KEEP_RUNS` to 3
+  runs for each of them, so 15. For one kind of crawl it must be at least 3.
+- If a script starts the crawl, its arguments are not known, and all such crawls are compared
+  with each other. Use another spider name for each kind of crawl, or turn this off.
+- Some crawls are not checked, and do not count as normal either: with `JOBDIR`, since they
+  can be a part of another one, and if some items were not counted. These are the ones that
+  `start()` yields, and those of requests with the level `none`.
+- A crawl that was stopped, for example by `CLOSESPIDER_TIMEOUT`, is not checked. It counts as
+  normal only if all good ones were stopped.
 - Scrapy's statistics have the number of warnings in `blackbox/item_warnings`, and the number
   of items in `blackbox/few_items/<item class>`.
 

@@ -70,7 +70,11 @@ from scrapy_blackbox.responses import (
 from scrapy_blackbox.run_info import describe_run
 from scrapy_blackbox.selection import Selector, failure_reasons, initial_body_state
 from scrapy_blackbox.store.baseline import drop_name
-from scrapy_blackbox.store.item_counts import count_items
+from scrapy_blackbox.store.item_counts import (
+    are_all_counted,
+    count_items,
+    meaningful_arguments,
+)
 from scrapy_blackbox.store.runs import (
     DROPPED_FIELD,
     FEW_ITEMS,
@@ -84,6 +88,7 @@ from scrapy_blackbox.store.runs import (
     read_run,
 )
 from scrapy_blackbox.store.writer import RunWriter
+from scrapy_blackbox.text import one_line
 from scrapy_blackbox.upload import Uploader
 
 logger = logging.getLogger(__name__)
@@ -336,7 +341,11 @@ class Recorder:
     def _save_end_of_run(self, reason: str) -> None:
         try:
             self._save_field_stats()
-            self._report_losses(reason)
+            try:
+                self._report_losses(reason)
+            except Exception:
+                # The recording of this run must still be complete.
+                self.note_internal_error()
             self._run |= {
                 "finished_at": datetime.now(UTC).isoformat(),
                 "finish_reason": reason,
@@ -354,37 +363,49 @@ class Recorder:
 
     def _report_losses(self, reason: str) -> None:
         """Warn about what earlier runs had, and this one has not."""
-        n_warnings = 0
-        if self._config.watch_fields:
-            n_warnings += self._report_dropped_fields()
-        if self._config.watch_items and self._has_all_items(reason):
-            n_warnings += self._report_few_items()
-        if n_warnings:
+        n_fields = self._report_dropped_fields() if self._config.watch_fields else 0
+        is_countable = self._config.watch_items and self._has_all_items(reason)
+        n_classes = self._report_few_items() if is_countable else 0
+        if n_fields or n_classes:
             logger.warning(
                 "If this is right, tell the recorder: scrapy blackbox accept %s",
                 self._run["spider"],
             )
+        if n_classes:
+            logger.warning(
+                "If the spider only yields new items, a small number is normal. Then "
+                "set BLACKBOX_WATCH_ITEMS to False."
+            )
 
     def _has_all_items(self, reason: str) -> bool:
-        """Whether the number of items says something about the site.
-
-        A crawl with JOBDIR can be the rest of an earlier one.
-        """
-        is_job = bool(self._crawler.settings.get("JOBDIR"))
-        return self.is_on and reason == "finished" and not is_job
+        """Whether the number of items says something about the site."""
+        is_part = reason != "finished" or self._crawler.settings.get("JOBDIR")
+        stats, counts = self._crawler.stats.get_stats(), self._field_stats.counts()
+        return not is_part and are_all_counted(stats, counts)
 
     def _report_few_items(self) -> int:
         """Warn about classes of items that are much rarer than normally."""
+        spider_args = self._run["spider_args"]
+        if spider_args is not None:
+            # As they are saved, with all secrets hidden.
+            spider_args = self._encoder.fields(spider_args).data
         history = find_item_history(
             self._earlier_runs,
-            self._run["spider_args"],
+            spider_args,
             # The search for normal fields has already warned about a damaged file.
             warns=not self._config.watch_fields,
         )
+        wanted = meaningful_arguments(spider_args)
+        others = [meaningful_arguments(run.spider_args) for run in self._earlier_runs]
+        if others and wanted not in others:
+            logger.info(
+                "No earlier run had the same arguments, so nobody knows whether the "
+                "number of items is normal."
+            )
         drops = history.find_drops(count_items(self._field_stats.counts()))
         for drop in drops:
             self._crawler.stats.set_value(f"{FEW_ITEMS}{drop.item_class}", drop.items)
-            logger.warning("%s.", drop)
+            logger.warning("%s.", one_line(str(drop)))
         if drops:
             self._count("item_warnings", len(drops))
         return len(drops)

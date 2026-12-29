@@ -21,7 +21,13 @@ from typing import Any
 from scrapy_blackbox.limits import LimitStep
 from scrapy_blackbox.store import baseline
 from scrapy_blackbox.store.baseline import Baseline, learn, read_accepted_run
-from scrapy_blackbox.store.item_counts import CountedRun, ItemHistory, count_items
+from scrapy_blackbox.store.item_counts import (
+    CountedRun,
+    ItemHistory,
+    are_all_counted,
+    count_items,
+    meaningful_arguments,
+)
 from scrapy_blackbox.store.protection import (
     Example,
     FillCounts,
@@ -122,23 +128,43 @@ class Run:
         """The item classes that the run warned about, with the number of items."""
         return self._stats_with(FEW_ITEMS)
 
+    def item_numbers(self) -> dict[str, int]:
+        """The items of each class, also those that were missing."""
+        return dict(self.few_items()) | count_items(self.fill_counts)
+
+    @property
+    def has_all_items(self) -> bool:
+        """Whether the number of items says something about the site.
+
+        A crawl with JOBDIR can be the rest of an earlier one, and Ctrl-C can come at
+        any time.
+        """
+        is_job = bool(self._read("settings_json").get("JOBDIR"))
+        if is_job or self.row.get("finish_reason") == "shutdown":
+            return False
+        return are_all_counted(self._read("stats_json"), self.fill_counts)
+
     def _stats_with(self, start: str) -> list[tuple[str, int]]:
-        try:
-            stats = json.loads(self.row["stats_json"] or "{}")
-        except (KeyError, ValueError):
-            return []
         return sorted(
             (name[len(start) :], value)
-            for name, value in stats.items()
-            if name.startswith(start)
+            for name, value in self._read("stats_json").items()
+            if name.startswith(start) and isinstance(value, int)
         )
+
+    def _read(self, column: str) -> dict[str, Any]:
+        """The data in a column, or nothing if it is damaged."""
+        try:
+            data = json.loads(self.row[column] or "{}")
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return {}
+        return data if isinstance(data, dict) else {}
 
     @property
     def spider_args(self) -> Any:
         """The arguments of the spider, or None if they are not known."""
         try:
             return json.loads(self.row["spider_args_json"] or "null")
-        except (KeyError, ValueError):
+        except (KeyError, TypeError, ValueError, RecursionError):
             return None
 
     @property
@@ -213,7 +239,17 @@ def find_baseline(runs: list[Run], *, warns: bool = True) -> Baseline:
 
     ``runs`` must be the newest first, as from ``list_runs``.
     """
-    accepted, usable = _usable_runs(runs, warns)
+    finished = [run for run in reversed(runs) if run.status is Status.FINISHED]
+    if not finished:
+        return Baseline()
+    accepted = _accepted_run(finished, warns)
+    # The names start with the time.
+    usable = [run for run in finished if run.id >= accepted]
+    # A crawl that was stopped only saw some pages. But some spiders always stop at a
+    # limit, and then such runs are all there is.
+    reasons = {run.id: run.row.get("finish_reason") for run in usable}
+    complete = {name for name, reason in reasons.items() if reason == "finished"}
+    stopped = {name for name, reason in reasons.items() if reason != "shutdown"}
     return learn(
         baseline.Example(
             run.path,
@@ -221,6 +257,7 @@ def find_baseline(runs: list[Run], *, warns: bool = True) -> Baseline:
             frozenset() if run.id == accepted else frozenset(run.dropped_fields),
         )
         for run in usable
+        if run.id == accepted or run.id in (complete or stopped)
     )
 
 
@@ -231,46 +268,43 @@ def find_item_history(
 
     ``runs`` must be the newest first, as from ``list_runs``.
     """
-    accepted, usable = _usable_runs(runs, warns)
+    wanted = meaningful_arguments(spider_args)
+    finished = [run for run in reversed(runs) if run.status is Status.FINISHED]
+    accepted = _accepted_run(finished, warns) if finished else ""
     return ItemHistory(
         CountedRun(
             run.path,
-            count_items(run.fill_counts),
-            frozenset() if run.id == accepted else frozenset(dict(run.few_items())),
+            run.item_numbers(),
+            frozenset(dict(run.few_items())),
+            is_complete=run.row.get("finish_reason") == "finished",
+            is_accepted=run.id == accepted,
         )
-        for run in usable
-        # Such as one category. The other runs cannot be compared with it.
-        if run.spider_args == spider_args
-        # It stopped counting.
-        and run.limit_step is not LimitStep.EVERYTHING
+        for run in finished
+        if run.id >= accepted
+        and meaningful_arguments(run.spider_args) == wanted
+        and (run.has_all_items or run.id == accepted)
     )
 
 
 def _runs_with_normal_counts(runs: list[Run]) -> set[Hashable]:
-    """While items are missing, the runs that still had them must not be deleted."""
+    """The runs that show how many items are normal, as long as some are missing.
+
+    The run that warned is one of them, since it says that they are still needed.
+    """
+    # Small runs for a test, which are stopped, do not end the search for the mistake.
+    complete = [run for run in runs if run.row.get("finish_reason") == "finished"]
+    newest: dict[str, Run] = {}
+    for run in complete:
+        if run.has_all_items:
+            arguments = meaningful_arguments(run.spider_args)
+            newest.setdefault(json.dumps(arguments, sort_keys=True), run)
     needed: set[Hashable] = set()
-    for run in runs:
-        for item_class, _ in run.few_items():
+    for run in newest.values():
+        if few := run.few_items():
             history = find_item_history(runs, run.spider_args, warns=False)
-            needed |= history.newest_runs(item_class)
+            needed.add(run.path)
+            needed |= {path for name, _ in few for path in history.newest_runs(name)}
     return needed
-
-
-def _usable_runs(runs: list[Run], warns: bool) -> tuple[str, list[Run]]:
-    """The accepted run, and the runs that show what is normal, the oldest first."""
-    finished = [run for run in reversed(runs) if run.status is Status.FINISHED]
-    if not finished:
-        return "", []
-    accepted = _accepted_run(finished, warns)
-    # The names start with the time.
-    usable = [run for run in finished if run.id >= accepted]
-    # A crawl that was stopped only saw some pages. But some spiders always stop at a
-    # limit, and then such runs are all there is.
-    reasons = {run.id: run.row.get("finish_reason") for run in usable}
-    complete = {name for name, reason in reasons.items() if reason == "finished"}
-    stopped = {name for name, reason in reasons.items() if reason != "shutdown"}
-    wanted = {accepted} | (complete or stopped)
-    return accepted, [run for run in usable if run.id in wanted]
 
 
 def _accepted_run(oldest_first: list[Run], warns: bool) -> str:
@@ -381,8 +415,9 @@ def _fill_counts(connection: sqlite3.Connection) -> dict[ItemKind, FillCounts]:
     counts: dict[ItemKind, FillCounts] = {}
     for row in connection.execute("SELECT * FROM field_stats"):
         kind = (row["callback"], row["item_class"])
-        known = counts.setdefault(kind, FillCounts(row["items"]))
-        known.filled[row["field"]] = row["filled"]
+        # An error for a damaged row, which makes the whole run unreadable.
+        known = counts.setdefault(kind, FillCounts(int(row["items"])))
+        known.filled[row["field"]] = int(row["filled"])
     return counts
 
 

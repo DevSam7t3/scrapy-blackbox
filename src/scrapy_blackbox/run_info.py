@@ -59,7 +59,9 @@ def _saved_settings(settings: BaseSettings) -> dict[str, Any]:
         for name in map(str, settings)
         if name.startswith("BLACKBOX_") and name not in SETTINGS_WITH_SECRETS
     ]
-    return {name: settings.get(name) for name in (*SAVED_SETTINGS, *names)}
+    values = {name: settings.get(name) for name in (*SAVED_SETTINGS, *names)}
+    # Only whether there is one. The path says nothing.
+    return values | {"JOBDIR": bool(settings.get("JOBDIR"))}
 
 
 def _spider_args(redactor: Redactor) -> dict[str, str] | None:

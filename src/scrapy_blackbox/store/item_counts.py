@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Hashable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import Any
 
 from scrapy_blackbox.store.protection import FillCounts, ItemKind
 
@@ -25,14 +26,22 @@ FEW_ITEMS = 0.5
 MAX_RUNS_TO_COMPARE = 10
 
 
+# Scrapyd gives each crawl a new number with this argument.
+ARGUMENTS_WITHOUT_MEANING = {"_job"}
+
+
 @dataclass(frozen=True, slots=True)
 class CountedRun:
-    """A run that ended normally, with its items for each class."""
+    """A run with its items for each class."""
 
     run: Hashable
     items: Mapping[str, int]
     # The classes that it warned about. It does not show how many are normal.
     few: frozenset[str] = frozenset()
+    # Otherwise it was stopped, for example by a limit.
+    is_complete: bool = True
+    # The user called it normal, whatever it has.
+    is_accepted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,19 +53,39 @@ class ItemDrop:
     normal: int
 
     def __str__(self) -> str:
-        number = f"only {self.items}" if self.items else "no"
         return (
-            f"The crawl yielded {number} {self.item_class} items, and earlier ones at "
-            f"least {self.normal}"
+            f"{_yielded(self.item_class, self.items)}, normally at least {self.normal}"
         )
 
 
-@dataclass(slots=True)
 class _History:
     """The numbers of one class of items, from the oldest run to the newest."""
 
-    items: list[int] = field(default_factory=list)
-    runs: list[Hashable] = field(default_factory=list)
+    def __init__(self) -> None:
+        self._complete: list[tuple[Hashable, int]] = []
+        self._stopped: list[tuple[Hashable, int]] = []
+
+    def add(self, run: CountedRun, number: int) -> None:
+        # It lost its items too, but its version of the recorder did not warn, or the
+        # warning was turned off.
+        is_lost = number == 0 and _is_suspicious(0, self.numbers)
+        if run.is_accepted or not is_lost:
+            runs = self._complete if run.is_complete else self._stopped
+            runs.append((run.run, number))
+
+    @property
+    def numbers(self) -> list[int]:
+        return [number for _, number in self._usable()]
+
+    @property
+    def newest_runs(self) -> set[Hashable]:
+        """The runs that are enough to notice that items are missing."""
+        return {run for run, _ in self._usable()[-MIN_RUNS_BEFORE_FEW:]}
+
+    def _usable(self) -> list[tuple[Hashable, int]]:
+        # A crawl that was stopped only saw some pages. But some spiders always stop at
+        # a limit, and then such runs are all there is.
+        return (self._complete or self._stopped)[-MAX_RUNS_TO_COMPARE:]
 
 
 class ItemHistory:
@@ -67,27 +96,24 @@ class ItemHistory:
         for run in oldest_first:
             # A class says nothing about the runs before its first one.
             for name in {**self._classes, **run.items}:
-                if name in run.few:
-                    continue
-                history = self._classes.setdefault(name, _History())
-                history.items.append(run.items.get(name, 0))
-                history.runs.append(run.run)
+                if run.is_accepted or name not in run.few:
+                    history = self._classes.setdefault(name, _History())
+                    history.add(run, run.items.get(name, 0))
 
     def find_drops(self, items: Mapping[str, int]) -> list[ItemDrop]:
-        drops = []
-        for name, history in sorted(self._classes.items()):
-            now, last = items.get(name, 0), history.items[-MAX_RUNS_TO_COMPARE:]
-            if _is_suspicious(now, last):
-                drops.append(ItemDrop(name, now, min(last)))
-        return drops
+        return [
+            ItemDrop(name, items.get(name, 0), min(history.numbers))
+            for name, history in sorted(self._classes.items())
+            if _is_suspicious(items.get(name, 0), history.numbers)
+        ]
 
     def newest_runs(self, item_class: str) -> set[Hashable]:
-        """The runs that are needed to notice few items of a class."""
-        history = self._classes.get(item_class, _History())
-        return set(history.runs[-MIN_RUNS_BEFORE_FEW:])
+        return self._classes.get(item_class, _History()).newest_runs
 
 
 def _is_suspicious(now: int, earlier: list[int]) -> bool:
+    if not earlier:
+        return False
     smallest = min(earlier)
     if now == 0 and smallest >= MIN_ITEMS_BEFORE_NONE:
         return True
@@ -106,7 +132,35 @@ def count_items(counts: Mapping[ItemKind, FillCounts]) -> dict[str, int]:
     return dict(items)
 
 
+def are_all_counted(
+    stats: Mapping[str, Any], counts: Mapping[ItemKind, FillCounts]
+) -> bool:
+    """Whether Scrapy does not know of more items than the recorder.
+
+    The recorder does not count the items of ``start()`` and of requests that are not
+    recorded, and it can be turned off during the crawl.
+    """
+    n_scraped = stats.get("item_scraped_count", 0)
+    n_counted = sum(count.items for count in counts.values())
+    return isinstance(n_scraped, int) and n_scraped <= n_counted
+
+
+def meaningful_arguments(spider_args: Any) -> Any:
+    """What must be the same in two crawls to compare them. None if it is not known."""
+    if not isinstance(spider_args, dict):
+        return None
+    return {
+        name: value
+        for name, value in spider_args.items()
+        if name not in ARGUMENTS_WITHOUT_MEANING
+    }
+
+
 def describe_few_items(item_class: str, items: int) -> str:
     """Tell people about missing items that a recording names."""
+    return f"{_yielded(item_class, items)}. Normally there are many more."
+
+
+def _yielded(item_class: str, items: int) -> str:
     number = f"only {items}" if items else "no"
-    return f"The crawl yielded {number} {item_class} items. Earlier ones had many more."
+    return f"The crawl yielded {number} {item_class} items"

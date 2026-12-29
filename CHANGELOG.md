@@ -11,6 +11,10 @@ and [Semantic Versioning](https://semver.org/).
   crawls with the same arguments. `BLACKBOX_WATCH_ITEMS = False` turns it off, and
   `scrapy blackbox accept` makes the new number normal. `runs` and the HTML report show it.
 
+### Fixed
+
+- A damaged recording of an earlier run no longer keeps a new one from being recorded.
+
 ## [0.5.1] - 2026-12-29
 
 ### Added

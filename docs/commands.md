@@ -140,7 +140,7 @@ shop    20261227-091502-3f2a1c  finished  0:04:10  312    42        311    18 MB
 shop    20261220-090114-a81f07  finished  0:04:02  312    0         312    17 MB   protected
 ```
 
-`protected` runs have the last good pages of a callback. See [Limits](limits.md#disk-space).
+`protected` runs have the last good pages of a callback, or show what is normal. See [Limits](limits.md#disk-space).
 
 ## clean
 

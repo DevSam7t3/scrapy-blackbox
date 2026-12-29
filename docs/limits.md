@@ -20,7 +20,8 @@ When a run starts, older runs of the same spider are deleted, except for the new
 `BLACKBOX_KEEP_RUNS`. For each callback, the last run with good pages is protected.
 If a field is suddenly empty in many items, the run before that is protected as
 well, so that there is an example from before the site changed. So are the runs that show
-which fields are normally filled, at most 10.
+which fields are normally filled, at most 10. While items are missing, the last run that warned
+about it and up to 3 runs that still had them are protected too, for each kind of crawl.
 
 ## What it cannot do
 
