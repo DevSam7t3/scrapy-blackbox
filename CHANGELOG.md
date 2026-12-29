@@ -23,6 +23,7 @@ opens their recordings.
   page itself.
 - `clean` and `runs` refuse `--run`. `clean --run ... --yes` ignored it, and deleted other runs.
 - Clearer help and messages, for example for a misspelt command or spider.
+- Stopping `replay --watch` never ends in a traceback.
 
 ## [0.4.0a1] - 2026-12-29
 
