@@ -1,15 +1,28 @@
 from __future__ import annotations
 
+import ast
+import json
 import time
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from parsel import Selector
 
 from scrapy_blackbox.codec import TYPE, VALUE
-from scrapy_blackbox.diff import Cause, Example, compare
+from scrapy_blackbox.diff import Cause, Example, compare, suggest
 from scrapy_blackbox.diff.outline import compare_around
-from scrapy_blackbox.diff.search import Place, find_value, looks_like, spellings
+from scrapy_blackbox.diff.scope import find_scope, is_in_same_element
+from scrapy_blackbox.diff.search import (
+    Place,
+    find_value,
+    is_crossed_out,
+    looks_like,
+    spellings,
+)
+from scrapy_blackbox.diff.selectors import Query
 from scrapy_blackbox.diff.tree import Node, parse, title
 from scrapy_blackbox.store.runs import Run, Status
 
@@ -72,18 +85,28 @@ def test_other_ways_to_write_a_number() -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "example", "fits"),
+    ("text", "example", "value", "fits"),
     [
-        ("£11", "£9.50", True),
-        ("9,50 EUR", "£9.50", True),
-        ("Sold out", "£9.50", False),
-        ("Only 3 left, order soon", "£9.50", False),
-        ("Sensor", "Relay", True),
-        ("", "Relay", False),
+        ("£11", "£9.50", 9.5, True),
+        ("9,50 EUR", "£9.50", "£9.50", True),
+        ("Sold out", "£9.50", 9.5, False),
+        ("Only 3 left, order soon", "£9.50", 9.5, False),
+        ("Currently sold out", "£3.50 with tax and delivery", "3.50", False),
+        ("Sensor", "Relay", "Relay", True),
+        ("The Shining", "The Hunger Games #1", "The Hunger Games #1", True),
+        ("Coming soon", "1 December 2026", "1 December 2026", False),
+        ("Not available", "£1.50 per month", "£1.50 per month", False),
+        ("Sold out", "5 stars", "5 stars", False),
+        ("Not available", "$5 per person", "$5 per person", False),
+        ("Sold out", "From £5", "From £5", False),
+        ("Sensor", "iPhone 4", "iPhone 4", True),
+        ("", "Relay", "Relay", False),
     ],
 )
-def test_another_value_of_the_same_kind(text: str, example: str, fits: bool) -> None:
-    assert looks_like(text, example) == fits
+def test_another_value_of_the_same_kind(
+    text: str, example: str, value: Any, fits: bool
+) -> None:
+    assert looks_like(text, example, value) == fits
 
 
 @pytest.mark.parametrize(
@@ -174,6 +197,7 @@ def example(
     body: str, field: str, data: Any, others: Any = (), kind: str = "HtmlResponse"
 ) -> Example:
     page = {
+        "id": 1,
         "url": "http://a.example/p/1",
         "status": 200,
         "response_class": kind,
@@ -362,3 +386,496 @@ def test_a_deeply_nested_page_is_quick() -> None:
     compare(good, bad, is_same_item=True)
 
     assert time.perf_counter() - start < 3
+
+
+def test_a_heading_is_more_likely_than_a_menu() -> None:
+    tree = html("<ul class=breadcrumb><li>Relay</ul><nav>Relay</nav><h1>Relay</h1>")
+
+    first, *_ = find_value(tree, "Relay", "title", "")
+
+    assert first.node.label == "h1"
+
+
+# Suggestions
+
+
+def suggestion_for(
+    body: str,
+    value: str,
+    others: Sequence[tuple[str, str | None]] = (),
+    field: str = "price",
+    good: Sequence[tuple[str, str]] = (),
+    kind: str = "HtmlResponse",
+    is_known: bool = True,
+) -> Any:
+    """The suggestion for a value that is in ``body``.
+
+    ``others`` are pages without the field, with the value of an earlier run, and
+    ``good`` pages with the field.
+    """
+
+    def page(number: int, body: str, value: Any) -> Example:
+        each = example(body, field, {field: value}, kind=kind)
+        return replace(each, page=each.page | {"id": number})
+
+    tree = parse(body, kind)
+    assert tree is not None
+    place = find_value(tree, value, field, "http://a.example/p/1")[0]
+    return suggest(
+        place,
+        page(0, body, None),
+        value if is_known else None,
+        value,
+        [(page(n, text, None), known) for n, (text, known) in enumerate(others, 1)],
+        [page(-n, text, known) for n, (text, known) in enumerate(good, 1)],
+    )
+
+
+GENERATED = "<div class=product><p class='{}'>£9.50</p></div>"
+TABLE = (
+    "<table><tr><th>Size</th><td>2</td></tr><tr><th>Price</th><td>£9.50</td></table>"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "text"),
+    [
+        ("<p class=cost>£9.50</p>", ".cost::text"),
+        # Names about the field, and with a meaning, come first.
+        ("<p class='big cost price-now'>£9.50</p>", ".price-now::text"),
+        ("<p itemprop=price class=x>£9.50</p>", '[itemprop="price"]::text'),
+        ("<meta itemprop=price content='£9.50'>", '[itemprop="price"]::attr(content)'),
+        # Generated and layout names do not last.
+        (GENERATED.format("css-1x9k mt-5"), ".product > p::text"),
+        (GENERATED.format("Price_price__x7Kd2"), ".product > p::text"),
+        (GENERATED.format("sc-bdVaJa gsTqRw"), ".product > p::text"),
+        (GENERATED.format("css-o7uf8d e1pl6npa6"), ".product > p::text"),
+        (GENERATED.format("font-semibold text-lg"), ".product > p::text"),
+        # Only the text of the element itself is the value.
+        ("<p class=cost>£9.50 <small>with tax</small></p>", ".cost::text"),
+        ("<h1 class=x-123456>£9.50</h1>", "h1::text"),
+        ("<p class=cost>£<b>9</b>.50</p>", ".cost"),
+        (
+            TABLE,
+            '//th[normalize-space()="Price"]/following-sibling::td[1]/text()',
+        ),
+        (
+            "<dl><dt>Price<dd>£9.50</dl>",
+            '//dt[normalize-space()="Price"]/following-sibling::dd[1]/text()',
+        ),
+    ],
+)
+def test_the_suggested_selector(body: str, text: str) -> None:
+    assert suggestion_for(body, "£9.50").query.text == text
+
+
+@pytest.mark.parametrize(
+    ("query", "code"),
+    [
+        (Query("css", ".cost::text"), 'css(".cost::text").get()'),
+        (Query("css", '[a="b"]'), """css('[a="b"]').get()"""),
+        (Query("css", ".cost", True), 'css(".cost").xpath("string()").get()'),
+    ],
+)
+def test_the_code_of_a_query(query: Query, code: str) -> None:
+    assert query.code == code
+
+
+@pytest.mark.parametrize("text", ["it's", "a\"b'c", "back\\slash\\", '\\"); evil()#'])
+def test_no_text_can_get_out_of_the_code(text: str) -> None:
+    (statement,) = ast.parse(Query("css", text).code).body
+    strings = [n.value for n in ast.walk(statement) if isinstance(n, ast.Constant)]
+
+    assert strings == [text]
+
+
+def test_a_selector_must_find_the_right_value_first() -> None:
+    body = "<p class=cost>£1.00</p><div class=product><p class=cost>£9.50</p></div>"
+
+    assert suggestion_for(body, "£9.50").query.text == ".product .cost::text"
+
+
+def test_the_other_pages_decide_between_selectors() -> None:
+    first = "<b class='price-900 amount'>£9.50</b>"
+    page = "<b class='price-{0}00 amount'>£{0}.00</b>"
+    others = [(page.format(n), f"£{n}.00") for n in (3, 4)]
+
+    result = suggestion_for(first, "£9.50", others)
+
+    assert result.query.text == ".amount::text"
+    assert (result.n_found, result.n_tried, result.n_same) == (3, 3, 3)
+
+
+def test_no_suggestion_that_only_fits_one_page() -> None:
+    others: list[tuple[str, str | None]] = [
+        (f"<b class=v{n}>£{n}.00</b>", None) for n in range(4)
+    ]
+
+    assert suggestion_for("<b class=cost>£9.50</b>", "£9.50", others) is None
+
+
+def test_no_suggestion_for_the_wrong_value() -> None:
+    # An earlier run knows that these are not the prices.
+    others = [
+        (f"<b class=cost>£1.00</b><i>£{n}.00</i>", f"£{n}.00") for n in range(5, 8)
+    ]
+
+    assert suggestion_for("<b class=cost>£9.50</b>", "£9.50", others) is None
+
+
+def test_no_suggestion_for_a_text_that_all_pages_have() -> None:
+    page = "<b class=label>Buy now</b>"
+    others: list[tuple[str, str | None]] = [(page, None)] * 4
+
+    assert suggestion_for(page, "Buy now", others, "name", is_known=False) is None
+
+
+def test_pages_with_the_old_form_are_counted() -> None:
+    good = [("<p class=price>£1.00</p>", "£1.00"), ("<p class=cost>£2.00</p>", "£2.00")]
+
+    result = suggestion_for("<p class=cost>£9.50</p>", "£9.50", good=good)
+
+    assert (result.n_good_found, result.n_good) == (1, 2)
+
+
+def test_a_suggestion_for_an_item_of_a_list() -> None:
+    a, b = ITEMS
+    body = LIST.format(
+        "<li class=card><h2>A</h2><p class=cost>£1</p></li>"
+        "<li class=card><h2>B</h2><p class=cost>£2</p></li>"
+    )
+    bad = example(body, "price", b | {"price": None}, [a])
+    tree = html(body)
+    scope = find_scope(tree, bad)
+    assert scope is not None
+    (place,) = find_value(scope, "£2", "price", "")
+
+    result = suggest(place, bad, "£2", "£2", [], [])
+
+    assert result is not None
+    assert result.code == 'item.css(".cost::text").get()'
+
+
+def test_a_suggestion_for_json() -> None:
+    body = '{"items": [{"cost now": 9.5}], "id": 1}'
+    others = [('{"items": [{"cost now": 3.5}]}', "3.5")]
+
+    result = suggestion_for(body, "9.5", others, kind="JsonResponse")
+
+    assert result.query.code == """jmespath('items[0]."cost now"').get()"""
+    assert result.n_found == 2
+
+
+def test_hostile_names_are_not_suggested() -> None:
+    body = (
+        """<div class='a"b );x md:flex w-1/2' id='x y'><p class=cost>£9.50</p></div>"""
+    )
+
+    assert suggestion_for(body, "£9.50").query.text == ".cost::text"
+
+
+@pytest.mark.parametrize(
+    ("body", "good", "others"),
+    [
+        # A delivery fee that the good pages show too, next to the price
+        (
+            "<p class=ship>£3.99</p>",
+            [("<p class=price>£9</p><p class=ship>£3.99</p>", "£9")] * 3,
+            [],
+        ),
+        # Another number everywhere, although earlier runs had other prices
+        ("<p class=ship>£3.99</p>", [], [("<p class=ship>£3.99</p>", "£12.50")] * 5),
+        # Nothing says that it is the right one.
+        ("<p class=ship>£3.99</p>", [], []),
+        ("<p class=ship>£3.99</p>", [], [("<p class=ship>£4.99</p>", None)] * 5),
+        # The right one is there, but it is not the first.
+        (
+            "<b class=x>£3.99</b>",
+            [],
+            [("<b class=x>£3.99</b>", "£3.99")] * 4
+            + [("<b class=x>£99.00</b><b class=x>£5.00</b>", "£5.00")],
+        ),
+    ],
+)
+def test_no_suggestion_without_proof(
+    body: str, good: list[tuple[str, str]], others: list[tuple[str, str | None]]
+) -> None:
+    result = suggestion_for(body, "£3.99", others, good=good, is_known=False)
+
+    assert result is None
+
+
+@pytest.mark.parametrize(
+    ("body", "value"),
+    [
+        ("<ul class=p><li>£95.00 before</li><li>£9</li></ul>", "£9"),
+        ("<p class=cost>50% off</p><p class=cost>5</p>", "5"),
+    ],
+)
+def test_the_start_of_another_value_is_not_the_value(body: str, value: str) -> None:
+    result = suggestion_for(body, value)
+
+    assert result is None or ".cost::text" not in result.query.text
+
+
+def test_a_list_page_with_one_item_does_not_decide_for_the_others() -> None:
+    card = "<li class=card><h2>{0}</h2><p class=cost>£{1}</p></li>"
+    one = LIST.format(card.format("C", 3))
+    two = LIST.format(card.format("A", 1) + card.format("B", 2))
+    a, b = ({"name": name, "price": None} for name in "AB")
+    others = [
+        (example(two, "price", a, [b]), "£1"),
+        (example(two, "price", b, [a]), "£2"),
+    ]
+    place = find_value(html(one), "£3", "price", "")[0]
+
+    bad = example(one, "price", {"name": "C"})
+    result = suggest(place, bad, "£3", "£3", others, [])
+
+    assert result is not None
+    assert result.code == 'item.css(".cost::text").get()'
+    assert (result.n_same, result.n_tried) == (3, 3)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<div class=x><o:p>£9.50</o:p></div>",
+        '<my-price :value="£9.50" @click="£9.50"></my-price>',
+        '<svg><use xlink:href="£9.50" /></svg>',
+    ],
+)
+def test_strange_names_are_no_problem(body: str) -> None:
+    result = suggestion_for(body, "£9.50")
+
+    assert result is None or ":" not in result.query.text.replace("::", "")
+
+
+@pytest.mark.parametrize("name", ["précio", 'co"st', "co\\st", "'\"); evil()#"])
+def test_strange_keys_in_json(name: str) -> None:
+    body = json.dumps({name: "9.50"}, ensure_ascii=False)
+
+    result = suggestion_for(body, "9.50", kind="JsonResponse")
+
+    assert result is not None
+    assert Selector(text=body, type="json").jmespath(result.query.text).get() == "9.50"
+
+
+def test_a_part_of_a_list_is_no_suggestion() -> None:
+    body = "<b class=tag>a</b><b class=tag>b</b>"
+    tree = html(body)
+    place = find_value(tree, ["a"], "tags", "")[0]
+
+    result = suggest(place, example(body, "tags", {}), None, ["a", "b"], [], [])
+
+    assert result is None
+
+
+def test_xml_and_relative_links() -> None:
+    xml = suggestion_for("<p><cost>12.50</cost></p>", "12.50", kind="XmlResponse")
+    assert xml.query.text == "cost::text"
+
+    address = "http://a.example/b/1"
+    link = suggestion_for("<a class=buy href='/b/1'>", address, field="x")
+    assert link.query.text == ".buy::attr(href)"
+
+
+def test_the_same_value_everywhere_can_be_right() -> None:
+    page = "<b class=currency>EUR</b>"
+
+    assert suggestion_for(page, "EUR", [(page, "EUR")] * 5, field="currency")
+    assert not suggestion_for(page, "EUR", [(page, None)] * 5, is_known=False)
+
+
+def test_a_header_can_have_the_value() -> None:
+    heading = "<header><h1 class=name>Relay</h1></header>"
+    body = f"{heading}<div class=review><p>Relay</p></div>"
+
+    assert find_value(html(body), "Relay", "title", "")[0].node.label == "h1.name"
+
+
+def test_thousands_of_names_are_quick() -> None:
+    names = " ".join(f"name-{number}" for number in range(3000)) + " " + "q" * 60_000
+    body = f"<div class='{names}'><p class='{names}'>£9.50</p></div>"
+
+    start = time.perf_counter()
+    assert suggestion_for(body, "£9.50") is not None
+
+    assert time.perf_counter() - start < 2
+
+
+CARD = "<div class=row><li class={}><h2>{{}}</h2>{}</li>{}</div>"
+COST = "<i class=cost>£{}</i>"
+
+
+@pytest.mark.parametrize(
+    ("row", "is_reachable"),
+    [
+        (CARD.format("card", COST, ""), True),
+        (CARD.format("card", "", COST), False),
+        # The spider can have a loop over "li", so this is no reason against it.
+        (CARD.format("tile", COST, ""), True),
+    ],
+)
+def test_the_loop_must_reach_the_value(row: str, is_reachable: bool) -> None:
+    a, b = ITEMS
+    old = CARD.format("card", COST.replace("cost", "price"), "")
+    good_body, bad_body = (
+        each.format("A", 1) + each.format("B", 2) for each in (old, row)
+    )
+    good = example(good_body, "price", b, [a])
+    bad = example(bad_body, "price", b | {"price": None}, [a])
+    finding = compare(good, bad, is_same_item=True).finding
+    assert finding.good_place is not None
+    assert finding.bad_place is not None
+
+    result = is_in_same_element(finding.good_place, good, finding.bad_place, bad)
+
+    assert result == is_reachable
+
+
+OLD_FORM = "<div class=product><p class=price>£{0}</p></div>"
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "<p class=stars>4.4</p><p class=cost>£{0}</p>",
+        "<p class=was>£34.00</p><p class=cost>£{0}</p>",
+        "<p class=shipping>£4.99</p>",
+    ],
+)
+def test_the_old_form_does_not_prove_a_position(first: str) -> None:
+    # The first paragraph is the price, but only on the pages that still work.
+    good = [(OLD_FORM.format(f"{n}.00"), f"£{n}.00") for n in range(10, 14)]
+    bad = [f"<div class=product>{first}</div>".format(f"{n}.00") for n in range(4)]
+    shown = html(bad[0]).children[0].children[0].children[0].full_text
+
+    result = suggestion_for(
+        bad[0], shown, [(each, None) for each in bad[1:]], good=good, is_known=False
+    )
+
+    assert result is None
+
+
+def test_good_pages_prove_a_selector_with_a_name() -> None:
+    row = "<table><tr><th>UPC<td>{0}</table>"
+    good = [(row.format(f"A{n}"), f"A{n}") for n in range(4)]
+
+    result = suggestion_for(
+        row.format("B1"), "B1", [(row.format("B2"), None)], good=good, is_known=False
+    )
+
+    assert "UPC" in result.query.text
+    assert (result.n_same, result.n_good_found) == (0, 4)
+
+
+def test_a_sale_does_not_rule_out_the_right_selector() -> None:
+    page = "<b class=cost>£{0}.00</b>"
+    on_sale = "<s class=was>£9.00</s><b class=cost>£7.00</b>"
+    others = [(page.format(n), f"£{n}.00") for n in (3, 4, 5)] + [(on_sale, "£9.00")]
+
+    result = suggestion_for(page.format(2), "£2.00", others)
+
+    assert result.query.text == ".cost::text"
+    assert (result.n_same, result.n_tried) == (4, 5)
+
+
+def test_the_price_before_a_sale_is_less_likely() -> None:
+    tree = html("<p><s>£9.00</s></p><i class=price-old>£9.00</i><b class=x>£9.00</b>")
+
+    assert find_value(tree, "£9.00", "price", "")[0].node.label == "b.x"
+
+
+def test_a_heading_only_counts_if_it_is_just_the_value() -> None:
+    tree = html("<h1>Dune by Frank Herbert</h1><span class=writer>Frank Herbert</span>")
+
+    assert find_value(tree, "Frank Herbert", "author_name", "")[0].node.label == (
+        "span.writer"
+    )
+
+
+def test_the_start_of_a_long_text_is_not_all_of_it() -> None:
+    first, second = "First words. " * 10, "Second words. " * 10
+    body = f"<div class=text><p class=part>{first}</p><p>{second}</p></div>"
+    text = f"{first.strip()}{second.strip()}"
+
+    result = suggestion_for(body, text)
+
+    assert result is None or result.query.text == ".text"
+
+
+def test_a_page_with_two_products_does_not_make_a_list() -> None:
+    page = "<p class=cost>£{0}.00</p>"
+    row = "<li><b>{}</b><p class=cost>£{}.00</p>"
+    two = f"<ul>{row.format('A', 1)}{row.format('B', 2)}</ul>"
+    a, b = ({"name": name, "price": None} for name in "AB")
+    singles = [(example(page.format(n), "price", {}), f"£{n}.00") for n in (5, 6, 7)]
+    others = [*singles, (example(two, "price", a, [b]), "£1.00")]
+    place = find_value(html(page.format(9)), "£9.00", "price", "")[0]
+
+    bad = example(page.format(9), "price", {})
+    result = suggest(place, bad, "£9.00", "£9.00", others, [])
+
+    assert result is not None
+    assert result.code == 'response.css(".cost::text").get()'
+
+
+NOT_ON_SALE = "<div class=pr><span class=amount>£{0}.00</span></div>"
+ON_SALE = (
+    "<div class=pr><del><span class=amount>£{0}.00</span></del>"
+    "<ins><span class=amount>£7.00</span></ins></div>"
+)
+
+
+def test_a_crossed_out_price_is_no_proof() -> None:
+    # The markup of WooCommerce. The first amount is the old price during a sale.
+    others = [(NOT_ON_SALE.format(n), f"£{n}.00") for n in (3, 4, 5)]
+    others.append((ON_SALE.format(9), "£9.00"))
+
+    result = suggestion_for(NOT_ON_SALE.format(2), "£2.00", others)
+
+    assert result is None or result.query.text != ".amount::text"
+    page = Selector(text=ON_SALE.format(9))
+    assert result is None or result.query.run(page) != "£9.00"
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "is_old"),
+    [
+        ("oldPrice", "price", True),
+        ("price--old", "price", True),
+        ("old_price", "price", True),
+        ("price_was", "price", True),
+        ("compare-at-price", "price", True),
+        ("list-price", "price", True),
+        ("was", "price", True),
+        ("strike-through", "price", True),
+        ("line-through", "price", True),
+        ("product-old-price", "price", True),
+        ("product__price--old", "price", True),
+        ("PRICE-WAS", "price", True),
+        # These mean something else.
+        ("list", "price", False),
+        ("price-list", "price", False),
+        ("product-price", "price", False),
+        ("old-town", "city", False),
+        ("threshold", "price", False),
+        ("original-content", "price", False),
+        ("regular-price", "price", False),
+        # Here the old price is what the spider wants.
+        ("old-price", "old_price", False),
+        ("original-title", "original_title", False),
+    ],
+)
+def test_names_of_old_prices(name: str, field: str, is_old: bool) -> None:
+    (place,) = find_value(html(f"<b class='{name}'>£9.00</b>"), "£9.00", field, "")
+
+    assert is_crossed_out(place, field) == is_old
+
+
+@pytest.mark.parametrize(("name", "is_old"), [("before", False), ("old-price", True)])
+def test_names_further_outside(name: str, is_old: bool) -> None:
+    tree = html(f"<div class={name}><div class=box><i><b>£9.00</b></i></div></div>")
+
+    assert is_crossed_out(find_value(tree, "£9.00", "price", "")[0], "price") == is_old

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 
 from scrapy_blackbox.diff.examples import Example
 from scrapy_blackbox.diff.outline import Line, compare_around
@@ -135,7 +136,7 @@ def _find_cause(
         return Finding(Cause.OTHER_PAGE, next(iter(known), None))
     if not known:
         return Finding(Cause.NOT_FOUND)
-    return _find_other_value(known, bad_scope, good.field)
+    return _find_other_value(known, bad_scope, good)
 
 
 def _follow_value(known: list[Place], now: list[Place]) -> Finding | None:
@@ -159,14 +160,15 @@ def _follow_value(known: list[Place], now: list[Place]) -> Finding | None:
     return None
 
 
-def _find_other_value(known: list[Place], bad_scope: Node, field: str) -> Finding:
+def _find_other_value(known: list[Place], bad_scope: Node, good: Example) -> Finding:
     """Look for another value of the same kind, such as a new price.
 
     The value itself is not there, or belongs to another product.
     """
     # Places that are as likely as the best one. The others prove little.
     known = only_exact(known)
-    known = [place for place in known if rank(place, field) == rank(known[0], field)]
+    best = rank(known[0], good.field)
+    known = [place for place in known if rank(place, good.field) == best]
     texts: dict[tuple[str, ...], list[Place]] = {}
     for place in places_like(bad_scope, known):
         texts.setdefault(place.path_in_scope, []).append(place)
@@ -174,7 +176,7 @@ def _find_other_value(known: list[Place], bad_scope: Node, field: str) -> Findin
         place
         for place in known
         if not any(
-            looks_like(other.shown_value, place.shown_value)
+            looks_like(other.shown_value, place.shown_value, good.value)
             for other in texts.get(place.path_in_scope, [])
         )
     ]
@@ -182,7 +184,7 @@ def _find_other_value(known: list[Place], bad_scope: Node, field: str) -> Findin
         first = known[0]
         return Finding(Cause.SAME_PLACE, first, texts[first.path_in_scope][0])
     place = lost[0]
-    successor = _successor(place, bad_scope)
+    successor = _successor(place, bad_scope, good.value)
     if successor is not None:
         return Finding(Cause.MOVED, place, successor)
     at_place = [each for each in texts.get(place.path_in_scope, []) if each.shown_value]
@@ -191,7 +193,7 @@ def _find_other_value(known: list[Place], bad_scope: Node, field: str) -> Findin
     return Finding(Cause.GONE, place)
 
 
-def _successor(place: Place, bad_scope: Node) -> Place | None:
+def _successor(place: Place, bad_scope: Node, value: Any) -> Place | None:
     """An element that took the role of the old one, if there is one.
 
     It is new, it has the same tag and the same parent, and its text fits.
@@ -210,7 +212,7 @@ def _successor(place: Place, bad_scope: Node) -> Place | None:
         if [each.label for each in node.path(bad_scope)[:-1]] != parents:
             continue
         candidate = Place(node, bad_scope, place.attribute)
-        if looks_like(candidate.shown_value, place.shown_value):
+        if looks_like(candidate.shown_value, place.shown_value, value):
             return candidate
     return None
 

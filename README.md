@@ -90,7 +90,7 @@ fixed: 41 pages, parse_product: "price" has a value now
 | What makes the crawl slow? | `scrapy blackbox slow shop` |
 
 <details>
-<summary><strong>Example: why is the price empty?</strong></summary>
+<summary><strong>Example: why is the price empty, and which selector works now?</strong></summary>
 
 ```text
 Bad page:  https://shop.example/p/123
@@ -111,6 +111,10 @@ What differs inside of div.product  (- good page, + bad page):
     h1.name
 -   p.price   <- here
 +   p.cost   <- here
+
+Suggestion: response.css(".cost::text").get()
+  It finds a value in all 21 saved pages that were tried without it.
+  In 20 it matches that of an earlier run.
 ```
 
 </details>

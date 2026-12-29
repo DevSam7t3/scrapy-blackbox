@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 from urllib.parse import urljoin
 
@@ -28,6 +29,30 @@ LAST_WITH_SPACES = "\u2e7f"
 
 # What a number can have next to it, such as "EUR", and still look like a price.
 MAX_LETTERS_AROUND_NUMBER = 4
+
+# With more letters for each digit a value is a name, such as "The Hunger Games #1", and
+# no number or date, such as "£1.50 per month" or "1 December 2026".
+MAX_LETTERS_PER_DIGIT = 3
+
+# A number at the start can have a longer unit, such as "5 stars".
+MAX_LETTERS_OF_UNIT = 6
+
+# A price that is no longer valid: "old-price", "priceWas", "compare-at-price", "was"
+_CROSSED_OUT_TAGS = ("s", "del", "strike")
+_CROSSED_OUT_WORDS = {"was", "old", "rrp", "msrp", "strike", "crossed", "before"}
+_CROSSED_OUT_WORDS |= {"original", "previous"}
+# These only mean it together, since a "price-list" is something else.
+_CROSSED_OUT_PAIRS = {("compare", "at"), ("list", "price"), ("line", "through")}
+_PRICE_WORDS = {"price", "amount", "cost", "value"}
+_WORDS_AROUND_PRICE = _PRICE_WORDS | {"at", "out", "through", "product", "item"}
+# With one of these a text is a price, whatever is around the number.
+_CURRENCY = re.compile(r"[£$€¥₹]|\b(EUR|USD|GBP)\b")
+
+# These often repeat the name of the page.
+_NAVIGATION = re.compile(r"(nav|footer)\b|.*\bbreadcrumb", re.IGNORECASE)
+
+# Fields that are mostly in the main heading
+HEADINGS = {"title", "name", "headline", "heading"}
 
 _NUMBER = re.compile(r"\d[\d.,'\s]*")
 _PRICE = re.compile(r"\D{1,4}?(\d[\d.,]*\d)|(\d[\d.,]*\d)\D{1,4}")
@@ -139,30 +164,116 @@ def only_exact(places: list[Place]) -> list[Place]:
     return exact or places
 
 
-def rank(place: Place, field: str) -> tuple[bool, bool, bool, bool, bool]:
+def rank(place: Place, field: str) -> tuple[bool, ...]:
     """Spiders mostly read elements of the page itself, named like the field."""
     label = _ATTRIBUTE_NAME.sub("[", place.node.label.casefold())
-    words = [word for word in re.split(r"[\W_]+", field.casefold()) if word]
+    words = words_of(field)
+    is_heading = (
+        place.is_exact
+        and place.node.label.startswith("h1")
+        and bool(HEADINGS & set(words))
+    )
     return (
         place.node.is_code,
+        is_crossed_out(place, field),
         any(node.label == "head" for node in place.node.path()),
-        not any(word in label for word in words),
+        not (is_heading or any(word in label for word in words)),
+        any(_NAVIGATION.match(node.label) for node in place.node.path(place.scope)),
         not place.is_exact,
         place.attribute is not None,
     )
 
 
-def looks_like(text: str, example: str) -> bool:
+def is_crossed_out(place: Place, field: str) -> bool:
+    """Whether the page shows it as something old, such as the price before a sale.
+
+    Not if the field itself is about that, such as ``old_price``.
+    """
+    if _CROSSED_OUT_WORDS & set(words_of(field)):
+        return False
+    nodes = place.node.path(place.scope)
+    has_tag = any(re.split(r"[.#\[]", n.label)[0] in _CROSSED_OUT_TAGS for n in nodes)
+    names = [re.findall(r"[.#]([\w-]+)", node.label) for node in nodes]
+    near = [name for each in names[-2:] for name in each]
+    far = [name for each in names[:-2] for name in each]
+    return (
+        has_tag
+        or any(map(_is_name_of_old_price, near))
+        # Further outside, a name like "before" alone is about something else.
+        or any(_is_name_of_old_price(name, needs_price=True) for name in far)
+    )
+
+
+def _is_name_of_old_price(name: str, *, needs_price: bool = False) -> bool:
+    words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)
+    words = [word.casefold() for word in words]
+    if not _CROSSED_OUT_PAIRS.isdisjoint(pairwise(words)):
+        return True
+    others = set(words) - _CROSSED_OUT_WORDS
+    return (
+        len(others) < len(set(words))
+        # "old-town" is no price.
+        and others <= _WORDS_AROUND_PRICE
+        and (not needs_price or not others.isdisjoint(_PRICE_WORDS))
+    )
+
+
+def words_of(field: str) -> list[str]:
+    return [word for word in re.split(r"[\W_]+", field.casefold()) if word]
+
+
+def equals_value(text: str, value: Any, page_url: str) -> bool:
+    """Whether a text is an encoded value of an item, or a relative link to it."""
+    whole = str(without_tags(value))
+    return (
+        text.casefold() == one_space(whole).casefold()
+        or text.casefold() in map(str.casefold, _short_spellings(value))
+        or (
+            whole.startswith(("http://", "https://"))
+            and _leads_to(LINK_ATTRIBUTES[0], text, whole, page_url)
+        )
+    )
+
+
+def has_value(text: str, value: Any) -> bool:
+    """Whether a text contains an encoded value of an item, and more."""
+    text, whole = text.casefold(), one_space(str(without_tags(value))).casefold()
+    if len(whole) > MAX_SEARCH_LENGTH:
+        return whole in text
+    return any(
+        len(each) >= MIN_LENGTH_IN_TEXT and _contains(text, each)
+        for each in map(str.casefold, _short_spellings(value))
+    )
+
+
+def _short_spellings(value: Any) -> list[str]:
+    """Without the start of a long text, which is not the value itself."""
+    return [each for each in spellings(value) if len(each) < MAX_SEARCH_LENGTH]
+
+
+def looks_like(text: str, example: str, value: Any) -> bool:
     """Whether a text can be another value of the same kind.
 
-    Any text can be a name. But a price has a number, and hardly anything else.
+    ``example`` is the text of a page that has the ``value``. Any text can be a name.
+    But a price has a number, and hardly anything else than the example.
     """
     if not text:
         return False
-    if _NUMBER.search(example) is None:
+    if not _is_number(next(iter(spellings(value)), example)):
         return True
     return _NUMBER.search(text) is not None and (
         _count_letters(text) <= _count_letters(example) + MAX_LETTERS_AROUND_NUMBER
+    )
+
+
+def _is_number(text: str) -> bool:
+    """Whether a value is mostly a number, a price or a date."""
+    n_digits, n_letters = sum(map(str.isdigit, text)), _count_letters(text)
+    starts_with_number = re.match(r"\W*\d", text) is not None
+    return n_digits > 0 and (
+        _CURRENCY.search(text) is not None
+        or n_letters <= n_digits * MAX_LETTERS_PER_DIGIT
+        or (starts_with_number and n_letters <= MAX_LETTERS_OF_UNIT)
     )
 
 

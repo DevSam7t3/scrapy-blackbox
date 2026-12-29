@@ -5,13 +5,15 @@ from __future__ import annotations
 import dataclasses
 import json
 import zlib
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from scrapy_blackbox.codec import TYPE, is_empty
 from scrapy_blackbox.inputs import callback_text
-from scrapy_blackbox.outcomes import Reason
+from scrapy_blackbox.outcomes import BodyState, Reason
 from scrapy_blackbox.store.baseline import split_drop_name
 from scrapy_blackbox.store.queries import Recording, Row
 from scrapy_blackbox.store.reader import RecordingError, open_recording
@@ -26,6 +28,13 @@ FROM pages JOIN requests ON requests.id = pages.request_id
 WHERE pages.is_finished AND pages.callback_ms IS NOT NULL
 ORDER BY pages.id DESC
 """
+
+# Of a long list only so many items are used, and together the pages must not be larger.
+MAX_ITEMS_OF_PAGE = 10
+MAX_SIZE_OF_PAGES = 10_000_000
+
+# So many times more items are asked for, to find those that an earlier run knows.
+MANY_MORE = 10
 
 # (callback, item class)
 Kind = tuple[str, str]
@@ -85,10 +94,10 @@ def find_bad(
             items = _items(recording, page)
             for name, item_class in _fields_to_try(field, items, lost, names[-1]):
                 fitting = [i for i in items if item_class in (None, i.item_class)]
-                example = _lacking(run, page, fitting, name, known)
-                if example is None:
+                examples = _all_lacking(run, page, fitting, name, known)
+                if not examples:
                     continue
-                example = _with_body(recording, example)
+                example = _with_body(recording, examples[0])
                 if _is_best(example):
                     return example
                 if best is None or _usefulness(example) > _usefulness(best):
@@ -127,6 +136,91 @@ def find_good(bad: Example, earlier_runs: list[Run]) -> tuple[Example | None, bo
     return None, False
 
 
+def more_bad(
+    bad: Example, earlier_runs: list[Run], limit: int
+) -> list[tuple[Example, Any]]:
+    """Other items with the same problem, with the value that an earlier run knows."""
+    known = _fields_of_kinds([bad.run, *earlier_runs])
+
+    def choose(page: Row, items: list[_Item]) -> list[Example]:
+        fitting = [i for i in items if bad.item_class in (None, i.item_class)]
+        return _all_lacking(bad.run, page, fitting, bad.field, known)
+
+    found = _more(bad, choose, limit * MANY_MORE)
+    cache: Cache = {}
+    known_values = []
+    n_known = 0
+    for example in found:
+        # When there are enough, the others only take time.
+        is_enough = n_known >= limit
+        value = None if is_enough else _known_value(example, earlier_runs, cache)
+        n_known += value is not None
+        known_values.append((example, value))
+    # Those that an earlier run knows prove the most.
+    known_values.sort(key=lambda entry: entry[1] is None)
+    chosen = known_values[:limit]
+    loaded = _with_bodies(bad.run, [example for example, _ in chosen])
+    return list(zip(loaded, [value for _, value in chosen], strict=False))
+
+
+def more_good(bad: Example, limit: int) -> list[Example]:
+    """Items of the same run and callback that have the field."""
+
+    def choose(page: Row, items: list[_Item]) -> list[Example]:
+        return _all_filled(bad.run, page, items, bad)
+
+    return _with_bodies(bad.run, _more(bad, choose, limit))
+
+
+def _more(
+    bad: Example, choose: Callable[[Row, list[_Item]], list[Example]], limit: int
+) -> list[Example]:
+    """Items from the bad page and others of its callback whose body is saved.
+
+    Each page only gives some of them, so that a long list is not all there is.
+    """
+    found: list[Example] = []
+    own = (bad.page["request_id"], bad.position)
+    with open_recording(bad.run.path) as connection:
+        recording = Recording(connection)
+        for page in map(dict, connection.execute(PAGES)):
+            if len(found) >= limit:
+                break
+            is_same_callback = page["callback"] == bad.page["callback"]
+            if is_same_callback and page["body_state"] == BodyState.SAVED:
+                found += [
+                    example
+                    for example in choose(page, _items(recording, page))
+                    if (page["request_id"], example.position) != own
+                ][:MAX_ITEMS_OF_PAGE]
+    return found[:limit]
+
+
+def _with_bodies(run: Run, examples: list[Example]) -> list[Example]:
+    """The examples with their pages, until these are too large together."""
+    loaded: list[Example] = []
+    bodies: dict[str, str | None] = {}
+    with open_recording(run.path) as connection:
+        recording = Recording(connection)
+        for example in examples:
+            key = example.page["request_id"]
+            if key not in bodies:
+                if sum(len(body or "") for body in bodies.values()) > MAX_SIZE_OF_PAGES:
+                    break
+                bodies[key] = _with_body(recording, example).body
+            loaded.append(replace(example, body=bodies[key]))
+    return loaded
+
+
+def _known_value(example: Example, earlier_runs: list[Run], cache: Cache) -> Any:
+    for run in earlier_runs:
+        for page in _same_pages(run, example, cache):
+            item = _find_same(example, page)
+            if item is not None and not is_empty(item.data.get(example.field)):
+                return item.data[example.field]
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class _Item:
     item_class: str
@@ -159,10 +253,10 @@ def _fields_of_kinds(runs: Iterable[Run]) -> dict[Kind, set[str]]:
     return known
 
 
-def _lacking(
+def _all_lacking(
     run: Run, page: Row, items: list[_Item], field: str, known: dict[Kind, set[str]]
-) -> Example | None:
-    """The page as an example, if an item lacks the field.
+) -> list[Example]:
+    """An example for each item of the page that lacks the field.
 
     Other kinds of items never have it, and that is no problem.
     """
@@ -174,8 +268,9 @@ def _lacking(
     candidates = [item for item in items if should_have(item)]
     lacking = [item for item in candidates if is_empty(item.data.get(field))]
     if lacking:
-        example = _example(run, page, field, lacking[0], items)
-        return replace(example, n_lacking=len(lacking), n_items=len(candidates))
+        n_lacking, n_items = len(lacking), len(candidates)
+        examples = _examples(run, page, field, lacking, items)
+        return [replace(e, n_lacking=n_lacking, n_items=n_items) for e in examples]
     yields_field = any(
         name == page["callback"] and field in fields
         for (name, _), fields in known.items()
@@ -185,8 +280,8 @@ def _lacking(
         & set(json.loads(page["reasons_json"] or "[]"))
     )
     if not items and yields_field and has_no_item:
-        return Example(run, page, field, None)
-    return None
+        return [Example(run, page, field, None)]
+    return []
 
 
 def _usefulness(example: Example) -> tuple[bool, bool]:
@@ -205,50 +300,96 @@ def _with_body(recording: Recording, example: Example) -> Example:
     return replace(example, body=text)
 
 
-def _example(
-    run: Run, page: Row, field: str, item: _Item, items: list[_Item]
-) -> Example:
-    same_class = [each for each in items if each.item_class == item.item_class]
-    number = same_class.index(item)
-    neighbours = same_class[max(0, number - 1) : number + 2]
-    return Example(
-        run,
-        page,
-        field,
-        item.item_class,
-        item.position,
-        value=item.data.get(field),
-        data=item.data,
-        neighbours=[each.data for each in neighbours if each is not item],
-    )
+def _examples(
+    run: Run, page: Row, field: str, chosen: list[_Item], items: list[_Item]
+) -> list[Example]:
+    """Examples for the first of the chosen items, with their neighbours."""
+    by_class: dict[str, list[_Item]] = {}
+    numbers = {}
+    for item in items:
+        same_class = by_class.setdefault(item.item_class, [])
+        numbers[item.position] = len(same_class)
+        same_class.append(item)
+    found = []
+    for item in chosen[:MAX_ITEMS_OF_PAGE]:
+        number, same_class = numbers[item.position], by_class[item.item_class]
+        neighbours = same_class[max(0, number - 1) : number + 2]
+        found.append(
+            Example(
+                run,
+                page,
+                field,
+                item.item_class,
+                item.position,
+                value=item.data.get(field),
+                data=item.data,
+                neighbours=[each.data for each in neighbours if each is not item],
+            )
+        )
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class _EarlierPage:
+    """The items of a page in an earlier run."""
+
+    page: Row
+    items: list[_Item]
+    # How many items have a value, for each class, field and value
+    counts: Counter[tuple[str, str, str]]
+
+
+# For the file of a run and the request of a page. A list has many items on one page.
+Cache = dict[tuple[Path, str], list[_EarlierPage]]
 
 
 def _same_item(run: Run, bad: Example) -> Example | None:
     """The same item on the same page in another run, if it has the field there."""
-    try:
-        with open_recording(run.path) as connection:
-            recording = Recording(connection)
-            requests, is_same_page = recording.find([bad.address])
-            if not is_same_page:
-                return None
-            for request in reversed(requests):
-                last = recording.last_attempt(request)
-                page = recording.page(last)
-                if page is None or not _is_same_request(last, bad.page):
-                    continue
-                page |= {name: last[name] for name in ("callback", "key")}
-                items = _items(recording, page)
-                item = _find_same(bad, items)
-                if item is None or is_empty(item.data.get(bad.field)):
-                    continue
-                example = _example(run, page, bad.field, item, items)
-                example = _with_body(recording, example)
-                if example.body is not None:
-                    return example
-    except RecordingError:
-        # A damaged recording must not hide the others.
-        pass
+    for page in _same_pages(run, bad, {}):
+        item = _find_same(bad, page)
+        if item is None or is_empty(item.data.get(bad.field)):
+            continue
+        examples = _examples(run, page.page, bad.field, [item], page.items)
+        try:
+            (example,) = _with_bodies(run, examples)
+        except RecordingError:
+            # A damaged recording must not hide the others.
+            return None
+        if example.body is not None:
+            return example
     return None
+
+
+def _same_pages(run: Run, bad: Example, cache: Cache) -> list[_EarlierPage]:
+    """What another run knows about the page, its newest version first."""
+    key = (run.path, bad.page["request_id"])
+    if key not in cache:
+        try:
+            with open_recording(run.path) as connection:
+                cache[key] = _read_same_pages(Recording(connection), bad)
+        except RecordingError:
+            # A damaged recording must not hide the others.
+            cache[key] = []
+    return cache[key]
+
+
+def _read_same_pages(recording: Recording, bad: Example) -> list[_EarlierPage]:
+    requests, is_same_page = recording.find([bad.address])
+    found = []
+    for request in reversed(requests) if is_same_page else []:
+        last = recording.last_attempt(request)
+        page = recording.page(last)
+        if page is None or not _is_same_request(last, bad.page):
+            continue
+        page |= {name: last[name] for name in ("callback", "key")}
+        items = _items(recording, page)
+        counts = Counter(
+            (item.item_class, name, json.dumps(value))
+            for item in items
+            for name, value in item.data.items()
+        )
+        found.append(_EarlierPage(page, items, counts))
+    return found
 
 
 def _is_same_request(request: Row, page: Row) -> bool:
@@ -258,23 +399,25 @@ def _is_same_request(request: Row, page: Row) -> bool:
     return bool(request["method"] == page["method"] == "GET")
 
 
-def _find_same(bad: Example, items: list[_Item]) -> _Item | None:
+def _find_same(bad: Example, page: _EarlierPage) -> _Item | None:
     """The item with the most values of the bad one that only it has."""
-    fitting = [i for i in items if bad.item_class in (None, i.item_class)]
+    fitting = [i for i in page.items if bad.item_class in (None, i.item_class)]
     if len(fitting) == 1 and not bad.neighbours:
         return fitting[0]
-    if not any(not is_empty(value) for value in bad.data.values()):
+    if all(map(is_empty, bad.data.values())):
         # The bad page has no item, or only an empty one, so any with the field will do.
         return next((i for i in fitting if not is_empty(i.data.get(bad.field))), None)
+    # Only the values that a single item has
+    telling = {
+        name: value
+        for name, value in bad.data.items()
+        if name != bad.field
+        and not is_empty(value)
+        and page.counts[bad.item_class or "", name, json.dumps(value)] == 1
+    }
 
     def count_equal(item: _Item) -> int:
-        return sum(
-            not is_empty(value)
-            and item.data.get(name) == value
-            and sum(each.data.get(name) == value for each in fitting) == 1
-            for name, value in bad.data.items()
-            if name != bad.field
-        )
+        return sum(item.data.get(name) == value for name, value in telling.items())
 
     best = max(fitting, key=count_equal, default=None)
     return best if best is not None and count_equal(best) else None
@@ -299,11 +442,18 @@ def _similar_item(run: Run, bad: Example) -> Example | None:
 
 def _filled(recording: Recording, run: Run, page: Row, bad: Example) -> Example | None:
     """The page as an example, if an item has the field and the body is saved."""
-    items = _items(recording, page)
-    for item in items:
-        is_same_class = bad.item_class in (None, item.item_class)
-        if is_same_class and not is_empty(item.data.get(bad.field)):
-            example = _example(run, page, bad.field, item, items)
-            example = _with_body(recording, example)
-            return None if example.body is None else example
-    return None
+    examples = _all_filled(run, page, _items(recording, page), bad)
+    if not examples:
+        return None
+    example = _with_body(recording, examples[0])
+    return None if example.body is None else example
+
+
+def _all_filled(run: Run, page: Row, items: list[_Item], bad: Example) -> list[Example]:
+    filled = [
+        item
+        for item in items
+        if bad.item_class in (None, item.item_class)
+        and not is_empty(item.data.get(bad.field))
+    ]
+    return _examples(run, page, bad.field, filled, items)

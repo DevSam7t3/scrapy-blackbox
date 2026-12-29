@@ -32,6 +32,10 @@ What differs inside of div.product  (- good page, + bad page):
     h1.name
 -   p.price   <- here
 +   p.cost   <- here
+
+Suggestion: response.css(".cost::text").get()
+  It finds a value in all 21 saved pages that were tried without it.
+  In 20 it matches that of an earlier run.
 ```
 
 - The bad page is the newest one of the run that lacks the field, or the one whose URL you
@@ -45,7 +49,33 @@ What differs inside of div.product  (- good page, + bad page):
 - **The cause is likely, not certain.** If the pages do not show it, for example because the
   spider calculates the value, the answer is "unknown".
 
-The answers mean:
+### The suggested selector
+
+If the bad page has the value, `diff` looks for a selector that gets it, and tries it on up to
+20 other items without the field and 20 with it. **A wrong suggestion is worse than none.** So
+there is only one if
+
+- it never finds a wrong value, as far as the right one is known from an earlier run or from
+  the pages that still work,
+- at least one known value proves that it is right, and
+- it finds something for at least 80% of the items without the field.
+
+It prefers names that say what an element is, such as `itemprop`, a class like `price-now`, or
+the label of a table row. It avoids names that a tool seems to have made, such as `css-1x9k`,
+or that only one product has, such as `price-123456`.
+
+- On a list, the selector belongs in the loop over the items, so it starts with `item`.
+- For JSON it suggests a path for `response.jmespath()`, but not inside of lists.
+- If some pages still have the old form, it says so. Then keep the old selector for them.
+- If only pages that still work prove it, it says that nobody knows the right values of the
+  others. Then look closely at what `replay` finds.
+- There is none for fields with a list or a dict, for the old price in a sale, or if the loop
+  itself finds no items.
+
+Put it in your spider, and check it with [`replay`](replay.md) on all saved pages. With `--json`,
+`suggestion.code` is the line to copy.
+
+### What the answers mean
 
 | Likely cause | What the pages show |
 |---|---|
