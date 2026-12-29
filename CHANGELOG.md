@@ -5,6 +5,11 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
+The first release that is not an alpha. It has everything of the alpha releases below, and
+opens their recordings.
+
 ### Added
 
 - Documentation pages in `docs/`, with an example for every setting, metadata key and
@@ -132,7 +137,8 @@ The first alpha. Replay is not available yet.
   pages of each callback is kept.
 - `meta`, dates, decimals, tuples and item objects are saved with their types.
 
-[Unreleased]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.4.0a1...HEAD
+[Unreleased]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.4.0a1...v0.4.0
 [0.4.0a1]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.3.0a1...v0.4.0a1
 [0.3.0a1]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.2.0a2...v0.3.0a1
 [0.2.0a2]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.2.0a1...v0.2.0a2

@@ -2,12 +2,12 @@
 
 ## What it costs
 
-- The recorder remembers every request that waits in the queue, about 500 bytes for
-  each with a short URL, also with `JOBDIR`. A queue of a million requests needs
-  about 500 MB more.
-- Recording costs 1 to 4 ms of processor time for each page. If the site answers in
-  250 ms, a crawl with 16 requests at once takes up to about 6% longer. It matters
-  more if pages arrive faster than the spider can parse them.
+- The recorder remembers every request that waits in the queue, also with `JOBDIR`. Each
+  needs about 500 bytes at the levels `none` and `failures`, and about 1,000 at `events` and
+  `full`. So a queue of a million requests needs 500 MB to 1 GB more.
+- Recording costs 1 to 4 ms of processor time for each page. In a test with 45 pages a second,
+  the crawl took 5 to 7% longer. A crawl that waits for a download delay hardly gets slower,
+  and one that is busy with parsing all the time gets slower by up to 25%.
 - It is tested on Linux and macOS, but not on Windows.
 
 ## Disk space

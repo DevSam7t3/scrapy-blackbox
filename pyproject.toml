@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "scrapy-blackbox"
-version = "0.4.0a1"
+version = "0.4.0"
 description = "A flight recorder for Scrapy spiders: record a crawl, and find out why an item is missing."
 readme = "README.md"
 license = "MIT"
@@ -13,7 +13,7 @@ requires-python = ">=3.11"
 dependencies = ["itemadapter", "scrapy>=2.20"]
 keywords = ["crawling", "debugging", "scraping", "scrapy"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Framework :: Scrapy",
     "Intended Audience :: Developers",
