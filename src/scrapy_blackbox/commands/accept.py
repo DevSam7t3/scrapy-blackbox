@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scrapy_blackbox.commands.common import FINE, CommandError, Context
 from scrapy_blackbox.inputs import callback_text
-from scrapy_blackbox.store.baseline import write_accepted_run
+from scrapy_blackbox.store.accepted import write_accepted
 from scrapy_blackbox.store.protection import ENOUGH_ITEMS
 from scrapy_blackbox.store.runs import Status, find_baseline, list_runs
 from scrapy_blackbox.text import json_text, one_line
@@ -19,7 +19,7 @@ def accept(context: Context, arguments: list[str]) -> int:
     if not candidates or candidates[0].status is not Status.FINISHED:
         raise CommandError(f"{spider} has no such run that ended normally")
     run = candidates[0]
-    write_accepted_run(run.path.parent, run.id)
+    write_accepted(run.path.parent, run.id, run.kind)
 
     normal = find_baseline(list_runs(run.path.parent)).rates
     if context.options.json:
@@ -48,4 +48,6 @@ def accept(context: Context, arguments: list[str]) -> int:
         print(one_line(f"Watched from now on in {text}"))
     for item_class, number in sorted(run.item_numbers().items()):
         print(one_line(f"Normal number of items from now on: {number} {item_class}"))
+    if run.kind not in ("{}", "null"):
+        print("These numbers are for crawls with the same arguments as that run.")
     return FINE

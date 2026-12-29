@@ -7,6 +7,7 @@ teach people to ignore all of them.
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass
@@ -137,23 +138,24 @@ def are_all_counted(
 ) -> bool:
     """Whether Scrapy does not know of more items than the recorder.
 
-    The recorder does not count the items of ``start()`` and of requests that are not
-    recorded, and it can be turned off during the crawl.
+    The recorder only counts what callbacks yield to requests that are recorded, and it
+    can be turned off during the crawl.
     """
-    n_scraped = stats.get("item_scraped_count", 0)
+    numbers = [stats.get(f"item_{what}_count", 0) for what in ("scraped", "dropped")]
     n_counted = sum(count.items for count in counts.values())
-    return isinstance(n_scraped, int) and n_scraped <= n_counted
+    return all(isinstance(n, int) for n in numbers) and sum(numbers) <= n_counted
 
 
-def meaningful_arguments(spider_args: Any) -> Any:
-    """What must be the same in two crawls to compare them. None if it is not known."""
+def kind_of_crawl(spider_args: Any) -> str:
+    """The arguments as a text. Only crawls with the same one can be compared."""
     if not isinstance(spider_args, dict):
-        return None
-    return {
+        return "null"
+    arguments = {
         name: value
         for name, value in spider_args.items()
         if name not in ARGUMENTS_WITHOUT_MEANING
     }
+    return json.dumps(arguments, sort_keys=True)
 
 
 def describe_few_items(item_class: str, items: int) -> str:

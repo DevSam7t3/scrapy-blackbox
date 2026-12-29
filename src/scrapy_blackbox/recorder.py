@@ -71,14 +71,14 @@ from scrapy_blackbox.run_info import describe_run
 from scrapy_blackbox.selection import Selector, failure_reasons, initial_body_state
 from scrapy_blackbox.store.baseline import drop_name
 from scrapy_blackbox.store.item_counts import (
+    ItemHistory,
     are_all_counted,
     count_items,
-    meaningful_arguments,
+    kind_of_crawl,
 )
 from scrapy_blackbox.store.runs import (
     DROPPED_FIELD,
     FEW_ITEMS,
-    Run,
     clean_folder,
     find_baseline,
     find_item_history,
@@ -148,7 +148,7 @@ class Recorder:
         self._selector = Selector(self._config.first_n)
         self._field_stats = FieldStats()
         self._watcher = FieldWatcher()
-        self._earlier_runs: list[Run] = []
+        self._item_history = ItemHistory()
         self._save_field_stats_at = monotonic() + 1
 
         self.is_on = False
@@ -207,14 +207,12 @@ class Recorder:
         run_id = f"{now:%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
         try:
             folder = recordings_folder(self._config) / folder_name(spider.name)
-            self._earlier_runs = self._find_earlier_runs(folder)
-            if self._config.watch_fields:
-                self._watcher = FieldWatcher(find_baseline(self._earlier_runs))
+            self._run = {"run_id": run_id, "started_at": now.isoformat()}
+            self._run |= describe_run(self._crawler, spider, self._redactor)
+            self._learn_from_earlier_runs(folder)
             path = folder / f"{run_id}.db"
             self._writer = RunWriter(path, self._buffer_size)
             self._journal = Journal(self._writer, self._redactor, self._count)
-            self._run = {"run_id": run_id, "started_at": now.isoformat()}
-            self._run |= describe_run(self._crawler, spider, self._redactor)
             self._journal.save_run(self._run)
         except Exception:
             self._count("internal_errors")
@@ -357,19 +355,47 @@ class Recorder:
         except Exception:
             self.note_internal_error()
 
-    def _find_earlier_runs(self, folder: Path) -> list[Run]:
-        is_needed = self._config.watch_fields or self._config.watch_items
-        return list_finished_runs(folder) if is_needed else []
+    def _learn_from_earlier_runs(self, folder: Path) -> None:
+        """Find out what is normal. An error must not keep this run from being saved."""
+        config = self._config
+        if not (config.watch_fields or config.watch_items):
+            return
+        try:
+            runs = list_finished_runs(folder)
+            if config.watch_fields:
+                self._watcher = FieldWatcher(find_baseline(runs))
+            if config.watch_items:
+                kind = self._kind_of_crawl()
+                # A damaged file of accept is only reported once.
+                warns = not config.watch_fields
+                self._item_history = find_item_history(runs, kind, warns=warns)
+                if runs and all(run.kind != kind for run in runs):
+                    logger.info(
+                        "No earlier run had the same arguments, so nobody knows how "
+                        "many items are normal."
+                    )
+        except Exception:
+            self.note_internal_error()
+
+    def _kind_of_crawl(self) -> str:
+        spider_args = self._run["spider_args"]
+        if spider_args is None:
+            return kind_of_crawl(None)
+        # As they are saved, with all secrets hidden.
+        return kind_of_crawl(self._encoder.fields(spider_args).data)
 
     def _report_losses(self, reason: str) -> None:
         """Warn about what earlier runs had, and this one has not."""
         n_fields = self._report_dropped_fields() if self._config.watch_fields else 0
-        is_countable = self._config.watch_items and self._has_all_items(reason)
-        n_classes = self._report_few_items() if is_countable else 0
+        is_checked = self._config.watch_items and self._has_all_items(reason)
+        n_classes = self._report_few_items() if is_checked else 0
         if n_fields or n_classes:
+            # With the run, since a newer one can be a crawl with other arguments.
             logger.warning(
-                "If this is right, tell the recorder: scrapy blackbox accept %s",
+                "If this is right, tell the recorder: "
+                "scrapy blackbox accept %s --run %s",
                 self._run["spider"],
+                self._run["run_id"],
             )
         if n_classes:
             logger.warning(
@@ -379,30 +405,17 @@ class Recorder:
 
     def _has_all_items(self, reason: str) -> bool:
         """Whether the number of items says something about the site."""
-        is_part = reason != "finished" or self._crawler.settings.get("JOBDIR")
+        if reason != "finished" or self._crawler.settings.get("JOBDIR"):
+            return False
         stats, counts = self._crawler.stats.get_stats(), self._field_stats.counts()
-        return not is_part and are_all_counted(stats, counts)
+        if self.is_on and are_all_counted(stats, counts):
+            return True
+        logger.info("Not all items were counted, so their number is not checked.")
+        return False
 
     def _report_few_items(self) -> int:
         """Warn about classes of items that are much rarer than normally."""
-        spider_args = self._run["spider_args"]
-        if spider_args is not None:
-            # As they are saved, with all secrets hidden.
-            spider_args = self._encoder.fields(spider_args).data
-        history = find_item_history(
-            self._earlier_runs,
-            spider_args,
-            # The search for normal fields has already warned about a damaged file.
-            warns=not self._config.watch_fields,
-        )
-        wanted = meaningful_arguments(spider_args)
-        others = [meaningful_arguments(run.spider_args) for run in self._earlier_runs]
-        if others and wanted not in others:
-            logger.info(
-                "No earlier run had the same arguments, so nobody knows whether the "
-                "number of items is normal."
-            )
-        drops = history.find_drops(count_items(self._field_stats.counts()))
+        drops = self._item_history.find_drops(count_items(self._field_stats.counts()))
         for drop in drops:
             self._crawler.stats.set_value(f"{FEW_ITEMS}{drop.item_class}", drop.items)
             logger.warning("%s.", one_line(str(drop)))

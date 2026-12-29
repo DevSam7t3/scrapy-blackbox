@@ -7,7 +7,7 @@ from scrapy_blackbox.store.item_counts import (
     ItemHistory,
     are_all_counted,
     count_items,
-    meaningful_arguments,
+    kind_of_crawl,
 )
 from scrapy_blackbox.store.protection import FillCounts
 
@@ -108,9 +108,27 @@ def test_the_items_of_all_callbacks_are_added_up() -> None:
     assert not are_all_counted({"item_scraped_count": "x"}, counts)
 
 
+def test_dropped_items_were_yielded_too() -> None:
+    counts = {("a", "Book"): FillCounts(83)}
+    stats = {"item_scraped_count": 5, "item_dropped_count": 395}
+
+    assert not are_all_counted(stats, counts)
+
+
+def test_the_accepted_run_counts_although_it_looks_broken() -> None:
+    runs = [CountedRun(1, {"Book": 100}), CountedRun(2, {}, is_accepted=True)]
+
+    assert not ItemHistory(runs).find_drops({})
+
+
 @pytest.mark.parametrize(
-    ("spider_args", "expected"),
-    [({"_job": "a1", "x": "1"}, {"x": "1"}), ({}, {}), (None, None), ([1], None)],
+    ("spider_args", "kind"),
+    [
+        ({"x": "1", "_job": "a1", "b": "2"}, '{"b": "2", "x": "1"}'),
+        ({}, "{}"),
+        (None, "null"),
+        ([1], "null"),
+    ],
 )
-def test_arguments_without_a_meaning(spider_args: object, expected: object) -> None:
-    assert meaningful_arguments(spider_args) == expected
+def test_the_kind_of_a_crawl(spider_args: object, kind: str) -> None:
+    assert kind_of_crawl(spider_args) == kind

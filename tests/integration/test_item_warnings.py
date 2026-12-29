@@ -13,9 +13,16 @@ from typing import Any, ClassVar
 
 import pytest
 from scrapy import Request
+from scrapy.exceptions import DropItem
 from scrapy.http import Response
 
+from scrapy_blackbox.limits import LimitStep
 from scrapy_blackbox.recorder import Recorder
+from scrapy_blackbox.store.runs import (
+    MAX_KINDS_TO_PROTECT,
+    _runs_with_normal_counts,
+    list_runs,
+)
 from tests.commands import execute
 from tests.conftest import Crawl
 from tests.crawling import SiteSpider, offline
@@ -166,6 +173,60 @@ def test_arguments_that_are_the_same_crawl(
     assert run(0)[1][KEY] == 0
 
 
+def test_accept_is_for_one_kind_of_crawl(
+    run: Run, call_with: Callable[..., None], tmp_path: Path, capsys: Any
+) -> None:
+    def crawl_all(*numbers: int) -> list[bool]:
+        found = []
+        for category, number in enumerate(numbers):
+            call_with(f"c={category}")
+            found.append(KEY in run(number)[1])
+        return found
+
+    crawl_all(100, 100, 100)
+    assert crawl_all(0, 0, 100) == [True, True, False]
+    # The newest run belongs to another category, so the hint names the right one.
+    execute(tmp_path, "accept", "site", "--run", "2020-03")
+    assert "with the same arguments" in capsys.readouterr().out
+
+    assert crawl_all(0, 0, 100) == [False, True, False]
+    execute(tmp_path, "accept", "site", "--run", "2020-07")
+    assert crawl_all(0, 0, 0) == [False, False, True]
+
+
+def test_the_runs_of_each_kind_of_crawl_are_kept(
+    run: Run, call_with: Callable[..., None], tmp_path: Path
+) -> None:
+    paths = {}
+    for category in "ab":
+        call_with(f"c={category}")
+        paths[category] = run(100)[0]
+        assert run(0)[1][KEY] == 0
+    call_with()
+    for _ in range(4):
+        run(100, BLACKBOX_KEEP_RUNS=1)
+    assert all(path.exists() for path in paths.values())
+
+    # Nothing is missing any more in the category that was accepted.
+    execute(tmp_path, "accept", "site", "--run", "2020-01")
+    runs = list_runs(paths["a"].parent)
+    protected = {Path(str(run)).stem for run in _runs_with_normal_counts(runs)}
+    assert protected == {"2020-02", "2020-03"}
+
+
+def test_kinds_of_crawls_that_nobody_uses_any_more(
+    run: Run, call_with: Callable[..., None]
+) -> None:
+    for category in range(MAX_KINDS_TO_PROTECT + 2):
+        call_with(f"c={category}")
+        run(100)
+        path, _ = run(0)
+
+    protected = _runs_with_normal_counts(list_runs(path.parent))
+
+    assert len(protected) == 2 * MAX_KINDS_TO_PROTECT
+
+
 def test_a_spider_that_always_stops_at_a_limit(run: Run) -> None:
     for _ in range(3):
         run(100, CLOSESPIDER_ITEMCOUNT=50)
@@ -213,12 +274,71 @@ def test_an_error_in_the_check_does_not_harm_the_recording(
     )
 
 
-def test_items_that_were_not_counted(run: Run) -> None:
-    run(100)
+class DropAll:
+    def process_item(self, item: Any) -> Any:
+        raise DropItem("known already")
 
-    assert KEY not in run(100, BLACKBOX_RECORD="none")[1]
+
+@pytest.mark.parametrize("pipelines", [{}, {DropAll: 1}])
+def test_items_that_were_not_counted(
+    run: Run, caplog: pytest.LogCaptureFixture, pipelines: dict[Any, int]
+) -> None:
+    run(100)
+    settings = {"BLACKBOX_RECORD": "none", "ITEM_PIPELINES": pipelines}
+    with caplog.at_level(logging.INFO, "scrapy_blackbox"):
+        assert KEY not in run(100, **settings)[1]
+
+    assert "Not all items were counted" in caplog.text
     # That run does not say that no items are normal.
     assert run(0)[1][KEY] == 0
+
+
+class FailAll:
+    def process_item(self, item: Any) -> Any:
+        raise ValueError("a mistake in the pipeline")
+
+
+def test_a_recorder_that_was_turned_off(
+    run: Run, crawl: Crawl, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class PageSpider(ListSpider):
+        """One item on each page, so that the recorder stops in the middle."""
+
+        n_items = 1
+
+        async def start(self) -> AsyncIterator[Any]:
+            for number in range(50):
+                yield Request(f"http://shop.example/{number}")
+
+    for _ in range(3):
+        run(100)
+    stop = LimitStep.EVERYTHING
+    monkeypatch.setattr("scrapy_blackbox.recorder.limit_step", lambda *_: stop)
+
+    # Scrapy does not count items with an error, so it cannot tell either.
+    settings = {"ITEM_PIPELINES": {FailAll: 1}, "CONCURRENT_REQUESTS": 1}
+    result = crawl(PageSpider, recorder_settings(tmp_path) | offline() | settings)
+
+    assert result.stats["response_received_count"] == 50
+    assert KEY not in result.stats
+
+
+def test_a_class_name_cannot_control_the_terminal(
+    crawl: Crawl, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    item_class = type("Item\x1b[31m\nWARNING", (dict,), {})
+
+    class OddSpider(ListSpider):
+        def parse(self, response: Response) -> Iterator[Any]:
+            for item in super().parse(response):
+                yield item_class(item)
+
+    settings = recorder_settings(tmp_path) | offline()
+    crawl(OddSpider, settings)
+    crawl(type("Empty", (OddSpider,), {"n_items": 0}), settings)
+
+    text = next(text for text in warnings_in(caplog) if "yielded no" in text)
+    assert text.isprintable()
 
 
 def test_a_part_of_a_crawl_does_not_count_as_normal(run: Run, tmp_path: Path) -> None:

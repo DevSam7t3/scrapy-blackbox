@@ -10,7 +10,7 @@ suddenly empty in many items, the crawl ends with a warning:
 
 ```text
 "price" was filled in 3% of 812 ProductItem items of parse_product, normally in 98%.
-If this is right, tell the recorder: scrapy blackbox accept shop
+If this is right, tell the recorder: scrapy blackbox accept shop --run 20261227-091502-3f2a1c
 ```
 
 - A field is watched if it was filled in at least 95% of the items of a run with at least
@@ -36,7 +36,7 @@ Then the crawl ends with this warning:
 
 ```text
 The crawl yielded no ProductItem items, normally at least 812.
-If this is right, tell the recorder: scrapy blackbox accept shop
+If this is right, tell the recorder: scrapy blackbox accept shop --run 20261227-091502-3f2a1c
 ```
 
 - **No items** of a class: the warning comes after a single earlier crawl, if it had at least
@@ -54,9 +54,11 @@ If this is right, tell the recorder: scrapy blackbox accept shop
   runs for each of them, so 15. For one kind of crawl it must be at least 3.
 - If a script starts the crawl, its arguments are not known, and all such crawls are compared
   with each other. Use another spider name for each kind of crawl, or turn this off.
-- Some crawls are not checked, and do not count as normal either: with `JOBDIR`, since they
-  can be a part of another one, and if some items were not counted. These are the ones that
-  `start()` yields, and those of requests with the level `none`.
+- Crawls with `JOBDIR` are not checked, since they can be a part of another one.
+- Only what callbacks yield is counted. If a crawl has other items too, its number is not
+  checked, and the log says so. Such items come from `start()`, from a spider middleware, or
+  from requests with the level `none`, or a recording has reached its size limit. Items of a
+  class without fields are not checked either.
 - A crawl that was stopped, for example by `CLOSESPIDER_TIMEOUT`, is not checked. It counts as
   normal only if all good ones were stopped.
 - Scrapy's statistics have the number of warnings in `blackbox/item_warnings`, and the number
@@ -69,4 +71,5 @@ broken selector with `scrapy blackbox runs`, and repair it with
 ## If the change is right
 
 If the site really changed, `scrapy blackbox accept <spider>` makes the newest run the new
-normal for both warnings, or the one that you name with `--run`.
+normal for both warnings, or the one that you name with `--run`. The number of items is only
+accepted for crawls with the same arguments, so repeat it for each of them.
