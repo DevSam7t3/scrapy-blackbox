@@ -15,8 +15,8 @@ and [Semantic Versioning](https://semver.org/).
 
 - More names of old prices are recognised, such as `oldprice` and `old-price-label`, so that
   `diff` does not take the price before a sale for the new one.
-- `diff` can suggest a selector that goes by a label with special spaces, such as `&nbsp;`, or by such a
-  key in JSON.
+- `diff` can suggest a selector that goes by a label with special spaces, such as `&nbsp;`,
+  or by such a key in JSON.
 
 ## [0.5.0] - 2026-12-29
 

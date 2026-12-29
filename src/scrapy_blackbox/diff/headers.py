@@ -30,10 +30,15 @@ class HeaderChange:
     bad: str
 
     @property
-    def is_check_for_robots(self) -> bool:
-        # A header that is sent twice has two parts.
-        parts = {part.strip().casefold() for part in self.bad.split(",")}
-        return not parts.isdisjoint(CHECKS_FOR_ROBOTS.get(self.name, ()))
+    def robot_check(self) -> str:
+        """The word that announces a check for robots on the bad page only, or nothing.
+
+        It is one of the known words, and never other text that a website sends.
+        """
+        known = CHECKS_FOR_ROBOTS.get(self.name, set())
+        if known & _parts(self.good):
+            return ""
+        return next(iter(sorted(known & _parts(self.bad))), "")
 
 
 def compare_headers(good: Example, bad: Example) -> list[HeaderChange]:
@@ -49,8 +54,13 @@ def compare_headers(good: Example, bad: Example) -> list[HeaderChange]:
         for each in changes
         if _normal(each.good) != _normal(each.bad)
         # The settings of the recorder changed, and not the site.
-        and REDACTED not in (each.good, each.bad)
+        and REDACTED not in each.good + each.bad
     ]
+
+
+def _parts(value: str) -> set[str]:
+    """A header that is sent twice has two parts."""
+    return {part.strip().casefold() for part in value.split(",")}
 
 
 def _normal(value: str) -> str:
@@ -65,7 +75,7 @@ def _headers(example: Example) -> dict[str, str] | None:
     """
     try:
         saved = json.loads(example.page.get("headers_json") or "null")
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(saved, dict):
         return None

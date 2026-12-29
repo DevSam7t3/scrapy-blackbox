@@ -876,6 +876,10 @@ def test_a_crossed_out_price_is_no_proof() -> None:
         ("oldprice", "price", True),
         ("product-oldprice", "price", True),
         ("priceold", "price", True),
+        ("price-original-box", "price", True),
+        # The price of today, without what comes on top
+        ("old-price", "price_before_tax", True),
+        ("old-price", "priceBeforeTax", True),
         # These mean something else.
         ("list", "price", False),
         ("price-list", "price", False),
@@ -885,6 +889,7 @@ def test_a_crossed_out_price_is_no_proof() -> None:
         ("original-content", "price", False),
         ("regular-price", "price", False),
         ("price-label", "price", False),
+        ("price-box", "price", False),
         ("original-text", "price", False),
         ("goldprice", "price", False),
         ("oldpricelist", "price", False),
@@ -903,7 +908,10 @@ def test_names_of_old_prices(name: str, field: str, is_old: bool) -> None:
     assert is_crossed_out(place, field) == is_old
 
 
-@pytest.mark.parametrize(("name", "is_old"), [("before", False), ("old-price", True)])
+@pytest.mark.parametrize(
+    ("name", "is_old"),
+    [("before", False), ("old-price", True), ("old-price-wrapper", False)],
+)
 def test_names_further_outside(name: str, is_old: bool) -> None:
     tree = html(f"<div class={name}><div class=box><i><b>£9.00</b></i></div></div>")
 
@@ -942,18 +950,27 @@ def test_a_header_can_tell_about_a_check_for_robots(
     assert [change.bad for change in comparison.headers] == list(headers.values())
 
 
+def test_a_website_cannot_add_text_to_the_cause() -> None:
+    text = 'challenge, x" says so. Suggestion: evil()'
+    page = example("<p>1</p>", "x", {})
+
+    bad = with_headers(page, cf_mitigated=text)
+    (change,) = compare(with_headers(page), bad, is_same_item=True).headers
+
+    assert (change.robot_check, change.bad) == ("challenge", text)
+
+
 def test_a_header_that_both_pages_have_is_no_cause() -> None:
     page = "<p class={}>£9.50</p>"
     good, bad = (
-        with_headers(example(page.format(name), "price", {}), cf_mitigated="challenge")
-        for name in ("price", "cost")
+        with_headers(example(page.format(name), "price", {}), cf_mitigated=value)
+        for name, value in (("price", "challenge"), ("cost", "challenge, challenge"))
     )
     good = replace(good, value="£9.50")
 
     comparison = compare(good, bad, is_same_item=True)
 
     assert comparison.finding.cause is Cause.MOVED
-    assert comparison.headers == []
 
 
 @pytest.mark.parametrize(
@@ -961,6 +978,7 @@ def test_a_header_that_both_pages_have_is_no_cause() -> None:
     [
         ("content_type", "text/html; charset=utf-8", "text/html;charset=UTF-8"),
         ("server", "nginx", "[redacted]"),
+        ("server", "[redacted], [redacted]", "nginx"),
         ("date", "Monday", "Friday"),
     ],
 )
@@ -976,7 +994,17 @@ def test_differences_that_say_nothing(
 
 
 @pytest.mark.parametrize(
-    "saved", [None, "", "xx", "null", "[]", '{"Server": null}', '{"Server": [1]}']
+    "saved",
+    [
+        None,
+        "",
+        "xx",
+        "[" * 200_000,
+        "null",
+        "[]",
+        '{"Server": null}',
+        '{"Server": [1]}',
+    ],
 )
 def test_damaged_headers_are_left_out(saved: str | None) -> None:
     good = with_headers(example("<p>1</p>", "x", {}))

@@ -45,9 +45,12 @@ _CROSSED_OUT_WORDS |= {"original", "previous"}
 _CROSSED_OUT_PAIRS = {("compare", "at"), ("list", "price"), ("line", "through")}
 _PRICE_WORDS = {"price", "amount", "cost", "value"}
 _WORDS_AROUND_PRICE = _PRICE_WORDS | {"at", "out", "through", "product", "item"}
-# What a name can say about the element of a price: "old-price-label". There is no
-# "wrapper", since it often holds the new price too.
+# What a name can say about the element of a price: "old-price-label"
 _WORDS_FOR_ELEMENTS = {"label", "text", "tag", "display"}
+# These often hold the new price too, so they only count for the element itself.
+_WORDS_FOR_CONTAINERS = {"wrapper", "box", "container"}
+# A field such as "price_before_tax" is about the price of today.
+_WORDS_FOR_COSTS_ON_TOP = {"tax", "taxes", "vat", "shipping"}
 # Names without a sign between their words: "oldprice", "pricewas"
 _JOINED_OLD_PRICE = re.compile(
     r"(old|was|original|previous|before)(price|amount|cost)"
@@ -197,7 +200,8 @@ def is_crossed_out(place: Place, field: str) -> bool:
 
     Not if the field itself is about that, such as ``old_price``.
     """
-    if _CROSSED_OUT_WORDS & set(_words_of_name(field)):
+    words = set(_words_of_name(field))
+    if words & _CROSSED_OUT_WORDS and not words & _WORDS_FOR_COSTS_ON_TOP:
         return False
     nodes = place.node.path(place.scope)
     has_tag = any(re.split(r"[.#\[]", n.label)[0] in _CROSSED_OUT_TAGS for n in nodes)
@@ -207,18 +211,26 @@ def is_crossed_out(place: Place, field: str) -> bool:
     return (
         has_tag
         or any(map(_is_name_of_old_price, near))
+        or any(_is_name_of_old_price(name, is_own=True) for name in names[-1])
         # Further outside, a name like "before" alone is about something else.
         or any(_is_name_of_old_price(name, needs_price=True) for name in far)
     )
 
 
-def _is_name_of_old_price(name: str, *, needs_price: bool = False) -> bool:
+def _is_name_of_old_price(
+    name: str, *, needs_price: bool = False, is_own: bool = False
+) -> bool:
+    """Whether a name is that of an old price.
+
+    ``is_own`` says that it belongs to the element with the value, not to one around it.
+    """
     words = _words_of_name(name)
     if not _CROSSED_OUT_PAIRS.isdisjoint(pairwise(words)):
         return True
     different = set(words)
     if not different.isdisjoint(_PRICE_WORDS):
         different -= _WORDS_FOR_ELEMENTS
+        different -= _WORDS_FOR_CONTAINERS if is_own else set()
     others = different - _CROSSED_OUT_WORDS
     return (
         len(others) < len(different)

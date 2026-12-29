@@ -84,7 +84,7 @@ class Comparison:
 def compare(good: Example, bad: Example, *, is_same_item: bool) -> Comparison:
     good_tree, bad_tree = _tree(good), _tree(bad)
     headers = compare_headers(good, bad)
-    if any(header.is_check_for_robots for header in headers):
+    if any(header.robot_check for header in headers):
         finding = Finding(Cause.ROBOT_CHECK)
     else:
         finding = _find_cause(good, good_tree, bad, bad_tree, is_same_item=is_same_item)

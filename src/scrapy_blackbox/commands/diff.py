@@ -284,10 +284,10 @@ def _cause_text(comparison: Comparison) -> str:
                 "robots, or the site was rebuilt. Open it with show --open."
             )
         case Cause.ROBOT_CHECK:
-            header = next(h for h in comparison.headers if h.is_check_for_robots)
+            header = next(h for h in comparison.headers if h.robot_check)
             return (
                 "the site wanted to check for robots and sent another page. Its header "
-                f'"{header.name}: {one_line(header.bad)}" says so. The selector may '
+                f'"{header.name}: {header.robot_check}" says so. The selector may '
                 "still be right."
             )
         case Cause.NOT_FOUND:
