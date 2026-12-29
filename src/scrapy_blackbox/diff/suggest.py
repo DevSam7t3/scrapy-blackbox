@@ -1,15 +1,16 @@
 """Suggests a selector for a value that has moved, and tries it on the saved pages.
 
-A selector that only fits one page is of no use, so each candidate has to work on other
-pages with the same problem too. If none does, there is no suggestion.
+A wrong suggestion is worse than none. So each query is tried on other items too, both
+without the field and with it. One wrong value rules it out, and there must be at least
+one item whose right value is known from somewhere else.
 """
 
 from __future__ import annotations
 
-import json
-import re
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum, auto
+from itertools import groupby
 from typing import Any
 
 from parsel import Selector
@@ -18,72 +19,46 @@ from scrapy_blackbox.diff.examples import Example
 from scrapy_blackbox.diff.scope import find_scope
 from scrapy_blackbox.diff.search import (
     Place,
+    equals_value,
     find_value,
-    is_value,
+    has_value,
     looks_like,
-    words_of,
 )
-from scrapy_blackbox.diff.tree import Node, one_space, parse
+from scrapy_blackbox.diff.selectors import Query, candidates
+from scrapy_blackbox.diff.tree import MAX_TEXT, Node, one_space, parse
+from scrapy_blackbox.text import without_tags
 
-# A suggestion must work on at least this share of the pages.
-MIN_SHARE = 0.8
-
-# With so many pages it is no coincidence that all have the same text, such as "Buy".
-MANY_PAGES = 3
-
-MAX_ANCESTORS = 4
-MAX_CANDIDATES = 60
-MAX_LABEL_LENGTH = 40
-
-# Attributes that say what an element is, better than its look does
-MEANINGFUL_ATTRIBUTES = ("itemprop", "property", "data-testid", "name")
-
-_NAME = re.compile(r"-?[A-Za-z_][\w-]*")
-
-# Made by a tool, so the next version of the site has others.
-_GENERATED = re.compile(
-    r"^(css|sc|jss|emotion|svelte|makeStyles|Mui)-?\w*\d|__\w{5,}$|^[a-z]{1,2}\d\w*$"
-    r"|(?=\w*\d)(?=\w*[a-z])(?=\w*[A-Z])\w{6,}$"
-)
-
-# These say how an element looks, and many others have them too.
-_LAYOUT = re.compile(
-    r"^(col|row|container|wrapper|inner|content|[mp][tblrxyse]?|text|bg|fs|fw|font|d|w|h"
-    r"|flex|grid|btn|button|active|left|right|center|small|large|bold|clearfix)(-|$)"
-)
+# A query may find nothing on this share of the items, such as those that are sold out.
+MAX_SHARE_OF_EMPTY = 0.2
 
 
-@dataclass(frozen=True, slots=True)
-class Query:
-    """Something that a callback can use to get the value."""
+class Verdict(Enum):
+    """What a query found for one item."""
 
-    # The name of the method: css, xpath or jmespath
-    method: str
-    text: str
-    # For a value that is spread over several elements, such as "<b>45</b>.17"
-    is_joined: bool = False
+    NOTHING = auto()
+    # Exactly the value that is known
+    SAME = auto()
+    # A longer text with the known value
+    CONTAINS = auto()
+    # Something of the same kind. The right value is not known, or has changed.
+    SIMILAR = auto()
+    WRONG = auto()
 
-    @property
-    def code(self) -> str:
-        quote = "'" if '"' in self.text and "'" not in self.text else '"'
-        text = self.text if quote == "'" else self.text.replace('"', '\\"')
-        joined = '.xpath("string()")' if self.is_joined else ""
-        return f"{self.method}({quote}{text}{quote}){joined}.get()"
 
-    def run(self, page: _Page) -> str:
-        """The value that it finds in the page, or an empty text."""
-        if self.method == "jmespath":
-            source = Selector(text=page.example.body or "", type="json")
-        else:
-            source = Selector(root=page.scope.element, type=page.kind)
-        try:
-            found = getattr(source, self.method)(self.text)
-            if self.is_joined:
-                found = found.xpath("string()")
-            value = found.get()
-        except ValueError:
-            return ""
-        return "" if value is None else one_space(str(value))
+@dataclass(slots=True)
+class Tally:
+    """How well a query did."""
+
+    query: Query
+    # For the items without the field, and those with it
+    bad: list[Verdict] = field(default_factory=list)
+    good: list[Verdict] = field(default_factory=list)
+
+    def is_wrong(self) -> bool:
+        return Verdict.WRONG in self.bad or Verdict.WRONG in self.good
+
+    def count(self, *verdicts: Verdict) -> int:
+        return sum(each in verdicts for each in self.bad)
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,236 +66,153 @@ class Suggestion:
     query: Query
     # Whether the query belongs into the loop over the items of the page
     is_in_item: bool
-    # For how many items without the field it finds a value, and how many were tried. An
-    # item is a whole page, or a part of a list.
-    n_found: int
+    # How many items without the field were tried, and for how many it finds a value
     n_tried: int
-    # For how many of them an earlier run shows that it is the right one
-    n_confirmed: int
-    # The same for items of this run that have the field, because a site can have an old
-    # and a new form of its pages at the same time.
-    n_found_in_good: int = 0
-    n_good: int = 0
+    n_found: int
+    # For how many it is what an earlier run had, alone or with other text around it
+    n_same: int
+    n_contains: int
+    # How many items of this run have the field, and for how many it finds that value
+    n_good: int
+    n_good_same: int
+
+    @property
+    def code(self) -> str:
+        return f"{'item' if self.is_in_item else 'response'}.{self.query.code}"
 
 
 @dataclass(frozen=True, slots=True)
-class _Page:
-    """The part of a saved page with one item, and what a query should find there."""
+class _Item:
+    """The part of a saved page with one item, and its value as far as it is known."""
 
     example: Example
     scope: Node
-    kind: str
-    # What an earlier run or the callback found, if the page still shows it
-    expected: Any = None
+    value: Any
+    # Whether the page still shows the value
+    is_shown: bool
+
+    def source(self) -> Selector:
+        if self.scope.element is None:
+            return Selector(text=self.example.body or "", type="json")
+        is_xml = self.example.page["response_class"] == "XmlResponse"
+        return Selector(root=self.scope.element, type="xml" if is_xml else "html")
 
 
 def suggest(
     place: Place,
     bad: Example,
+    value: Any,
+    kind_of_value: Any,
     others: Iterable[tuple[Example, Any]],
     good: Iterable[Example],
-    *,
-    is_confirmed: bool,
 ) -> Suggestion | None:
     """The best way to get the value at this place of the bad page.
 
-    ``others`` are more items without the field, each with the value that an earlier run
-    knows, or None. ``good`` are items of the same run that have it. ``is_confirmed`` is
-    whether an earlier run had the value at the place.
+    ``value`` is what it should be, if that is known, and ``kind_of_value`` any value of
+    the field. ``others`` are more items without the field, each with the value that an
+    earlier run knows, or None. ``good`` are items of the same run that have it.
     """
-    shown = place.shown_value
-    first = _Page(bad, place.scope, _kind(bad))
-    # The value itself is known, because it was found at this place.
-    queries = [
-        query
-        for query in _candidates(place, bad)
-        if (found := query.run(first)) and _is_same_text(found, shown)
-    ]
-    if not queries:
+    if isinstance(without_tags(kind_of_value), list | dict):
+        # A selector would only get a part of it.
         return None
-    trees: Trees = {}
-    pages = [p for each, value in others if (p := _load(each, value, trees))]
-    best: tuple[int, Query, int] | None = None
-    for query in queries:
-        texts = [query.run(page) for page in pages]
-        n_found = sum(map(_is_right, texts, pages, [shown] * len(pages)))
-        is_always_same = len({*texts, one_space(shown)}) == 1
-        if len(pages) >= MANY_PAGES and is_always_same:
-            continue
-        if best is None or n_found > best[0]:
-            n_confirmed = sum(
-                page.expected is not None and is_value(text, page.expected)
-                for text, page in zip(texts, pages, strict=True)
-            )
-            best = n_found, query, n_confirmed
-    if best is None or best[0] < MIN_SHARE * len(pages):
+    others, good = list(others), list(good)
+    is_in_item = any(each.neighbours for each in (bad, *good, *(o for o, _ in others)))
+    source = _Item(bad, place.scope, value, is_shown=True).source()
+    tallies = []
+    for query in candidates(place, bad.field, bad.data, is_in_item=is_in_item):
+        verdict = _judge_place(query.run(source), place, value, bad.page["url"])
+        if verdict is not Verdict.WRONG:
+            tallies.append(Tally(query, bad=[verdict]))
+    shown = one_space(place.shown_value)
+    n_known = int(value is not None)
+    for item in _load(others):
+        n_known += item.value is not None
+        tallies = _try(tallies, item, shown, kind_of_value, is_good=False)
+    for item in _load((each, each.value) for each in good):
+        if item.is_shown:
+            tallies = _try(tallies, item, shown, kind_of_value, is_good=True)
+    usable = [each for each in tallies if _is_proven(each, n_known)]
+    if not usable:
         return None
-    n_found, query, n_confirmed = best
-    good_pages = [p for each in good if (p := _load(each, each.value, trees))]
+    # The first of the best ones, since the candidates are in order.
+    best = max(usable, key=_quality)
     return Suggestion(
-        query,
-        is_in_item=bool(bad.neighbours),
-        n_found=n_found + 1,
-        n_tried=len(pages) + 1,
-        n_confirmed=n_confirmed + is_confirmed,
-        n_found_in_good=sum(
-            _is_right(query.run(page), page, shown) for page in good_pages
-        ),
-        n_good=len(good_pages),
+        best.query,
+        is_in_item,
+        n_tried=len(best.bad),
+        n_found=len(best.bad) - best.count(Verdict.NOTHING),
+        n_same=best.count(Verdict.SAME),
+        n_contains=best.count(Verdict.CONTAINS),
+        n_good=len(best.good),
+        n_good_same=len(best.good) - best.good.count(Verdict.NOTHING),
     )
 
 
-# The parsed pages, because a list has many items
-Trees = dict[tuple[str, int], Node | None]
+def _is_proven(tally: Tally, n_known: int) -> bool:
+    """Whether enough of the values are known to be right."""
+    if tally.count(Verdict.NOTHING) > MAX_SHARE_OF_EMPTY * len(tally.bad):
+        return False
+    n_right = tally.count(Verdict.SAME, Verdict.CONTAINS)
+    n_good_right = len(tally.good) - tally.good.count(Verdict.NOTHING)
+    # Some prices change between two runs, but not most of them.
+    return n_right + n_good_right > 0 and n_right * 2 >= n_known
 
 
-def _load(example: Example, value: Any, trees: Trees) -> _Page | None:
-    """The page, if it can be read and the part of the item is clear."""
-    if example.body is None:
-        return None
-    key = (example.run.id, example.page["id"])
-    if key not in trees:
-        trees[key] = parse(example.body, example.page["response_class"])
-    tree = trees[key]
-    scope = None if tree is None else find_scope(tree, example)
-    if scope is None:
-        return None
-    is_shown = find_value(scope, value, example.field, example.page["url"])
-    return _Page(example, scope, _kind(example), value if is_shown else None)
+def _quality(tally: Tally) -> tuple[int, int]:
+    verdicts = [*tally.bad, *tally.good]
+    n_found = len(verdicts) - verdicts.count(Verdict.NOTHING)
+    return n_found, -verdicts.count(Verdict.CONTAINS)
 
 
-def _kind(example: Example) -> str:
-    return "xml" if example.page["response_class"] == "XmlResponse" else "html"
+def _load(examples: Iterable[tuple[Example, Any]]) -> Iterator[_Item]:
+    """The items whose page can be read. Only one page is in memory at a time."""
+
+    def page_of(entry: tuple[Example, Any]) -> tuple[str, int]:
+        return entry[0].run.id, entry[0].page["id"]
+
+    for _, group in groupby(examples, key=page_of):
+        entries = list(group)
+        first = entries[0][0]
+        tree = parse(first.body or "", first.page["response_class"])
+        for example, value in entries if tree is not None else []:
+            assert tree is not None
+            if (scope := find_scope(tree, example)) is not None:
+                places = find_value(scope, value, example.field, example.page["url"])
+                yield _Item(example, scope, value, is_shown=bool(places))
 
 
-def _is_right(text: str, page: _Page, example_text: str) -> bool:
-    if page.expected is not None:
-        return is_value(text, page.expected)
-    return looks_like(text, example_text)
+def _try(
+    tallies: list[Tally], item: _Item, shown: str, kind_of_value: Any, *, is_good: bool
+) -> list[Tally]:
+    """Judge what each query finds for the item, and keep those that are not wrong."""
+    source = item.source()
+    for tally in tallies:
+        verdict = _judge(tally.query.run(source), item, shown, kind_of_value)
+        (tally.good if is_good else tally.bad).append(verdict)
+    return [tally for tally in tallies if not tally.is_wrong()]
 
 
-def _is_same_text(found: str, shown: str) -> bool:
-    """The text of a place can end early, or have other parts around the value."""
-    shown = one_space(shown)
-    return bool(shown) and (found == shown or found.startswith(shown))
+def _judge(text: str, item: _Item, shown: str, kind_of_value: Any) -> Verdict:
+    if not text:
+        return Verdict.NOTHING
+    if item.value is not None:
+        if equals_value(text, item.value, item.example.page["url"]):
+            return Verdict.SAME
+        if has_value(text, item.value):
+            return Verdict.CONTAINS
+        if item.is_shown:
+            # The right one is somewhere else on the page.
+            return Verdict.WRONG
+    is_similar = looks_like(text, shown, kind_of_value)
+    return Verdict.SIMILAR if is_similar else Verdict.WRONG
 
 
-# Ways to name a place
-
-
-def _candidates(place: Place, bad: Example) -> Iterator[Query]:
-    """Possible queries, the ones that will probably work longest first."""
-    if place.node.element is None:
-        if not bad.neighbours:
-            yield Query("jmespath", _json_path(place.node))
-        return
-    words = words_of(bad.field)
-    selectors = sorted(set(_selectors(place)), key=lambda each: _rank(each, words))
-    by_label = _by_label(place, is_in_item=bool(bad.neighbours))
-    if _has_good_name(place.node):
-        yield from _with_ending(selectors, place)
-        yield from by_label
-    else:
-        # The label of a value says more than its position in a table.
-        yield from by_label
-        yield from _with_ending(selectors, place)
-
-
-def _has_good_name(node: Node) -> bool:
-    return any(
-        name.startswith(("[", ".", "#")) and not _LAYOUT.match(name[1:])
-        for name in _names(node)
-    )
-
-
-def _with_ending(selectors: list[str], place: Place) -> Iterator[Query]:
-    for selector in selectors[:MAX_CANDIDATES]:
-        if place.attribute is not None:
-            yield Query("css", f"{selector}::attr({place.attribute})")
-        else:
-            yield Query("css", f"{selector}::text")
-            yield Query("css", selector, is_joined=True)
-
-
-def _selectors(place: Place) -> Iterator[str]:
-    own = _names(place.node)
-    yield from own
-    tag = _tag(place.node)
-    ancestors = place.node.path(place.scope)[-2::-1][:MAX_ANCESTORS]
-    for distance, ancestor in enumerate(ancestors):
-        for name in _names(ancestor):
-            yield from (f"{name} {each}" for each in own)
-            if distance == 0:
-                yield f"{name} > {tag}"
-            yield f"{name} {tag}"
-
-
-def _names(node: Node) -> list[str]:
-    """Selectors for an element by its own attributes."""
-    tag = _tag(node)
-    names = [
-        f'[{name}="{value}"]'
-        for name in MEANINGFUL_ATTRIBUTES
-        if (value := node.attributes.get(name)) and re.fullmatch(r"[\w:.-]+", value)
-    ]
-    for name in dict.fromkeys(node.attributes.get("class", "").split()):
-        if _NAME.fullmatch(name) and not _GENERATED.search(name):
-            names += [f".{name}", f"{tag}.{name}"]
-    identifier = node.attributes.get("id", "")
-    # An id with a number is mostly that of a single product.
-    if _NAME.fullmatch(identifier) and not re.search(r"\d", identifier):
-        names.append(f"#{identifier}")
-    return names
-
-
-def _rank(selector: str, words: list[str]) -> tuple[int, bool, bool, int, str]:
-    parts = selector.replace(">", " ").split()
-    names = [name for part in parts for name in re.findall(r"[.#]([\w-]+)", part)]
-    last = parts[-1].casefold()
-    return (
-        sum(bool(_LAYOUT.match(name)) for name in names),
-        not any(word in last for word in words),
-        not last.startswith("["),
-        # Short ones break less often, but one without a name of its own says little.
-        len(parts) * 2 + (not re.search(r"[.#\[]", last)) + last.count("."),
-        selector,
-    )
-
-
-def _by_label(place: Place, *, is_in_item: bool) -> Iterator[Query]:
-    """Tables and lists of facts name each value in the element before it."""
-    parent = place.node.parent
-    if parent is None or place.attribute is not None:
-        return
-    number = next(n for n, node in enumerate(parent.children) if node is place.node)
-    before = parent.children[number - 1] if number else None
-    if before is None:
-        return
-    label = before.full_text
-    has_label = 0 < len(label) <= MAX_LABEL_LENGTH and not re.search(r'[\d"]', label)
-    if has_label:
-        start = ".//" if is_in_item else "//"
-        path = (
-            f'{start}{_tag(before)}[normalize-space()="{label}"]'
-            f"/following-sibling::{_tag(place.node)}[1]"
-        )
-        yield Query("xpath", f"{path}/text()")
-        yield Query("xpath", path, is_joined=True)
-
-
-def _tag(node: Node) -> str:
-    return str(node.element.tag).rpartition("}")[2]
-
-
-def _json_path(node: Node) -> str:
-    path = ""
-    for each in node.path()[1:]:
-        if each.label == "[]":
-            assert each.parent is not None
-            number = next(n for n, c in enumerate(each.parent.children) if c is each)
-            path += f"[{number}]"
-            continue
-        name = each.label[1:-1]
-        shown = name if re.fullmatch(r"[A-Za-z_]\w*", name) else json.dumps(name)
-        path += f".{shown}" if path else shown
-    return path
+def _judge_place(text: str, place: Place, value: Any, url: str) -> Verdict:
+    """The same for the place itself, whose text is known in any case."""
+    if value is not None:
+        if equals_value(text, value, url):
+            return Verdict.SAME
+        return Verdict.CONTAINS if has_value(text, value) else Verdict.WRONG
+    shown = one_space(place.shown_value)
+    is_cut = len(shown) >= MAX_TEXT and text.startswith(shown)
+    return Verdict.SIMILAR if text and (text == shown or is_cut) else Verdict.WRONG

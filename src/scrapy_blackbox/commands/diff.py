@@ -6,6 +6,7 @@ import shlex
 from dataclasses import asdict
 from typing import Any
 
+from scrapy_blackbox.codec import is_empty
 from scrapy_blackbox.commands.common import FAILURE_FOUND, CommandError, Context
 from scrapy_blackbox.commands.find import find_request
 from scrapy_blackbox.diff import (
@@ -22,6 +23,7 @@ from scrapy_blackbox.diff import (
     suggest,
 )
 from scrapy_blackbox.diff.outline import shorten_lines
+from scrapy_blackbox.diff.scope import is_in_same_element
 from scrapy_blackbox.diff.search import Place
 from scrapy_blackbox.explain import gaps
 from scrapy_blackbox.inputs import callback_text
@@ -92,38 +94,53 @@ def diff(context: Context, arguments: list[str]) -> int:
 
 
 def _suggest(comparison: Comparison, earlier_runs: list[Run]) -> Suggestion | None:
-    finding, bad = comparison.finding, comparison.bad
+    finding, bad, good = comparison.finding, comparison.bad, comparison.good
     if finding.cause not in CAUSES_WITH_VALUE or finding.bad_place is None:
         return None
-    others = more_bad(bad, earlier_runs, MAX_TO_TRY)
-    good = more_good(bad, MAX_TO_TRY)
+    if good.neighbours and all(map(is_empty, bad.data.values())):
+        # Not the field is the problem, but the loop that finds the items.
+        return None
+    if (
+        bad.neighbours
+        and good.neighbours
+        and finding.good_place is not None
+        and not is_in_same_element(finding.good_place, good, finding.bad_place, bad)
+    ):
+        return None
+    is_known = finding.has_same_value and comparison.is_same_item
     return suggest(
         finding.bad_place,
         bad,
-        others,
-        good,
-        is_confirmed=finding.has_same_value and comparison.is_same_item,
+        good.value if is_known else None,
+        good.value,
+        more_bad(bad, earlier_runs, MAX_TO_TRY),
+        more_good(bad, MAX_TO_TRY),
     )
 
 
 def _suggestion_text(suggestion: Suggestion, bad: Example) -> str:
-    receiver = "item" if suggestion.is_in_item else "response"
     what = "items of the list" if suggestion.is_in_item else "saved pages"
-    tried = _share(suggestion.n_found, suggestion.n_tried)
-    lines = [
-        one_line(f"Suggestion: {receiver}.{suggestion.query.code}"),
-        f"  It finds a value in {tried} {what} "
-        f'without "{one_line(bad.field)}" that were tried.',
-    ]
+    field = one_line(bad.field)
+    lines = [f"Suggestion: {suggestion.code}"]
     if suggestion.is_in_item:
         lines[0] += "   (in the loop over the items)"
-    if confirmed := suggestion.n_confirmed:
-        lines.append(f"  In {confirmed} of them an earlier run had the same value.")
-    if suggestion.n_found_in_good < suggestion.n_good:
+    if suggestion.n_tried == 1:
+        lines.append(f'  No other page without "{field}" was there to try it on.')
+    else:
+        found = _share(suggestion.n_found, suggestion.n_tried)
+        lines.append(f'  It finds a value in {found} {what} without "{field}".')
+    if suggestion.n_same:
+        lines.append(f"  In {suggestion.n_same} it is the same as in an earlier run.")
+    if suggestion.n_contains:
         lines.append(
-            f"  Of {suggestion.n_good} that have the field it only works in "
-            f"{suggestion.n_found_in_good}, so keep the old selector for the others."
+            f"  In {suggestion.n_contains} the text has the value of an earlier run, "
+            "but more around it."
         )
+    if suggestion.n_good:
+        same = _share(suggestion.n_good_same, suggestion.n_good)
+        lines.append(f"  It finds the right value in {same} that have the field.")
+    if suggestion.n_good_same < suggestion.n_good:
+        lines.append("  In the others it finds nothing, so keep the old one for them.")
     return "\n".join(lines)
 
 
@@ -135,8 +152,7 @@ def _suggestion_json(suggestion: Suggestion | None) -> dict[str, Any] | None:
     if suggestion is None:
         return None
     data = asdict(suggestion)
-    query = data.pop("query")
-    return {"code": suggestion.query.code, **query, **data}
+    return {"code": suggestion.code, **data.pop("query"), **data}
 
 
 def _named_page(context: Context, arguments: list[str]) -> tuple[str | None, list[str]]:

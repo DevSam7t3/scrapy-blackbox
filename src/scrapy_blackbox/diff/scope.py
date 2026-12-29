@@ -2,13 +2,43 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from scrapy_blackbox.codec import is_empty
 from scrapy_blackbox.diff.examples import Example
-from scrapy_blackbox.diff.search import find_value
+from scrapy_blackbox.diff.search import Place, find_value
 from scrapy_blackbox.diff.tree import Node
 
 # How many places of a value are tried.
 MAX_PLACES = 3
+
+
+def is_in_same_element(
+    good: Place, good_item: Example, bad: Place, item: Example
+) -> bool:
+    """Whether the loop of a spider can still reach the value of an item.
+
+    The loop goes over elements that have all values. So the nearest element around the
+    value and another one, such as the name, must be the same as before.
+    """
+    for name, value in good_item.data.items():
+        now = item.data.get(name)
+        if name == good_item.field or is_empty(value) or is_empty(now):
+            continue
+        before = _around(good, value, name, good_item)
+        after = _around(bad, now, name, item)
+        if before is not None and after is not None:
+            return before.label in {node.label for node in after.path(bad.scope.parent)}
+    return True
+
+
+def _around(place: Place, value: Any, name: str, example: Example) -> Node | None:
+    """The nearest element with the place and another value of the item."""
+    others = find_value(place.scope, value, name, example.page["url"])
+    if not others:
+        return None
+    outside = {id(node) for node in others[0].node.path()}
+    return next(n for n in reversed(place.node.path()) if id(n) in outside)
 
 
 def find_scope(tree: Node, example: Example) -> Node | None:

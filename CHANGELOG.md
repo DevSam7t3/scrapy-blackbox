@@ -7,13 +7,14 @@ and [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- `scrapy blackbox diff` suggests a selector for a value that has moved. It is tried on the
-  other saved pages with the same problem first, and compared with the values of earlier runs.
+- `scrapy blackbox diff` suggests a selector for a value that has moved. It first tries it on
+  other saved pages, and compares what it finds with the values of earlier runs and of pages
+  that still work.
 
 ### Changed
 
-- `diff` prefers headings to menus and breadcrumbs, and no longer takes a name with a number in
-  it for a price.
+- For fields such as `title`, `diff` prefers the main heading to menus and breadcrumbs. A name
+  with a number in it, such as "The Hunger Games #1", is no longer taken for a price.
 
 ## [0.4.1] - 2026-12-29
 

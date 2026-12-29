@@ -34,8 +34,8 @@ What differs inside of div.product  (- good page, + bad page):
 +   p.cost   <- here
 
 Suggestion: response.css(".cost::text").get()
-  It finds a value in all 21 saved pages without "price" that were tried.
-  In 20 of them an earlier run had the same value.
+  It finds a value in all 21 saved pages without "price".
+  In 20 it is the same as in an earlier run.
 ```
 
 - The bad page is the newest one of the run that lacks the field, or the one whose URL you
@@ -51,21 +51,28 @@ Suggestion: response.css(".cost::text").get()
 
 ### The suggested selector
 
-If the bad page has the value, `diff` looks for a selector that gets it. It tries each one on up
-to 20 other pages with the same problem, and compares the values with those of earlier runs. If
-none works on nearly all of them, there is no suggestion.
+If the bad page has the value, `diff` looks for a selector that gets it, and tries it on up to
+20 other items without the field and 20 with it. **A wrong suggestion is worse than none.** So
+there is only one if
 
-- It prefers names that say what an element is, such as `itemprop`, the class `price-now` or the
-  label of a table row. Generated names such as `css-1x9k` are never used.
+- it never finds a wrong value, as far as the right one is known from an earlier run or from
+  the pages that still work,
+- at least one value proves that it is right, and
+- it finds something for at least 80% of the items without the field.
+
+It prefers names that say what an element is, such as `itemprop`, a class like `price-now`, or
+the label of a table row. It avoids names that a tool made, such as `css-1x9k`, or that only
+one product has, such as `price-123456`.
+
 - On a list, the selector belongs in the loop over the items, so it starts with `item`.
-- For JSON it suggests a path for `response.jmespath()`.
-- If a site has an old and a new form of its pages at the same time, it says for how many the
-  old selector is still needed.
-- **It is a proposal.** Put it in your spider, and check it with
-  [`replay`](replay.md) on all saved pages.
+- For JSON it suggests a path for `response.jmespath()`, but not inside of lists.
+- If some pages still have the old form, it says so. Then keep the old selector for them.
+- There is none for fields with a list or a dict, or if the loop itself finds no items.
+
+Put it in your spider, and check it with [`replay`](replay.md) on all saved pages. With `--json`,
+`suggestion.code` is the line to copy.
 
 ### What the answers mean
-
 
 | Likely cause | What the pages show |
 |---|---|

@@ -113,8 +113,8 @@ What differs inside of div.product  (- good page, + bad page):
 +   p.cost   <- here
 
 Suggestion: response.css(".cost::text").get()
-  It finds a value in all 21 saved pages without "price" that were tried.
-  In 20 of them an earlier run had the same value.
+  It finds a value in all 21 saved pages without "price".
+  In 20 it is the same as in an earlier run.
 ```
 
 </details>

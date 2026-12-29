@@ -29,11 +29,14 @@ LAST_WITH_SPACES = "\u2e7f"
 # What a number can have next to it, such as "EUR", and still look like a price.
 MAX_LETTERS_AROUND_NUMBER = 4
 
-# A text with more letters is a name, also if it has a number, such as "Part 2".
-MAX_LETTERS_OF_NUMBER = 12
+# A value with more letters is a name, also if it has a number, such as "Chapter 2".
+MAX_LETTERS_OF_NUMBER = 6
 
-# Menus often repeat the name of the page.
-_NAVIGATION = re.compile(r"^(nav|header|footer)\b|breadcrumb|\bmenu\b", re.IGNORECASE)
+# These often repeat the name of the page.
+_NAVIGATION = re.compile(r"(nav|footer)\b|.*\bbreadcrumb", re.IGNORECASE)
+
+# Fields that are mostly in the main heading
+HEADINGS = {"title", "name", "headline", "heading"}
 
 _NUMBER = re.compile(r"\d[\d.,'\s]*")
 _PRICE = re.compile(r"\D{1,4}?(\d[\d.,]*\d)|(\d[\d.,]*\d)\D{1,4}")
@@ -149,11 +152,12 @@ def rank(place: Place, field: str) -> tuple[bool, ...]:
     """Spiders mostly read elements of the page itself, named like the field."""
     label = _ATTRIBUTE_NAME.sub("[", place.node.label.casefold())
     words = words_of(field)
+    is_heading = place.node.label.startswith("h1") and bool(HEADINGS & set(words))
     return (
         place.node.is_code,
         any(node.label == "head" for node in place.node.path()),
-        any(_NAVIGATION.search(node.label) for node in place.node.path(place.scope)),
-        not any(word in label for word in words),
+        not (is_heading or any(word in label for word in words)),
+        any(_NAVIGATION.match(node.label) for node in place.node.path(place.scope)),
         not place.is_exact,
         place.attribute is not None,
     )
@@ -163,24 +167,37 @@ def words_of(field: str) -> list[str]:
     return [word for word in re.split(r"[\W_]+", field.casefold()) if word]
 
 
-def is_value(text: str, value: Any) -> bool:
-    """Whether a text is or contains an encoded value of an item."""
+def equals_value(text: str, value: Any, page_url: str) -> bool:
+    """Whether a text is an encoded value of an item, or a relative link to it."""
+    address = str(without_tags(value))
+    if len(address) > MAX_SEARCH_LENGTH:
+        return one_space(address).casefold() == text.casefold()
+    return text.casefold() in map(str.casefold, spellings(value)) or (
+        address.startswith(("http://", "https://"))
+        and _leads_to(LINK_ATTRIBUTES[0], text, address, page_url)
+    )
+
+
+def has_value(text: str, value: Any) -> bool:
+    """Whether a text contains an encoded value of an item."""
     text = text.casefold()
     return any(
-        text == each or (len(each) >= MIN_LENGTH_IN_TEXT and _contains(text, each))
+        len(each) >= MIN_LENGTH_IN_TEXT and _contains(text, each)
         for each in map(str.casefold, spellings(value))
     )
 
 
-def looks_like(text: str, example: str) -> bool:
+def looks_like(text: str, example: str, value: Any) -> bool:
     """Whether a text can be another value of the same kind.
 
-    Any text can be a name. But a price has a number, and hardly anything else.
+    ``example`` is the text of a page that has the ``value``. Any text can be a name.
+    But a price has a number, and hardly anything else than the example.
     """
     if not text:
         return False
-    is_number = _NUMBER.search(example) is not None
-    if not is_number or _count_letters(example) > MAX_LETTERS_OF_NUMBER:
+    known = next(iter(spellings(value)), example)
+    is_number = _NUMBER.search(known) is not None
+    if not is_number or _count_letters(known) > MAX_LETTERS_OF_NUMBER:
         return True
     return _NUMBER.search(text) is not None and (
         _count_letters(text) <= _count_letters(example) + MAX_LETTERS_AROUND_NUMBER

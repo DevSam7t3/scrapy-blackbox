@@ -27,6 +27,10 @@ WHERE pages.is_finished AND pages.callback_ms IS NOT NULL
 ORDER BY pages.id DESC
 """
 
+# Of a long list only so many items are used, and together the pages must not be larger.
+MAX_ITEMS_OF_PAGE = 20
+MAX_SIZE_OF_PAGES = 10_000_000
+
 # (callback, item class)
 Kind = tuple[str, str]
 
@@ -158,11 +162,12 @@ def _more(
     Each page only gives some of them, so that a long list is not all there is.
     """
     found: list[Example] = []
+    size = 0
     own = (bad.page["request_id"], bad.position)
     with open_recording(bad.run.path) as connection:
         recording = Recording(connection)
         for page in map(dict, connection.execute(PAGES)):
-            if len(found) >= limit:
+            if len(found) >= limit or size > MAX_SIZE_OF_PAGES:
                 break
             if page["callback"] != bad.page["callback"]:
                 continue
@@ -172,13 +177,14 @@ def _more(
                 if (page["request_id"], example.position) != own
             ][: max(1, limit // 2)]
             if examples and (body := _with_body(recording, examples[0]).body):
+                size += len(body)
                 found += [replace(example, body=body) for example in examples]
     return found[:limit]
 
 
 def _known_value(example: Example, earlier_runs: list[Run]) -> Any:
     for run in earlier_runs:
-        if (same := _same_item(run, example)) is not None:
+        if (same := _same_item(run, example, needs_body=False)) is not None:
             return same.value
     return None
 
@@ -231,7 +237,7 @@ def _all_lacking(
     lacking = [item for item in candidates if is_empty(item.data.get(field))]
     if lacking:
         n_lacking, n_items = len(lacking), len(candidates)
-        examples = [_example(run, page, field, item, items) for item in lacking]
+        examples = _examples(run, page, field, lacking, items)
         return [replace(e, n_lacking=n_lacking, n_items=n_items) for e in examples]
     yields_field = any(
         name == page["callback"] and field in fields
@@ -262,25 +268,36 @@ def _with_body(recording: Recording, example: Example) -> Example:
     return replace(example, body=text)
 
 
-def _example(
-    run: Run, page: Row, field: str, item: _Item, items: list[_Item]
-) -> Example:
-    same_class = [each for each in items if each.item_class == item.item_class]
-    number = same_class.index(item)
-    neighbours = same_class[max(0, number - 1) : number + 2]
-    return Example(
-        run,
-        page,
-        field,
-        item.item_class,
-        item.position,
-        value=item.data.get(field),
-        data=item.data,
-        neighbours=[each.data for each in neighbours if each is not item],
-    )
+def _examples(
+    run: Run, page: Row, field: str, chosen: list[_Item], items: list[_Item]
+) -> list[Example]:
+    """Examples for the first of the chosen items, with their neighbours."""
+    by_class: dict[str, list[_Item]] = {}
+    numbers = {}
+    for item in items:
+        same_class = by_class.setdefault(item.item_class, [])
+        numbers[item.position] = len(same_class)
+        same_class.append(item)
+    found = []
+    for item in chosen[:MAX_ITEMS_OF_PAGE]:
+        number, same_class = numbers[item.position], by_class[item.item_class]
+        neighbours = same_class[max(0, number - 1) : number + 2]
+        found.append(
+            Example(
+                run,
+                page,
+                field,
+                item.item_class,
+                item.position,
+                value=item.data.get(field),
+                data=item.data,
+                neighbours=[each.data for each in neighbours if each is not item],
+            )
+        )
+    return found
 
 
-def _same_item(run: Run, bad: Example) -> Example | None:
+def _same_item(run: Run, bad: Example, *, needs_body: bool = True) -> Example | None:
     """The same item on the same page in another run, if it has the field there."""
     try:
         with open_recording(run.path) as connection:
@@ -298,9 +315,9 @@ def _same_item(run: Run, bad: Example) -> Example | None:
                 item = _find_same(bad, items)
                 if item is None or is_empty(item.data.get(bad.field)):
                     continue
-                example = _example(run, page, bad.field, item, items)
+                (example,) = _examples(run, page, bad.field, [item], items)
                 example = _with_body(recording, example)
-                if example.body is not None:
+                if example.body is not None or not needs_body:
                     return example
     except RecordingError:
         # A damaged recording must not hide the others.
@@ -364,9 +381,10 @@ def _filled(recording: Recording, run: Run, page: Row, bad: Example) -> Example 
 
 
 def _all_filled(run: Run, page: Row, items: list[_Item], bad: Example) -> list[Example]:
-    return [
-        _example(run, page, bad.field, item, items)
+    filled = [
+        item
         for item in items
         if bad.item_class in (None, item.item_class)
         and not is_empty(item.data.get(bad.field))
     ]
+    return _examples(run, page, bad.field, filled, items)
