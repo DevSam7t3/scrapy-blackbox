@@ -229,3 +229,34 @@ def test_saving_a_fix_refreshes_the_result(watching: Watching) -> None:
         watching.process.send_signal(signal.SIGINT)
         assert "Stopped." in watching.wait_for("Stopped.")
         assert watching.process.wait(10) == 0
+
+
+@pytest.mark.parametrize(
+    ("received", "exit_code"), [([signal.SIGINT], 0), ([signal.SIGTERM], 1)]
+)
+def test_a_signal_while_the_temporary_folder_is_deleted(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any, received: list[int], exit_code: int
+) -> None:
+    def replay(watcher: Any) -> None:
+        # What ``shutil.rmtree`` makes of an interruption
+        watch._received.extend(received)
+        raise OSError("Bad file descriptor")
+
+    monkeypatch.setattr(watch, "_received", [])
+    monkeypatch.setattr(watch, "_listen_for_signals", lambda: None)
+    monkeypatch.setattr(watch._Watcher, "replay", replay)
+
+    assert watch.watch() == exit_code
+    assert ("Stopped." in capsys.readouterr().out) == (exit_code == 0)
+
+
+def test_a_real_error_while_watching_is_shown(monkeypatch: pytest.MonkeyPatch) -> None:
+    def replay(watcher: Any) -> None:
+        raise OSError("the disk is full")
+
+    monkeypatch.setattr(watch, "_received", [])
+    monkeypatch.setattr(watch, "_listen_for_signals", lambda: None)
+    monkeypatch.setattr(watch._Watcher, "replay", replay)
+
+    with pytest.raises(OSError, match="disk is full"):
+        watch.watch()

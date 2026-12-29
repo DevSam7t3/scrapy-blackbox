@@ -62,8 +62,16 @@ def watch() -> int:
             watcher.replay()
             watcher.wait_for_change()
     except KeyboardInterrupt:
-        print("\nStopped.")
-        return FINE
+        pass
+    except OSError:
+        # Python can turn the interruption into this error, if it comes while the
+        # temporary folder is deleted.
+        if not _received:
+            raise
+        if _received[0] != signal.SIGINT:
+            return 1
+    print("\nStopped.")
+    return FINE
 
 
 # The signal that asked this process to stop, if there was one.
