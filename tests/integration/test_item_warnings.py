@@ -19,7 +19,6 @@ from scrapy.http import Response
 from scrapy_blackbox.limits import LimitStep
 from scrapy_blackbox.recorder import Recorder
 from scrapy_blackbox.store.runs import (
-    MAX_KINDS_TO_PROTECT,
     _runs_with_normal_counts,
     list_runs,
 )
@@ -70,13 +69,14 @@ def test_a_crawl_without_items(run: Run, caplog: pytest.LogCaptureFixture) -> No
     _, first = run(100)
     assert warnings_in(caplog) == []
 
-    _, broken = run(0)
+    path, broken = run(0)
+    (row,) = query(path, "SELECT run_id FROM run")
 
     assert KEY not in first
     assert (broken[KEY], broken["blackbox/item_warnings"]) == (0, 1)
     message, hint, advice = warnings_in(caplog)
     assert message == "The crawl yielded no dict items, normally at least 100."
-    assert "scrapy blackbox accept site" in hint
+    assert f"scrapy blackbox accept site --run {row['run_id']}" in hint
     assert "BLACKBOX_WATCH_ITEMS" in advice
     # It never becomes normal by itself.
     assert run(0)[1][KEY] == 0
@@ -214,17 +214,28 @@ def test_the_runs_of_each_kind_of_crawl_are_kept(
     assert protected == {"2020-02", "2020-03"}
 
 
-def test_kinds_of_crawls_that_nobody_uses_any_more(
-    run: Run, call_with: Callable[..., None]
+def test_kinds_can_be_accepted_in_any_order(
+    run: Run, call_with: Callable[..., None], tmp_path: Path
 ) -> None:
-    for category in range(MAX_KINDS_TO_PROTECT + 2):
-        call_with(f"c={category}")
-        run(100)
-        path, _ = run(0)
+    def rename_price() -> None:
+        for path in recordings(tmp_path):
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("UPDATE field_stats SET field = 'price'")
 
-    protected = _runs_with_normal_counts(list_runs(path.parent))
+    lost = "blackbox/dropped_field/parse/dict/price"
+    call_with("c=1")
+    run(100)
+    run(0)
+    call_with("c=2")
+    run(100)
+    rename_price()
+    assert run(100)[1][lost] == 0
 
-    assert len(protected) == 2 * MAX_KINDS_TO_PROTECT
+    execute(tmp_path, "accept", "site", "--run", "2020-03")
+    execute(tmp_path, "accept", "site", "--run", "2020-01")
+
+    # The lost field is still accepted.
+    assert lost not in run(100)[1]
 
 
 def test_a_spider_that_always_stops_at_a_limit(run: Run) -> None:
@@ -259,13 +270,14 @@ def test_a_damaged_earlier_run(run: Run, damage: str, watch_fields: bool) -> Non
     ]
 
 
+@pytest.mark.parametrize("method", ["_report_few_items", "_kind_of_crawl"])
 def test_an_error_in_the_check_does_not_harm_the_recording(
-    run: Run, monkeypatch: pytest.MonkeyPatch
+    run: Run, monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
     def fail(*_: object) -> None:
         raise RuntimeError("a mistake")
 
-    monkeypatch.setattr(Recorder, "_report_few_items", fail)
+    monkeypatch.setattr(Recorder, method, fail)
     path, stats = run(100)
 
     assert stats["blackbox/internal_errors"] == 1

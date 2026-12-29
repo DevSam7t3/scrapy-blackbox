@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -46,14 +47,18 @@ def read_accepted(folder: Path) -> Accepted:
 
 
 def write_accepted(folder: Path, run: str, kind: str) -> None:
+    """Remember a run, which can be older than the one that was accepted before."""
     try:
-        kinds = read_accepted(folder).kinds
+        before = read_accepted(folder)
     except (OSError, ValueError, RecursionError):
         # It was of no use, and the user decides again.
-        kinds = {}
-    data = {"run": run, "kinds": {**kinds, kind: run}}
+        before = Accepted()
+    # Going back undoes a mistake, but not a decision about another kind of crawl.
+    is_undone = before.run_for(kind) == before.run
+    newest = run if is_undone else max(run, before.run)
+    data = {"run": newest, "kinds": {**before.kinds, kind: run}}
     path = folder / ACCEPTED_FILE
     # Replaced at once, so that a spider that starts now never reads half a file.
-    temporary = path.with_suffix(".tmp")
+    temporary = path.with_name(f"{ACCEPTED_FILE}.{os.getpid()}.tmp")
     temporary.write_text(json.dumps(data) + "\n", encoding="utf-8")
     temporary.replace(path)

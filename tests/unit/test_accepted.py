@@ -20,10 +20,19 @@ def test_the_accepted_runs_are_remembered(tmp_path: Path) -> None:
     write_accepted(tmp_path, "2027", "books")
 
     accepted = read_accepted(tmp_path)
-    assert (accepted.run, accepted.newest) == ("2027", "2028")
+    assert (accepted.run, accepted.newest) == ("2028", "2028")
     kinds = [accepted.run_for(kind) for kind in ("books", "films", "other")]
     assert kinds == ["2027", "2028", ""]
     assert [path.name for path in tmp_path.iterdir()] == [ACCEPTED_FILE]
+
+
+def test_going_back_only_undoes_the_same_kind(tmp_path: Path) -> None:
+    write_accepted(tmp_path, "2028", "films")
+    write_accepted(tmp_path, "2026", "books")
+    assert read_accepted(tmp_path).run == "2028"
+
+    write_accepted(tmp_path, "2025", "films")
+    assert read_accepted(tmp_path).run == "2025"
 
 
 def test_the_file_of_an_older_version_is_for_all_crawls(tmp_path: Path) -> None:

@@ -23,7 +23,7 @@ well, so that there is an example from before the site changed. So are the runs 
 which fields are normally filled, at most 10.
 
 While items are missing, the last run that warned about it and up to 3 runs that still had them
-are protected too, for at most 10 kinds of crawls. This ends with `accept`.
+are protected too, for at most 50 kinds of crawls. This ends with `accept`.
 
 ## What it cannot do
 

@@ -44,7 +44,8 @@ If this is right, tell the recorder: scrapy blackbox accept shop --run 20261227-
 - **Few items:** the warning comes if there are fewer than half as many as in the smallest of
   the last 10 crawls. It needs at least 3 of them with at least 30 items each.
 - A crawl that lost its items does not count as normal, so the next one warns again. The runs
-  that still had them are [not deleted](limits.md#disk-space) in the meantime.
+  that still had them are [not deleted](limits.md#disk-space) in the meantime, for up to 50
+  kinds of crawls.
 - **If your spider only yields new items,** a small number is normal. Turn this off with
   `BLACKBOX_WATCH_ITEMS = False`.
 - Only crawls with the same arguments (`-a`) are compared, so a crawl of one category does
@@ -56,9 +57,9 @@ If this is right, tell the recorder: scrapy blackbox accept shop --run 20261227-
   with each other. Use another spider name for each kind of crawl, or turn this off.
 - Crawls with `JOBDIR` are not checked, since they can be a part of another one.
 - Only what callbacks yield is counted. If a crawl has other items too, its number is not
-  checked, and the log says so. Such items come from `start()`, from a spider middleware, or
-  from requests with the level `none`, or a recording has reached its size limit. Items of a
-  class without fields are not checked either.
+  checked, and the log says so. Such items come from `start()`, from a spider middleware or
+  from requests with the level `none`, or their class has no fields. A recording that reached
+  its size limit does not have all items either.
 - A crawl that was stopped, for example by `CLOSESPIDER_TIMEOUT`, is not checked. It counts as
   normal only if all good ones were stopped.
 - Scrapy's statistics have the number of warnings in `blackbox/item_warnings`, and the number

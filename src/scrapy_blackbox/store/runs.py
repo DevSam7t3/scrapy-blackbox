@@ -52,7 +52,7 @@ class RunInUseError(Exception):
 
 
 # A kind of crawl that nobody uses any more must not keep its runs forever.
-MAX_KINDS_TO_PROTECT = 10
+MAX_KINDS_TO_PROTECT = 50
 
 # The writer touches the file of an active run once a minute.
 SECONDS_BETWEEN_SIGNS_OF_LIFE = 60

@@ -11,6 +11,7 @@ from scrapy_blackbox.store.accepted import write_accepted
 from scrapy_blackbox.store.protection import FillCounts
 from scrapy_blackbox.store.runs import (
     FEW_ITEMS,
+    MAX_KINDS_TO_PROTECT,
     Run,
     Status,
     _runs_with_normal_counts,
@@ -30,6 +31,7 @@ def run(
     has_warned: bool = False,
     scraped: int | None = None,
     limit_step: LimitStep = LimitStep.NOTHING,
+    spider_args: str = ALL,
 ) -> Run:
     stats: dict[str, Any] = {
         "item_scraped_count": items if scraped is None else scraped
@@ -40,7 +42,7 @@ def run(
         "finish_reason": reason,
         "stats_json": json.dumps(stats),
         "settings_json": json.dumps({"JOBDIR": is_job}),
-        "spider_args_json": ALL,
+        "spider_args_json": spider_args,
     }
     return Run(
         folder / f"run-{number}.db",
@@ -100,3 +102,16 @@ def test_a_part_does_not_end_the_protection(tmp_path: Path) -> None:
 
     assert protected == {runs[0].path, runs[1].path}
     assert _runs_with_normal_counts([run(tmp_path, 4, 100), *runs[::-1]]) == set()
+
+
+def test_kinds_of_crawls_that_nobody_uses_any_more(tmp_path: Path) -> None:
+    runs = []
+    for number in range(100, 100 + MAX_KINDS_TO_PROTECT + 2):
+        kind = json.dumps({"category": str(number)})
+        runs.append(run(tmp_path, number, 100, spider_args=kind))
+        broken = run(tmp_path, 1000 + number, 0, has_warned=True, spider_args=kind)
+        runs.append(broken)
+
+    protected = _runs_with_normal_counts(runs[::-1])
+
+    assert protected == {each.path for each in runs[4:]}
