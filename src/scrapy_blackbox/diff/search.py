@@ -201,17 +201,21 @@ def is_crossed_out(place: Place, field: str) -> bool:
     Not if the field itself is about that, such as ``old_price``.
     """
     words = set(_words_of_name(field))
-    if words & _CROSSED_OUT_WORDS and not words & _WORDS_FOR_COSTS_ON_TOP:
+    if words & _WORDS_FOR_COSTS_ON_TOP:
+        words.discard("before")
+    if words & _CROSSED_OUT_WORDS:
         return False
     nodes = place.node.path(place.scope)
     has_tag = any(re.split(r"[.#\[]", n.label)[0] in _CROSSED_OUT_TAGS for n in nodes)
+    # Empty if the value is directly in the outermost element of its item.
     names = [re.findall(r"[.#]([\w-]+)", node.label) for node in nodes]
+    own = [name for each in names[-1:] for name in each]
     near = [name for each in names[-2:] for name in each]
     far = [name for each in names[:-2] for name in each]
     return (
         has_tag
         or any(map(_is_name_of_old_price, near))
-        or any(_is_name_of_old_price(name, is_own=True) for name in names[-1])
+        or any(_is_name_of_old_price(name, is_own=True) for name in own)
         # Further outside, a name like "before" alone is about something else.
         or any(_is_name_of_old_price(name, needs_price=True) for name in far)
     )

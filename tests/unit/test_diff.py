@@ -556,6 +556,27 @@ def test_a_suggestion_for_an_item_of_a_list() -> None:
     assert result.code == 'item.css(".cost::text").get()'
 
 
+def test_a_value_directly_in_the_element_of_the_item() -> None:
+    card = "<li class={}><b>{}</b> £{}</li>"
+    a, b = ITEMS
+    good, bad = (
+        example(card.format(c, "A", 1) + card.format(c, "B", 2), "price", data, [a])
+        for c, data in (("card", b), ("item", b | {"price": None}))
+    )
+
+    finding = compare(good, bad, is_same_item=True).finding
+
+    assert finding.bad_place is not None
+    assert finding.bad_place.node.label == "li.item"
+    assert not is_crossed_out(finding.bad_place, "price")
+
+
+def test_a_value_directly_in_the_root_of_xml() -> None:
+    result = suggestion_for("<cost>12.50</cost>", "12.50", kind="XmlResponse")
+
+    assert result.query.text == "cost::text"
+
+
 def test_a_suggestion_for_json() -> None:
     body = '{"items": [{"cost now": 9.5}], "id": 1}'
     others = [('{"items": [{"cost now": 3.5}]}', "3.5")]
@@ -900,6 +921,9 @@ def test_a_crossed_out_price_is_no_proof() -> None:
         ("old-price", "oldPrice", False),
         ("old-price-label", "wasPrice", False),
         ("original-title", "original_title", False),
+        ("old-price", "old_price_with_tax", False),
+        ("old-price", "was_price_ex_vat", False),
+        ("old-price", "originalPriceInclVat", False),
     ],
 )
 def test_names_of_old_prices(name: str, field: str, is_old: bool) -> None:
