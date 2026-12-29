@@ -18,6 +18,7 @@ from typing import Any
 
 from parsel import Selector
 
+from scrapy_blackbox.codec import is_empty
 from scrapy_blackbox.diff.examples import Example
 from scrapy_blackbox.diff.scope import find_scope
 from scrapy_blackbox.diff.search import (
@@ -92,8 +93,9 @@ class _Item:
     example: Example
     scope: Node
     value: Any
-    # Whether the page still shows the value
+    # Whether the page still shows the value, and not only as an old price
     is_shown: bool
+    is_crossed_out: bool = False
 
     def source(self) -> Selector:
         if self.scope.element is None:
@@ -185,9 +187,13 @@ def _load(examples: Iterable[tuple[Example, Any]]) -> Iterator[_Item]:
             assert tree is not None
             if (scope := find_scope(tree, example)) is not None:
                 places = find_value(scope, value, example.field, example.page["url"])
-                # On a sale the value of the earlier run is there, but crossed out.
-                is_shown = not all(map(is_crossed_out, places))
-                yield _Item(example, scope, value, is_shown)
+                # If the callback found it there, it is what the spider wants.
+                is_old = (
+                    is_empty(example.value)
+                    and bool(places)
+                    and all(is_crossed_out(place, example.field) for place in places)
+                )
+                yield _Item(example, scope, value, bool(places) and not is_old, is_old)
 
 
 def _try(
@@ -205,7 +211,11 @@ def _judge(text: str, item: _Item, shown: str, kind_of_value: Any) -> Verdict:
     if not text:
         return Verdict.NOTHING
     if item.value is not None:
-        if equals_value(text, item.value, item.example.page["url"]):
+        is_known = equals_value(text, item.value, item.example.page["url"])
+        if item.is_crossed_out and (is_known or has_value(text, item.value)):
+            # The price before the sale, but there is a new one.
+            return Verdict.WRONG
+        if is_known:
             return Verdict.SAME
         if has_value(text, item.value):
             return Verdict.CONTAINS

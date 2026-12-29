@@ -100,8 +100,9 @@ def _suggest(comparison: Comparison, earlier_runs: list[Run]) -> Suggestion | No
     if good.neighbours and all(map(is_empty, bad.data.values())):
         # Not the field is the problem, but the loop that finds the items.
         return None
-    was_valid = finding.good_place is None or not is_crossed_out(finding.good_place)
-    if was_valid and is_crossed_out(finding.bad_place):
+    places = (finding.good_place, finding.bad_place)
+    was_old, is_old = (p is not None and is_crossed_out(p, bad.field) for p in places)
+    if is_old and not was_old:
         # The site has a sale, and this is the price before.
         return None
     if (

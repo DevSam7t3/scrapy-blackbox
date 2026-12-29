@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -118,6 +119,20 @@ def test_the_likely_cause(
         assert 'has an empty "price"' in capsys.readouterr().out
     else:
         assert result_of(capsys, tmp_path, "--field", "price")["cause"] == cause
+
+
+def test_a_damaged_earlier_recording_does_not_stop_it(
+    crawl: Crawl, tmp_path: Path, capsys: Any
+) -> None:
+    for html in (GOOD, GOOD, RENAMED):
+        record(crawl, tmp_path, html)
+    damaged = sorted((tmp_path / "site").glob("*.db"))[1]
+    with sqlite3.connect(damaged) as connection:
+        connection.execute("UPDATE bodies SET data = x'00'")
+
+    data = result_of(capsys, tmp_path, "--field", "price")
+
+    assert data["suggestion"]["code"] == 'response.css(".cost::text").get()'
 
 
 def test_the_user_names_the_page(crawl: Crawl, tmp_path: Path, capsys: Any) -> None:

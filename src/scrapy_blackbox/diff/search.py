@@ -36,12 +36,13 @@ MAX_LETTERS_PER_DIGIT = 3
 # A number at the start can have a longer unit, such as "5 stars".
 MAX_LETTERS_OF_UNIT = 6
 
-# A price that is no longer valid
+# A price that is no longer valid: "old-price", "priceWas", "compare-at-price", "was"
 _CROSSED_OUT_TAGS = ("s", "del", "strike")
-_CROSSED_OUT_NAME = re.compile(
-    r"[.#](\w+-)?(was|old|rrp|strike|before|original|previous|crossed)(-\w+)?(?![\w-])",
-    re.IGNORECASE,
-)
+_CROSSED_OUT_WORDS = {"was", "old", "rrp", "msrp", "strike", "crossed", "before"}
+_CROSSED_OUT_WORDS |= {"original", "previous", "compare", "list"}
+_WORDS_AROUND_PRICE = {"price", "amount", "cost", "value", "at", "out", "through"}
+# With one of these a text is a price, whatever is around the number.
+_CURRENCY = re.compile(r"[£$€¥₹]|\b(EUR|USD|GBP)\b")
 
 # These often repeat the name of the page.
 _NAVIGATION = re.compile(r"(nav|footer)\b|.*\bbreadcrumb", re.IGNORECASE)
@@ -170,7 +171,7 @@ def rank(place: Place, field: str) -> tuple[bool, ...]:
     )
     return (
         place.node.is_code,
-        is_crossed_out(place),
+        is_crossed_out(place, field),
         any(node.label == "head" for node in place.node.path()),
         not (is_heading or any(word in label for word in words)),
         any(_NAVIGATION.match(node.label) for node in place.node.path(place.scope)),
@@ -179,12 +180,29 @@ def rank(place: Place, field: str) -> tuple[bool, ...]:
     )
 
 
-def is_crossed_out(place: Place) -> bool:
-    """Whether the page shows it as something old, such as the price before a sale."""
-    return any(
-        node.label.partition(".")[0] in _CROSSED_OUT_TAGS
-        or _CROSSED_OUT_NAME.search(node.label) is not None
-        for node in place.node.path(place.scope)
+def is_crossed_out(place: Place, field: str) -> bool:
+    """Whether the page shows it as something old, such as the price before a sale.
+
+    Not if the field itself is about that, such as ``old_price``.
+    """
+    if _CROSSED_OUT_WORDS & set(words_of(field)):
+        return False
+    nodes = place.node.path(place.scope)
+    has_tag = any(re.split(r"[.#\[]", n.label)[0] in _CROSSED_OUT_TAGS for n in nodes)
+    # Further outside such a name is about something else.
+    names = [name for n in nodes[-2:] for name in re.findall(r"[.#]([\w-]+)", n.label)]
+    return has_tag or any(map(_is_name_of_old_price, names))
+
+
+def _is_name_of_old_price(name: str) -> bool:
+    words = re.findall(r"[a-z]+|[A-Z][a-z]*", name)
+    found = {word.casefold() for word in words}
+    # "list" alone is a list, and "old-town" is no price.
+    is_clear = found != {"list"} and found != {"compare"}
+    return (
+        bool(found & _CROSSED_OUT_WORDS)
+        and found <= _CROSSED_OUT_WORDS | _WORDS_AROUND_PRICE
+        and is_clear
     )
 
 
@@ -241,7 +259,8 @@ def _is_number(text: str) -> bool:
     n_digits, n_letters = sum(map(str.isdigit, text)), _count_letters(text)
     starts_with_number = re.match(r"\W*\d", text) is not None
     return n_digits > 0 and (
-        n_letters <= n_digits * MAX_LETTERS_PER_DIGIT
+        _CURRENCY.search(text) is not None
+        or n_letters <= n_digits * MAX_LETTERS_PER_DIGIT
         or (starts_with_number and n_letters <= MAX_LETTERS_OF_UNIT)
     )
 

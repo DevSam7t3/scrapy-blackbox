@@ -15,7 +15,13 @@ from scrapy_blackbox.codec import TYPE, VALUE
 from scrapy_blackbox.diff import Cause, Example, compare, suggest
 from scrapy_blackbox.diff.outline import compare_around
 from scrapy_blackbox.diff.scope import find_scope, is_in_same_element
-from scrapy_blackbox.diff.search import Place, find_value, looks_like, spellings
+from scrapy_blackbox.diff.search import (
+    Place,
+    find_value,
+    is_crossed_out,
+    looks_like,
+    spellings,
+)
 from scrapy_blackbox.diff.selectors import Query
 from scrapy_blackbox.diff.tree import Node, parse, title
 from scrapy_blackbox.store.runs import Run, Status
@@ -91,6 +97,8 @@ def test_other_ways_to_write_a_number() -> None:
         ("Coming soon", "1 December 2026", "1 December 2026", False),
         ("Not available", "£1.50 per month", "£1.50 per month", False),
         ("Sold out", "5 stars", "5 stars", False),
+        ("Not available", "$5 per person", "$5 per person", False),
+        ("Sold out", "From £5", "From £5", False),
         ("Sensor", "iPhone 4", "iPhone 4", True),
         ("", "Relay", "Relay", False),
     ],
@@ -811,3 +819,56 @@ def test_a_page_with_two_products_does_not_make_a_list() -> None:
 
     assert result is not None
     assert result.code == 'response.css(".cost::text").get()'
+
+
+NOT_ON_SALE = "<div class=pr><span class=amount>£{0}.00</span></div>"
+ON_SALE = (
+    "<div class=pr><del><span class=amount>£{0}.00</span></del>"
+    "<ins><span class=amount>£7.00</span></ins></div>"
+)
+
+
+def test_a_crossed_out_price_is_no_proof() -> None:
+    # The markup of WooCommerce. The first amount is the old price during a sale.
+    others = [(NOT_ON_SALE.format(n), f"£{n}.00") for n in (3, 4, 5)]
+    others.append((ON_SALE.format(9), "£9.00"))
+
+    result = suggestion_for(NOT_ON_SALE.format(2), "£2.00", others)
+
+    assert result is None or result.query.text != ".amount::text"
+    page = Selector(text=ON_SALE.format(9))
+    assert result is None or result.query.run(page) != "£9.00"
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "is_old"),
+    [
+        ("oldPrice", "price", True),
+        ("price--old", "price", True),
+        ("old_price", "price", True),
+        ("price_was", "price", True),
+        ("compare-at-price", "price", True),
+        ("list-price", "price", True),
+        ("was", "price", True),
+        ("strike-through", "price", True),
+        # These mean something else.
+        ("list", "price", False),
+        ("old-town", "city", False),
+        ("threshold", "price", False),
+        ("original-content", "price", False),
+        ("regular-price", "price", False),
+        # Here the old price is what the spider wants.
+        ("old-price", "old_price", False),
+        ("original-title", "original_title", False),
+    ],
+)
+def test_names_of_old_prices(name: str, field: str, is_old: bool) -> None:
+    (place,) = find_value(html(f"<b class='{name}'>£9.00</b>"), "£9.00", field, "")
+
+    assert is_crossed_out(place, field) == is_old
+
+
+def test_an_old_price_further_outside_is_no_reason() -> None:
+    tree = html("<div class=before><div class=box><b>£9.00</b></div></div>")
+
+    assert not is_crossed_out(find_value(tree, "£9.00", "price", "")[0], "price")

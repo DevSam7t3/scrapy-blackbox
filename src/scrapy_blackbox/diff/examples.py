@@ -5,8 +5,10 @@ from __future__ import annotations
 import dataclasses
 import json
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from scrapy_blackbox.codec import TYPE, is_empty
@@ -145,7 +147,15 @@ def more_bad(
         return _all_lacking(bad.run, page, fitting, bad.field, known)
 
     found = _more(bad, choose, limit * MANY_MORE)
-    known_values = [(each, _known_value(each, earlier_runs)) for each in found]
+    cache: Cache = {}
+    known_values = []
+    n_known = 0
+    for example in found:
+        # When there are enough, the others only take time.
+        is_enough = n_known >= limit
+        value = None if is_enough else _known_value(example, earlier_runs, cache)
+        n_known += value is not None
+        known_values.append((example, value))
     # Those that an earlier run knows prove the most.
     known_values.sort(key=lambda entry: entry[1] is None)
     chosen = known_values[:limit]
@@ -202,10 +212,12 @@ def _with_bodies(run: Run, examples: list[Example]) -> list[Example]:
     return loaded
 
 
-def _known_value(example: Example, earlier_runs: list[Run]) -> Any:
+def _known_value(example: Example, earlier_runs: list[Run], cache: Cache) -> Any:
     for run in earlier_runs:
-        if (same := _same_item(run, example, needs_body=False)) is not None:
-            return same.value
+        for page in _same_pages(run, example, cache):
+            item = _find_same(example, page)
+            if item is not None and not is_empty(item.data.get(example.field)):
+                return item.data[example.field]
     return None
 
 
@@ -317,32 +329,67 @@ def _examples(
     return found
 
 
-def _same_item(run: Run, bad: Example, *, needs_body: bool = True) -> Example | None:
+@dataclass(frozen=True, slots=True)
+class _EarlierPage:
+    """The items of a page in an earlier run."""
+
+    page: Row
+    items: list[_Item]
+    # How many items have a value, for each class, field and value
+    counts: Counter[tuple[str, str, str]]
+
+
+# For the file of a run and the request of a page. A list has many items on one page.
+Cache = dict[tuple[Path, str], list[_EarlierPage]]
+
+
+def _same_item(run: Run, bad: Example) -> Example | None:
     """The same item on the same page in another run, if it has the field there."""
-    try:
-        with open_recording(run.path) as connection:
-            recording = Recording(connection)
-            requests, is_same_page = recording.find([bad.address])
-            if not is_same_page:
-                return None
-            for request in reversed(requests):
-                last = recording.last_attempt(request)
-                page = recording.page(last)
-                if page is None or not _is_same_request(last, bad.page):
-                    continue
-                page |= {name: last[name] for name in ("callback", "key")}
-                items = _items(recording, page)
-                item = _find_same(bad, items)
-                if item is None or is_empty(item.data.get(bad.field)):
-                    continue
-                (example,) = _examples(run, page, bad.field, [item], items)
-                example = _with_body(recording, example)
-                if example.body is not None or not needs_body:
-                    return example
-    except RecordingError:
-        # A damaged recording must not hide the others.
-        pass
+    for page in _same_pages(run, bad, {}):
+        item = _find_same(bad, page)
+        if item is None or is_empty(item.data.get(bad.field)):
+            continue
+        examples = _examples(run, page.page, bad.field, [item], page.items)
+        try:
+            (example,) = _with_bodies(run, examples)
+        except RecordingError:
+            # A damaged recording must not hide the others.
+            return None
+        if example.body is not None:
+            return example
     return None
+
+
+def _same_pages(run: Run, bad: Example, cache: Cache) -> list[_EarlierPage]:
+    """What another run knows about the page, its newest version first."""
+    key = (run.path, bad.page["request_id"])
+    if key not in cache:
+        try:
+            with open_recording(run.path) as connection:
+                cache[key] = _read_same_pages(Recording(connection), bad)
+        except RecordingError:
+            # A damaged recording must not hide the others.
+            cache[key] = []
+    return cache[key]
+
+
+def _read_same_pages(recording: Recording, bad: Example) -> list[_EarlierPage]:
+    requests, is_same_page = recording.find([bad.address])
+    found = []
+    for request in reversed(requests) if is_same_page else []:
+        last = recording.last_attempt(request)
+        page = recording.page(last)
+        if page is None or not _is_same_request(last, bad.page):
+            continue
+        page |= {name: last[name] for name in ("callback", "key")}
+        items = _items(recording, page)
+        counts = Counter(
+            (item.item_class, name, json.dumps(value))
+            for item in items
+            for name, value in item.data.items()
+        )
+        found.append(_EarlierPage(page, items, counts))
+    return found
 
 
 def _is_same_request(request: Row, page: Row) -> bool:
@@ -352,23 +399,25 @@ def _is_same_request(request: Row, page: Row) -> bool:
     return bool(request["method"] == page["method"] == "GET")
 
 
-def _find_same(bad: Example, items: list[_Item]) -> _Item | None:
+def _find_same(bad: Example, page: _EarlierPage) -> _Item | None:
     """The item with the most values of the bad one that only it has."""
-    fitting = [i for i in items if bad.item_class in (None, i.item_class)]
+    fitting = [i for i in page.items if bad.item_class in (None, i.item_class)]
     if len(fitting) == 1 and not bad.neighbours:
         return fitting[0]
-    if not any(not is_empty(value) for value in bad.data.values()):
+    if all(map(is_empty, bad.data.values())):
         # The bad page has no item, or only an empty one, so any with the field will do.
         return next((i for i in fitting if not is_empty(i.data.get(bad.field))), None)
+    # Only the values that a single item has
+    telling = {
+        name: value
+        for name, value in bad.data.items()
+        if name != bad.field
+        and not is_empty(value)
+        and page.counts[bad.item_class or "", name, json.dumps(value)] == 1
+    }
 
     def count_equal(item: _Item) -> int:
-        return sum(
-            not is_empty(value)
-            and item.data.get(name) == value
-            and sum(each.data.get(name) == value for each in fitting) == 1
-            for name, value in bad.data.items()
-            if name != bad.field
-        )
+        return sum(item.data.get(name) == value for name, value in telling.items())
 
     best = max(fitting, key=count_equal, default=None)
     return best if best is not None and count_equal(best) else None
