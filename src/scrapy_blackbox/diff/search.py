@@ -29,8 +29,19 @@ LAST_WITH_SPACES = "\u2e7f"
 # What a number can have next to it, such as "EUR", and still look like a price.
 MAX_LETTERS_AROUND_NUMBER = 4
 
-# A value with more letters is a name, also if it has a number, such as "Chapter 2".
-MAX_LETTERS_OF_NUMBER = 6
+# With more letters for each digit a value is a name, such as "The Hunger Games #1", and
+# no number or date, such as "£1.50 per month" or "1 December 2026".
+MAX_LETTERS_PER_DIGIT = 3
+
+# A number at the start can have a longer unit, such as "5 stars".
+MAX_LETTERS_OF_UNIT = 6
+
+# A price that is no longer valid
+_CROSSED_OUT_TAGS = ("s", "del", "strike")
+_CROSSED_OUT_NAME = re.compile(
+    r"[.#](\w+-)?(was|old|rrp|strike|before|original|previous|crossed)(-\w+)?(?![\w-])",
+    re.IGNORECASE,
+)
 
 # These often repeat the name of the page.
 _NAVIGATION = re.compile(r"(nav|footer)\b|.*\bbreadcrumb", re.IGNORECASE)
@@ -152,14 +163,28 @@ def rank(place: Place, field: str) -> tuple[bool, ...]:
     """Spiders mostly read elements of the page itself, named like the field."""
     label = _ATTRIBUTE_NAME.sub("[", place.node.label.casefold())
     words = words_of(field)
-    is_heading = place.node.label.startswith("h1") and bool(HEADINGS & set(words))
+    is_heading = (
+        place.is_exact
+        and place.node.label.startswith("h1")
+        and bool(HEADINGS & set(words))
+    )
     return (
         place.node.is_code,
+        is_crossed_out(place),
         any(node.label == "head" for node in place.node.path()),
         not (is_heading or any(word in label for word in words)),
         any(_NAVIGATION.match(node.label) for node in place.node.path(place.scope)),
         not place.is_exact,
         place.attribute is not None,
+    )
+
+
+def is_crossed_out(place: Place) -> bool:
+    """Whether the page shows it as something old, such as the price before a sale."""
+    return any(
+        node.label.partition(".")[0] in _CROSSED_OUT_TAGS
+        or _CROSSED_OUT_NAME.search(node.label) is not None
+        for node in place.node.path(place.scope)
     )
 
 
@@ -169,22 +194,31 @@ def words_of(field: str) -> list[str]:
 
 def equals_value(text: str, value: Any, page_url: str) -> bool:
     """Whether a text is an encoded value of an item, or a relative link to it."""
-    address = str(without_tags(value))
-    if len(address) > MAX_SEARCH_LENGTH:
-        return one_space(address).casefold() == text.casefold()
-    return text.casefold() in map(str.casefold, spellings(value)) or (
-        address.startswith(("http://", "https://"))
-        and _leads_to(LINK_ATTRIBUTES[0], text, address, page_url)
+    whole = str(without_tags(value))
+    return (
+        text.casefold() == one_space(whole).casefold()
+        or text.casefold() in map(str.casefold, _short_spellings(value))
+        or (
+            whole.startswith(("http://", "https://"))
+            and _leads_to(LINK_ATTRIBUTES[0], text, whole, page_url)
+        )
     )
 
 
 def has_value(text: str, value: Any) -> bool:
-    """Whether a text contains an encoded value of an item."""
-    text = text.casefold()
+    """Whether a text contains an encoded value of an item, and more."""
+    text, whole = text.casefold(), one_space(str(without_tags(value))).casefold()
+    if len(whole) > MAX_SEARCH_LENGTH:
+        return whole in text
     return any(
         len(each) >= MIN_LENGTH_IN_TEXT and _contains(text, each)
-        for each in map(str.casefold, spellings(value))
+        for each in map(str.casefold, _short_spellings(value))
     )
+
+
+def _short_spellings(value: Any) -> list[str]:
+    """Without the start of a long text, which is not the value itself."""
+    return [each for each in spellings(value) if len(each) < MAX_SEARCH_LENGTH]
 
 
 def looks_like(text: str, example: str, value: Any) -> bool:
@@ -195,12 +229,20 @@ def looks_like(text: str, example: str, value: Any) -> bool:
     """
     if not text:
         return False
-    known = next(iter(spellings(value)), example)
-    is_number = _NUMBER.search(known) is not None
-    if not is_number or _count_letters(known) > MAX_LETTERS_OF_NUMBER:
+    if not _is_number(next(iter(spellings(value)), example)):
         return True
     return _NUMBER.search(text) is not None and (
         _count_letters(text) <= _count_letters(example) + MAX_LETTERS_AROUND_NUMBER
+    )
+
+
+def _is_number(text: str) -> bool:
+    """Whether a value is mostly a number, a price or a date."""
+    n_digits, n_letters = sum(map(str.isdigit, text)), _count_letters(text)
+    starts_with_number = re.match(r"\W*\d", text) is not None
+    return n_digits > 0 and (
+        n_letters <= n_digits * MAX_LETTERS_PER_DIGIT
+        or (starts_with_number and n_letters <= MAX_LETTERS_OF_UNIT)
     )
 
 

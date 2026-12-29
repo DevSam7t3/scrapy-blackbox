@@ -11,7 +11,7 @@ from typing import Any
 
 from scrapy_blackbox.codec import TYPE, is_empty
 from scrapy_blackbox.inputs import callback_text
-from scrapy_blackbox.outcomes import Reason
+from scrapy_blackbox.outcomes import BodyState, Reason
 from scrapy_blackbox.store.baseline import split_drop_name
 from scrapy_blackbox.store.queries import Recording, Row
 from scrapy_blackbox.store.reader import RecordingError, open_recording
@@ -28,8 +28,11 @@ ORDER BY pages.id DESC
 """
 
 # Of a long list only so many items are used, and together the pages must not be larger.
-MAX_ITEMS_OF_PAGE = 20
+MAX_ITEMS_OF_PAGE = 10
 MAX_SIZE_OF_PAGES = 10_000_000
+
+# So many times more items are asked for, to find those that an earlier run knows.
+MANY_MORE = 10
 
 # (callback, item class)
 Kind = tuple[str, str]
@@ -141,8 +144,13 @@ def more_bad(
         fitting = [i for i in items if bad.item_class in (None, i.item_class)]
         return _all_lacking(bad.run, page, fitting, bad.field, known)
 
-    found = _more(bad, choose, limit)
-    return [(example, _known_value(example, earlier_runs)) for example in found]
+    found = _more(bad, choose, limit * MANY_MORE)
+    known_values = [(each, _known_value(each, earlier_runs)) for each in found]
+    # Those that an earlier run knows prove the most.
+    known_values.sort(key=lambda entry: entry[1] is None)
+    chosen = known_values[:limit]
+    loaded = _with_bodies(bad.run, [example for example, _ in chosen])
+    return list(zip(loaded, [value for _, value in chosen], strict=False))
 
 
 def more_good(bad: Example, limit: int) -> list[Example]:
@@ -151,35 +159,47 @@ def more_good(bad: Example, limit: int) -> list[Example]:
     def choose(page: Row, items: list[_Item]) -> list[Example]:
         return _all_filled(bad.run, page, items, bad)
 
-    return _more(bad, choose, limit)
+    return _with_bodies(bad.run, _more(bad, choose, limit))
 
 
 def _more(
     bad: Example, choose: Callable[[Row, list[_Item]], list[Example]], limit: int
 ) -> list[Example]:
-    """Items from the bad page and others of its callback, if the body is saved.
+    """Items from the bad page and others of its callback whose body is saved.
 
     Each page only gives some of them, so that a long list is not all there is.
     """
     found: list[Example] = []
-    size = 0
     own = (bad.page["request_id"], bad.position)
     with open_recording(bad.run.path) as connection:
         recording = Recording(connection)
         for page in map(dict, connection.execute(PAGES)):
-            if len(found) >= limit or size > MAX_SIZE_OF_PAGES:
+            if len(found) >= limit:
                 break
-            if page["callback"] != bad.page["callback"]:
-                continue
-            examples = [
-                example
-                for example in choose(page, _items(recording, page))
-                if (page["request_id"], example.position) != own
-            ][: max(1, limit // 2)]
-            if examples and (body := _with_body(recording, examples[0]).body):
-                size += len(body)
-                found += [replace(example, body=body) for example in examples]
+            is_same_callback = page["callback"] == bad.page["callback"]
+            if is_same_callback and page["body_state"] == BodyState.SAVED:
+                found += [
+                    example
+                    for example in choose(page, _items(recording, page))
+                    if (page["request_id"], example.position) != own
+                ][:MAX_ITEMS_OF_PAGE]
     return found[:limit]
+
+
+def _with_bodies(run: Run, examples: list[Example]) -> list[Example]:
+    """The examples with their pages, until these are too large together."""
+    loaded: list[Example] = []
+    bodies: dict[str, str | None] = {}
+    with open_recording(run.path) as connection:
+        recording = Recording(connection)
+        for example in examples:
+            key = example.page["request_id"]
+            if key not in bodies:
+                if sum(len(body or "") for body in bodies.values()) > MAX_SIZE_OF_PAGES:
+                    break
+                bodies[key] = _with_body(recording, example).body
+            loaded.append(replace(example, body=bodies[key]))
+    return loaded
 
 
 def _known_value(example: Example, earlier_runs: list[Run]) -> Any:

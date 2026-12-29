@@ -98,8 +98,8 @@ def test_a_renamed_class_with_a_protected_run_as_the_good_example(
     assert "Likely cause: the selector." in text
     assert "+   p.cost   <- here" in text
     assert """Suggestion: response.css(".cost::text").get()""" in text
-    assert "It finds a value in all 3 saved pages" in text
-    assert "In 3 it is the same as in an earlier run." in text
+    assert "It finds a value in all 3 saved pages that were tried without it." in text
+    assert "In 3 it matches that of an earlier run." in text
     assert "Try your code on it: scrapy blackbox replay site --run" in text
 
 

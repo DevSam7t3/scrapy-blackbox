@@ -24,7 +24,7 @@ from scrapy_blackbox.diff import (
 )
 from scrapy_blackbox.diff.outline import shorten_lines
 from scrapy_blackbox.diff.scope import is_in_same_element
-from scrapy_blackbox.diff.search import Place
+from scrapy_blackbox.diff.search import Place, is_crossed_out
 from scrapy_blackbox.explain import gaps
 from scrapy_blackbox.inputs import callback_text
 from scrapy_blackbox.outcomes import BODY_TEXTS, BodyState
@@ -100,6 +100,10 @@ def _suggest(comparison: Comparison, earlier_runs: list[Run]) -> Suggestion | No
     if good.neighbours and all(map(is_empty, bad.data.values())):
         # Not the field is the problem, but the loop that finds the items.
         return None
+    was_valid = finding.good_place is None or not is_crossed_out(finding.good_place)
+    if was_valid and is_crossed_out(finding.bad_place):
+        # The site has a sale, and this is the price before.
+        return None
     if (
         bad.neighbours
         and good.neighbours
@@ -128,19 +132,26 @@ def _suggestion_text(suggestion: Suggestion, bad: Example) -> str:
         lines.append(f'  No other page without "{field}" was there to try it on.')
     else:
         found = _share(suggestion.n_found, suggestion.n_tried)
-        lines.append(f'  It finds a value in {found} {what} without "{field}".')
+        lines.append(
+            f"  It finds a value in {found} {what} that were tried without it."
+        )
     if suggestion.n_same:
-        lines.append(f"  In {suggestion.n_same} it is the same as in an earlier run.")
+        lines.append(f"  In {suggestion.n_same} it matches that of an earlier run.")
     if suggestion.n_contains:
         lines.append(
             f"  In {suggestion.n_contains} the text has the value of an earlier run, "
             "but more around it."
         )
     if suggestion.n_good:
-        same = _share(suggestion.n_good_same, suggestion.n_good)
+        same = _share(suggestion.n_good_found, suggestion.n_good)
         lines.append(f"  It finds the right value in {same} that have the field.")
-    if suggestion.n_good_same < suggestion.n_good:
+    if suggestion.n_good_found < suggestion.n_good:
         lines.append("  In the others it finds nothing, so keep the old one for them.")
+    if not suggestion.n_same and not suggestion.n_contains:
+        lines.append(
+            f'  Nobody knows the right values of those without "{field}", so look at '
+            "what replay finds."
+        )
     return "\n".join(lines)
 
 

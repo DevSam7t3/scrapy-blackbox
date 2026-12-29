@@ -1,8 +1,11 @@
 """Suggests a selector for a value that has moved, and tries it on the saved pages.
 
 A wrong suggestion is worse than none. So each query is tried on other items too, both
-without the field and with it. One wrong value rules it out, and there must be at least
-one item whose right value is known from somewhere else.
+without the field and with it. One wrong value rules it out, and there must be a proof
+that it finds the right one. The best is an item without the field whose value an
+earlier run knows. Items with the field only prove a query that names the element. One
+that goes by its position, such as the first paragraph, can find something else on other
+pages.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from scrapy_blackbox.diff.search import (
     equals_value,
     find_value,
     has_value,
+    is_crossed_out,
     looks_like,
 )
 from scrapy_blackbox.diff.selectors import Query, candidates
@@ -74,7 +78,7 @@ class Suggestion:
     n_contains: int
     # How many items of this run have the field, and for how many it finds that value
     n_good: int
-    n_good_same: int
+    n_good_found: int
 
     @property
     def code(self) -> str:
@@ -116,7 +120,9 @@ def suggest(
         # A selector would only get a part of it.
         return None
     others, good = list(others), list(good)
-    is_in_item = any(each.neighbours for each in (bad, *good, *(o for o, _ in others)))
+    is_part = [bool(each.neighbours) for each in (bad, *good, *(o for o, _ in others))]
+    # A page with a single product can have two of them by exception.
+    is_in_item = sum(is_part) * 2 > len(is_part)
     source = _Item(bad, place.scope, value, is_shown=True).source()
     tallies = []
     for query in candidates(place, bad.field, bad.data, is_in_item=is_in_item):
@@ -144,7 +150,7 @@ def suggest(
         n_same=best.count(Verdict.SAME),
         n_contains=best.count(Verdict.CONTAINS),
         n_good=len(best.good),
-        n_good_same=len(best.good) - best.good.count(Verdict.NOTHING),
+        n_good_found=len(best.good) - best.good.count(Verdict.NOTHING),
     )
 
 
@@ -154,14 +160,15 @@ def _is_proven(tally: Tally, n_known: int) -> bool:
         return False
     n_right = tally.count(Verdict.SAME, Verdict.CONTAINS)
     n_good_right = len(tally.good) - tally.good.count(Verdict.NOTHING)
+    is_proven = n_right > 0 or (n_good_right > 0 and tally.query.is_named)
     # Some prices change between two runs, but not most of them.
-    return n_right + n_good_right > 0 and n_right * 2 >= n_known
+    return is_proven and n_right * 2 >= n_known
 
 
-def _quality(tally: Tally) -> tuple[int, int]:
+def _quality(tally: Tally) -> tuple[bool, int, int]:
     verdicts = [*tally.bad, *tally.good]
     n_found = len(verdicts) - verdicts.count(Verdict.NOTHING)
-    return n_found, -verdicts.count(Verdict.CONTAINS)
+    return tally.query.is_named, n_found, -verdicts.count(Verdict.CONTAINS)
 
 
 def _load(examples: Iterable[tuple[Example, Any]]) -> Iterator[_Item]:
@@ -178,7 +185,9 @@ def _load(examples: Iterable[tuple[Example, Any]]) -> Iterator[_Item]:
             assert tree is not None
             if (scope := find_scope(tree, example)) is not None:
                 places = find_value(scope, value, example.field, example.page["url"])
-                yield _Item(example, scope, value, is_shown=bool(places))
+                # On a sale the value of the earlier run is there, but crossed out.
+                is_shown = not all(map(is_crossed_out, places))
+                yield _Item(example, scope, value, is_shown)
 
 
 def _try(

@@ -18,17 +18,17 @@ def is_in_same_element(
 ) -> bool:
     """Whether the loop of a spider can still reach the value of an item.
 
-    The loop goes over elements that have all values. So the nearest element around the
-    value and another one, such as the name, must be the same as before.
+    The loop goes over elements that have all values, such as ``li.card`` with a name
+    and a price. If ``li.card`` is still there, but the price is outside of it now, the
+    loop does not reach it. If it has another name now, nobody knows.
     """
     for name, value in good_item.data.items():
         now = item.data.get(name)
         if name == good_item.field or is_empty(value) or is_empty(now):
             continue
-        before = _around(good, value, name, good_item)
-        after = _around(bad, now, name, item)
-        if before is not None and after is not None:
-            return before.label in {node.label for node in after.path(bad.scope.parent)}
+        if (before := _around(good, value, name, good_item)) is not None:
+            same = {id(n) for n in bad.scope.walk() if n.label == before.label}
+            return not same or any(id(node) in same for node in bad.node.path())
     return True
 
 

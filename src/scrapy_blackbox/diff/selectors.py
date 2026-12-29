@@ -32,15 +32,17 @@ _NAME = re.compile(r"-?[A-Za-z_][\w-]*")
 
 # How an element looks: "col-md-6", "mt-5", "row". Many others have these too.
 _LAYOUT = re.compile(
-    r"(col|row|container|wrapper|inner|grid|flex|text|font|bg|fs|fw|btn|[mp][tblrxyse]?|[wh]"
+    r"(font|text|bg|border|rounded|shadow|items|justify|tracking|leading|gap|space)-[\w-]+"
+    r"|(col|row|container|wrapper|inner|grid|flex|fs|fw|btn|[mp][tblrxyse]?|[wh]"
     r"|active|left|right|center|small|large|bold|clearfix)(-(xs|sm|md|lg|xl|\d+))*"
 )
 
-# Made by a tool: "css-1x9k", "Price_price__x7Kd2", "gsTqRw"
+# Made by a tool: "css-1x9k", "Price_price__x7Kd2", "gsTqRw", "e1pl6npa6"
 _GENERATED = (
     re.compile(r"(css|sc|jss|emotion|svelte)-.*"),
     re.compile(r".*__\w*[\dA-Z]\w*"),
     re.compile(r"[^aeiouAEIOU_-]{5,8}"),
+    re.compile(r"(?=.*\d[a-z]+\d)[a-z\d]{6,}"),
 )
 
 
@@ -53,6 +55,8 @@ class Query:
     text: str
     # For a value that is spread over several elements, such as "<b>45</b>.17"
     is_joined: bool = False
+    # Whether it names the element or its label, and not only its position
+    is_named: bool = True
 
     @property
     def code(self) -> str:
@@ -107,11 +111,15 @@ def _html_queries(
 
 def _with_ending(selectors: list[str], place: Place) -> Iterator[Query]:
     for selector in selectors:
+        last = selector.split()[-1]
+        has_name = re.search(r"[.#\[]", last) is not None and _is_good(last)
+        is_named = last in TELLING_TAGS or has_name
         if place.attribute is None:
-            yield Query("css", f"{selector}::text")
-            yield Query("css", selector, is_joined=True)
+            yield Query("css", f"{selector}::text", is_named=is_named)
+            yield Query("css", selector, is_joined=True, is_named=is_named)
         elif _NAME.fullmatch(place.attribute):
-            yield Query("css", f"{selector}::attr({place.attribute})")
+            text = f"{selector}::attr({place.attribute})"
+            yield Query("css", text, is_named=is_named)
 
 
 def _selectors(place: Place) -> Iterator[str]:
