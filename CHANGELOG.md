@@ -5,11 +5,18 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Added
 
 - A crawl ends with a warning if it yields no items of a class, or far fewer than earlier
   crawls with the same arguments. `BLACKBOX_WATCH_ITEMS = False` turns it off, and
   `scrapy blackbox accept` makes the new number normal. `runs` and the HTML report show it.
+
+### Changed
+
+- The hint below a warning names the run to accept, since a newer one can be a crawl with
+  other arguments.
 
 ### Fixed
 
@@ -176,7 +183,8 @@ The first alpha. Replay is not available yet.
   pages of each callback is kept.
 - `meta`, dates, decimals, tuples and item objects are saved with their types.
 
-[Unreleased]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/DevSam7t3/scrapy-blackbox/compare/v0.4.0a1...v0.4.1
