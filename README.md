@@ -26,8 +26,10 @@ network.
 </p>
 
 <p align="center">
-  <img alt="A report: 60 of 63 pages need attention, because the price is empty. After the last change of the code, all 60 are fixed." src="https://raw.githubusercontent.com/DevSam7t3/scrapy-blackbox/main/docs/images/report-overview.png" width="880" />
+  <img alt="Demo: a crawl finishes, but every price is None. scrapy blackbox diff shows that the class price_color became price-now, and suggests a new selector. After one changed line, scrapy blackbox replay says that 11 pages are fixed." src="https://raw.githubusercontent.com/DevSam7t3/scrapy-blackbox/main/docs/images/demo.gif" width="880" />
 </p>
+
+<p align="center"><sub>Real output, shortened. The redesign was simulated on a practice shop.</sub></p>
 
 ---
 
@@ -57,6 +59,10 @@ Crawl as always, and ask what went wrong:
 scrapy crawl shop
 scrapy blackbox report shop --open
 ```
+
+<p align="center">
+  <img alt="A report: 60 of 63 pages need attention, because the price is empty. After the last change of the code, all 60 are fixed." src="https://raw.githubusercontent.com/DevSam7t3/scrapy-blackbox/main/docs/images/report-overview.png" width="880" />
+</p>
 
 Repair the selector, and try it on the pages that failed:
 
