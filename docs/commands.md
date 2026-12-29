@@ -15,17 +15,18 @@ All commands start with `scrapy blackbox`, and run in the folder of your project
 | [`runs`](#runs) | Lists the recordings |
 | [`clean`](#clean) | Deletes old recordings |
 
-## Options of all commands
+## Common options
 
 | Option | Meaning |
 |---|---|
-| `--run ID` | Use this run and not the newest. The start of the id is enough |
-| `--file FILE` | Read this one recording, such as an export |
+| `--run ID` | Use this run and not the newest. The start of the id is enough. Not for `runs` and `clean` |
+| `--file FILE` | Read this one recording, such as an export. Not for `clean` and `accept` |
 | `--dir FOLDER` | The folder with the recordings, if a spider sets `BLACKBOX_DIR` itself |
 | `--json` | Print JSON for other programs |
+| `-o FILE`, `--output FILE` | Where `export`, `report` and `replay --html` write. A file that exists is never replaced |
 
 The exit code is 0 if all is well, 1 if `why`, `replay` or `diff` found a problem, and 2 if
-there was nothing to work with. A page that fails as in the crawl is a problem too.
+there was nothing to work with or the command was wrong. A page that fails as in the crawl is a problem too.
 
 ```sh
 scrapy blackbox why shop https://shop.example/p/123 --run 20261227 --json
@@ -66,6 +67,17 @@ scrapy blackbox replay shop --watch          # again each time you save the code
 scrapy blackbox replay shop --html --open    # with a report in the browser
 ```
 
+| Option | Meaning |
+|---|---|
+| `--url`, `--request`, `--callback`, `--tag`, `--failed` | Only these pages |
+| `--limit N` | At most N pages, failed ones first |
+| `--field NAME` | Compare only this field of the items |
+| `-a NAME=VALUE` | Replace an argument of the recorded spider |
+| `--watch` | Replay again each time you save the code |
+| `--html` | Also write a report, as `<run>-replay.html` next to the recording or with `-o` |
+| `--no-spider-middlewares` | Without the spider middlewares of your project |
+| `--no-selectors` | Do not look for selectors that match nothing, which is a little quicker |
+
 See [Replay](replay.md).
 
 ## diff
@@ -75,7 +87,7 @@ scrapy blackbox diff shop --field price
 scrapy blackbox diff shop https://shop.example/p/123 --field price
 ```
 
-See [Compare and speed](diff-and-slow.md).
+See [Empty fields and slow crawls](diff-and-slow.md).
 
 ## slow
 
@@ -83,7 +95,7 @@ See [Compare and speed](diff-and-slow.md).
 scrapy blackbox slow shop
 ```
 
-See [Compare and speed](diff-and-slow.md#find-out-what-is-slow).
+See [Empty fields and slow crawls](diff-and-slow.md#find-out-what-is-slow).
 
 ## report
 
@@ -92,7 +104,9 @@ scrapy blackbox report shop --open
 scrapy blackbox report shop --failed --no-bodies -o failures.html
 ```
 
-See [HTML report](report.md).
+Without `-o` the file is `<run>.html` next to the recording. `--url`, `--callback`, `--tag`,
+`--failed` and `--limit` choose pages, and `--no-bodies` leaves the saved pages out. See
+[HTML report](report.md).
 
 ## accept
 
@@ -109,7 +123,8 @@ scrapy blackbox accept shop
 scrapy blackbox export shop --failed -o failed.db
 ```
 
-`--url`, `--callback`, `--tag`, `--failed` and `--limit` choose pages. See
+Without `-o` the file is in the current folder. `--url`, `--callback`, `--tag`, `--failed` and
+`--limit` choose pages. See
 [Recordings from a server](servers.md).
 
 ## runs

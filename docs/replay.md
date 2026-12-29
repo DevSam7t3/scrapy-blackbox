@@ -13,8 +13,8 @@ pipelines and the downloads do not run. Your spider middlewares do.
 | `uncertain` | A difference, but the callback used something that is not in the recording |
 | `cannot replay` | The reason is shown, such as a request that the callback awaits for the first time |
 
-Choose pages with `--url`, `--request`, `--callback`, `--tag` or `--failed`, and at most
-some with `--limit`. `--field price` compares only that field, and fields in
+Choose pages with `--url`, `--request`, `--callback`, `--tag` or `--failed`. `--limit N`
+replays at most N of them. `--field price` compares only that field, and fields in
 `BLACKBOX_IGNORE_FIELDS` never count. The spider gets the `-a` arguments of the crawl,
 which you can replace with `-a`.
 
@@ -65,6 +65,7 @@ def blackbox_replay_setup(self):
 
 - It cannot make new downloads. A page is `cannot replay` if its callback awaits a request
   that is not in the recording.
+- A page that an errback handled, such as a 404 page, is not replayed.
 - State that callbacks build up, such as a set of seen products, can differ, because
   only the saved pages are replayed.
 - If a script started the crawl, its spider arguments are not saved. Pass them with `-a`.

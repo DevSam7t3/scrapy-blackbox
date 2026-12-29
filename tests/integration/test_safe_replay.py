@@ -15,6 +15,7 @@ from typing import Any, ClassVar
 import pytest
 from scrapy import Request
 from scrapy.http import HtmlResponse, Response
+from scrapy.http.request import NO_CALLBACK
 from web_poet import HttpClient, HttpResponse, WebPage, field
 
 from scrapy_blackbox.replay import PageResult, ReplayOptions, replay
@@ -84,6 +85,90 @@ def test_an_awaited_follow_request_gets_its_recorded_answer(
 
     assert (result.outcome, result.error) == (Outcome.SAME, None)
     assert result.items[0]["price"] == "9.50"
+
+
+async def next_page(spider: Any, response: Response) -> Any:
+    return await response.follow("/stock?page=2")
+
+
+async def follow_twice(spider: Any, response: Response) -> Any:
+    page = await response.follow("/stock?page=2")
+    return await page.follow("/stock?page=3")
+
+
+async def replace_after(spider: Any, response: Response) -> Any:
+    request = Request(spider.site.url("/stock?page=2"))
+    await request
+    return await request.replace(url=spider.site.url("/stock?page=3"))
+
+
+async def replace_meanwhile(spider: Any, response: Response) -> Any:
+    request = Request(spider.site.url("/stock?page=2"))
+    others = [
+        request.replace(url=spider.site.url(f"/stock?page={number}"))
+        for number in (3, 4)
+    ]
+    download = spider.crawler.engine.download_async
+    pages = await asyncio.gather(*map(download, (request, *others)))
+    assert [page.url[-1] for page in pages] == ["2", "3", "4"]
+    return pages[-1]
+
+
+@pytest.mark.parametrize(
+    "load", [next_page, follow_twice, replace_after, replace_meanwhile]
+)
+def test_requests_that_come_from_others_get_their_own_answers(
+    record: Record, replay_offline: Replay, load: Any
+) -> None:
+    class Spider(SiteSpider):
+        async def parse(self, response: Response) -> AsyncIterator[Any]:
+            page = await load(self, response)
+            yield {"url": page.url, "price": page.css(".price::text").get()}
+
+    path = record(Spider)
+    with closing(sqlite3.connect(path)) as connection:
+        rows = connection.execute(
+            "SELECT kind, state, parent_id FROM requests WHERE url LIKE '%/stock%'"
+        ).fetchall()
+        ((start_id,),) = connection.execute(
+            "SELECT id FROM requests WHERE kind = 'start'"
+        ).fetchall()
+
+    assert set(rows) == {("inline", "done", start_id)}
+    (result,) = replay_offline(Spider, path)
+    assert (result.outcome, result.error) == (Outcome.SAME, None)
+
+
+class TokenMiddleware:
+    """Gets something for a request before it is downloaded."""
+
+    def __init__(self, crawler: Any) -> None:
+        self.crawler = crawler
+
+    @classmethod
+    def from_crawler(cls, crawler: Any) -> TokenMiddleware:
+        return cls(crawler)
+
+    async def process_request(self, request: Request) -> None:
+        if not request.url.endswith("/token"):
+            url = self.crawler.spider.site.url("/token")
+            token = request.replace(url=url, callback=NO_CALLBACK)
+            await self.crawler.engine.download_async(token)
+
+
+def test_a_middleware_that_downloads_something_first_does_not_hide_the_page(
+    crawl: Crawl, tmp_path: Path, replay_offline: Replay
+) -> None:
+    middlewares = {TokenMiddleware: 100}
+    path = record_with(
+        crawl, ProductSpider, tmp_path, DOWNLOADER_MIDDLEWARES=middlewares
+    )
+
+    (result,) = replay_offline(ProductSpider, path)
+
+    assert result.page.url.endswith("/product")
+    assert result.items
+    assert result.outcome is Outcome.SAME
 
 
 def test_an_old_recording_finds_answers_by_url(

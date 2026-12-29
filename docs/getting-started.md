@@ -11,17 +11,25 @@ If pip tries to compile `cryptography` (this happens on Intel Macs), add
 
 ## Repair a broken spider
 
-1. Add the add-on to the `settings.py` of your project:
+1. Add the add-on to the `settings.py` of your project. If it has a line
+   `ADDONS = {}` already, replace that one:
 
    ```python
    ADDONS = {"scrapy_blackbox.Addon": 500}
+   BLACKBOX_REQUIRED_FIELDS = {"*": ["name", "price"]}
    ```
+
+   The second line names the fields of your items that must never be empty. Without it, a
+   page with an empty price counts as good.
 
 2. Record a crawl. Nothing is recorded until you enable it:
 
    ```sh
    scrapy crawl shop -s BLACKBOX_ENABLED=1
    ```
+
+   At its end the log says `Saved the recording ...`. If it does not, the add-on is not
+   active.
 
 3. Ask what happened to a page:
 
@@ -53,10 +61,11 @@ If pip tries to compile `cryptography` (this happens on Intel Macs), add
    ```
 
    ```text
-   Replayed 312 pages of shop, run 20261227-091502-3f2a1c
-     same    270
-     fixed    41
-     broken    1
+   Replayed 62 pages of shop, run 20261227-091502-3f2a1c
+     same   20
+     fixed  41
+     broken  1
+   Note: 250 more pages cannot be replayed, because the recording does not have the body or the input that they need.
 
    broken: 1 page, parse_product: "name" is empty now
      https://shop.example/p/987
@@ -70,13 +79,17 @@ If pip tries to compile `cryptography` (this happens on Intel Macs), add
        price: (empty) -> 9.50
 
    Selectors that matched nothing on pages with a problem:
-     shop/spiders/shop.py:13  h1.title::text  1 of 312 pages of parse_product
+     shop/spiders/shop.py:13  h1.title::text  1 of 62 pages of parse_product
    ```
 
-Say which fields must never be empty:
+   Most good pages are not saved, so the others cannot be replayed. To keep every page, set
+   `BLACKBOX_BODY = "all"`.
+
+`"*"` stands for every class of items. To say it for each class, use its name, and `"dict"`
+for items that are a `dict`:
 
 ```python
-BLACKBOX_REQUIRED_FIELDS = {"ProductItem": ["name", "price"]}
+BLACKBOX_REQUIRED_FIELDS = {"ProductItem": ["name", "price"], "dict": ["url"]}
 ```
 
 The recorder also learns by itself which fields are normally filled. See

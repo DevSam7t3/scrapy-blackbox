@@ -26,7 +26,7 @@ network.
 </p>
 
 <p align="center">
-  <img alt="A report: 60 of 63 pages need attention, because the price is empty. After the last change, 37 are fixed." src="https://raw.githubusercontent.com/DevSam7t3/scrapy-blackbox/main/docs/images/report-overview.png" width="880" />
+  <img alt="A report: 60 of 63 pages need attention, because the price is empty. After the last change of the code, all 60 are fixed." src="https://raw.githubusercontent.com/DevSam7t3/scrapy-blackbox/main/docs/images/report-overview.png" width="880" />
 </p>
 
 ---
@@ -43,12 +43,12 @@ Requires **Python 3.11+** and **Scrapy 2.20+**.
 
 ## Quick start
 
-Add it to the `settings.py` of your project:
+In the `settings.py` of your project, replace `ADDONS = {}` or add:
 
 ```python
 ADDONS = {"scrapy_blackbox.Addon": 500}
 BLACKBOX_ENABLED = True
-BLACKBOX_REQUIRED_FIELDS = {"ProductItem": ["name", "price"]}
+BLACKBOX_REQUIRED_FIELDS = {"*": ["name", "price"]}  # must never be empty
 ```
 
 Crawl as always, and ask what went wrong:
@@ -143,10 +143,10 @@ is suddenly empty, the crawl ends with a
 | Topic | Pages |
 |---|---|
 | Start | [Getting started](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/getting-started.md) · [Commands](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/commands.md) |
-| Repair | [Replay](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/replay.md) · [Compare and speed](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/diff-and-slow.md) · [HTML report](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/report.md) |
-| Watch | [Field warnings](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/field-warnings.md) · [Recordings from a server](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/servers.md) |
+| Repair | [Replay](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/replay.md) · [Empty fields and slow crawls](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/diff-and-slow.md) · [HTML report](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/report.md) |
+| Automate | [Field warnings](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/field-warnings.md) · [Recordings from a server](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/servers.md) |
 | Configure | [Settings](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/settings.md) · [Rules and metadata](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/rules-and-metadata.md) |
-| Know | [Privacy](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/privacy.md) · [Limits](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/limits.md) |
+| Good to know | [Privacy](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/privacy.md) · [Limits](https://github.com/DevSam7t3/scrapy-blackbox/blob/main/docs/limits.md) |
 
 ---
 

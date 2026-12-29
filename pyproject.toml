@@ -39,7 +39,7 @@ Issues = "https://github.com/DevSam7t3/scrapy-blackbox/issues"
 Changelog = "https://github.com/DevSam7t3/scrapy-blackbox/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/docs", "/CHANGELOG.md", "/CONTRIBUTING.md"]
+include = ["/src", "/tests", "/docs", "/CHANGELOG.md", "/CONTRIBUTING.md", "/CODE_OF_CONDUCT.md", "/SECURITY.md"]
 
 [dependency-groups]
 dev = [

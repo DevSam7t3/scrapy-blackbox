@@ -3,31 +3,27 @@
 from __future__ import annotations
 
 import re
+from argparse import ArgumentParser
 from dataclasses import fields
 from pathlib import Path
 
 import pytest
+from scrapy.settings import Settings
 
-from scrapy_blackbox.commands.blackbox import SUBCOMMANDS
+from scrapy_blackbox.commands.blackbox import SUBCOMMANDS, BlackboxCommand
 from scrapy_blackbox.config import Config
+from scrapy_blackbox.options import META_OPTIONS
 
 ROOT = Path(__file__).parent.parent.parent
 DOCS = sorted((ROOT / "docs").glob("*.md"))
 REPOSITORY = "https://github.com/DevSam7t3/scrapy-blackbox/blob/main/"
 PICTURES = "https://raw.githubusercontent.com/DevSam7t3/scrapy-blackbox/main/"
 
-METADATA = [
-    "record",
-    "body",
-    "sample",
-    "key",
-    "tags",
-    "note",
-    "required",
-    "redact",
-    "report",
-    "inherit",
-]
+METADATA = sorted(META_OPTIONS)
+
+# Scrapy adds these to every command.
+OF_SCRAPY = {"--help", "--logfile", "--loglevel", "--nolog", "--profile", "--pidfile"}
+OF_SCRAPY |= {"--set", "--pdb"}
 
 
 def read(name: str) -> str:
@@ -57,6 +53,22 @@ def test_each_command_is_explained_and_has_an_example(name: str) -> None:
 
     assert f"\n## {name}\n" in text
     assert f"\nscrapy blackbox {name}" in text
+
+
+def test_each_option_of_the_commands_is_explained() -> None:
+    parser = ArgumentParser(conflict_handler="resolve")
+    command = BlackboxCommand()
+    command.settings = Settings()
+    command.add_options(parser)
+    names = {
+        action.option_strings[-1] for action in parser._actions if action.option_strings
+    }
+
+    text = read("docs/commands.md")
+
+    assert "--field" in names
+    missing = {name for name in names - OF_SCRAPY if name not in text}
+    assert not missing
 
 
 @pytest.mark.parametrize("name", METADATA)

@@ -1,4 +1,4 @@
-# Compare and speed
+# Empty fields and slow crawls
 
 ## Find out why a field is empty
 
@@ -37,8 +37,9 @@ What differs inside of div.product  (- good page, + bad page):
 - The bad page is the newest one of the run that lacks the field, or the one whose URL you
   give. Without `--field` it is a required field, or one that the run lost.
 - The good page has the same item in an earlier run, or else another item of the same
-  callback. On a list, only the part of the page around the item is compared. The last good pages are [never deleted](limits.md#disk-space), so there is one even
-  if the site has been broken for weeks.
+  callback. On a list, only the part of the page around the item is compared. The last good
+  pages are [never deleted](limits.md#disk-space), so there is one even if the site has been
+  broken for weeks.
 - It works with HTML, XML and JSON. Only tags, ids, classes and a few attributes such as
   `itemprop` are compared, and not the text.
 - **The cause is likely, not certain.** If the pages do not show it, for example because the
@@ -63,9 +64,9 @@ scrapy blackbox slow shop
 ```
 
 ```text
-shop, run 20261227-091502-3f2a1c: 4 min 10 s
+shop, run 20261227-091502-3f2a1c: 5 min 14 s
 
-Likely bottleneck: the limits of the project, for 95% of the crawl. Requests were ready, but
+Likely bottleneck: the limits of the project, for 93% of the crawl. Requests were ready, but
 had to wait for the download delay or for a free place.
 This run had DOWNLOAD_DELAY=1, CONCURRENT_REQUESTS=16, CONCURRENT_REQUESTS_PER_DOMAIN=2.
 

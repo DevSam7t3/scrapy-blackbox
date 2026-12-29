@@ -27,8 +27,9 @@ BLACKBOX_REDACT_HEADERS = ["X-Internal-Key"]
 BLACKBOX_REDACT_META = ["login"]  # in meta and cb_kwargs
 ```
 
-To save no pages at all, set `BLACKBOX_BODY = "none"`. To save no data at all, only what
-happened, set `BLACKBOX_RECORD = "events"`.
+To save no pages at all, set `BLACKBOX_BODY = "none"`. To save no items, pages and
+arguments either, set `BLACKBOX_RECORD = "events"`. The recording still has URLs and the texts
+of errors, which can contain private data.
 
 ## Before you share a recording
 

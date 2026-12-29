@@ -52,8 +52,20 @@ class Context:
             folders = sorted(path for path in self.folder.glob("*") if path.is_dir())
         found = [runs for path in folders if (runs := list_runs(path))]
         if not found:
-            raise CommandError(f"No recordings in {self.folder}")
+            raise CommandError(self._nothing_text(spider))
         return found
+
+    def _nothing_text(self, spider: str | None) -> str:
+        if spider is None or not self.folder.is_dir():
+            return f"No recordings in {self.folder}"
+        names = {
+            run.row["spider"]
+            for path in self.folder.iterdir()
+            for run in list_runs(path)[:1]
+            if run.row.get("spider")
+        }
+        known = f". It has: {', '.join(sorted(names))}" if names else ""
+        return f"No recordings of {spider} in {self.folder}{known}"
 
     def _run_in_file(self, spider: str | None) -> Run:
         path = Path(self.options.file).expanduser()

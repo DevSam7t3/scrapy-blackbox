@@ -93,12 +93,15 @@ def _decode_columns(data: Any) -> Any:
         return [_decode_columns(element) for element in data]
     if not isinstance(data, dict):
         return data
-    return {
+    decoded = {
         name.removesuffix("_json"): json.loads(value)
         if name.endswith("_json") and value is not None
         else _decode_columns(value)
         for name, value in data.items()
     }
+    if isinstance(decoded.get("callback"), str):
+        decoded["callback"] = callback_text(decoded["callback"])
+    return decoded
 
 
 def _paragraphs(explanation: Explanation) -> list[str]:

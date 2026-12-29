@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -172,3 +173,33 @@ def test_wrong_usage(folder: Path, arguments: list[str]) -> None:
 def test_an_invalid_setting_is_explained(folder: Path) -> None:
     with pytest.raises(UsageError, match="BLACKBOX_KEEP_RUNS must be"):
         execute(folder, "runs", BLACKBOX_KEEP_RUNS=0)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "text"),
+    [
+        (["clean", "shop", "--run", "2026", "--all", "--yes"], "--run"),
+        (["runs", "--run", "2026"], "--run"),
+        (["repaly", "shop"], "There is no command repaly"),
+        (["replay"], "Name the spider"),
+        (["slow", "shop", "extra"], "extra"),
+    ],
+)
+def test_a_wrong_command_says_what_is_wrong(
+    tmp_path: Path, arguments: list[str], text: str
+) -> None:
+    with pytest.raises(UsageError, match=text) as error:
+        execute(tmp_path, *arguments)
+
+    assert not error.value.print_help
+
+
+def test_a_misspelt_spider_names_the_others(tmp_path: Path, capsys: Any) -> None:
+    (tmp_path / "shop").mkdir()
+    recording = Path(__file__).parent.parent / "old_recordings" / "0.4.0a1.db"
+    shutil.copy(recording, tmp_path / "shop")
+
+    assert execute(tmp_path, "slow", "shpo") == 2
+    text = capsys.readouterr().out
+    assert "No recordings of shpo" in text
+    assert "It has: shop" in text

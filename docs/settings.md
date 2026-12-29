@@ -8,10 +8,10 @@ value that is not allowed stops the spider at the start.
 | `BLACKBOX_ENABLED` | `False` | Turns recording on |
 | `BLACKBOX_RECORD` | `"full"` | How much to record: `"none"`, `"failures"`, `"events"` or `"full"` |
 | `BLACKBOX_BODY` | `"smart"` | Which pages to keep: `"none"`, `"smart"` or `"all"` |
-| `BLACKBOX_SAMPLE` | `0.01` | The share of good pages that `smart` keeps |
+| `BLACKBOX_SAMPLE` | `0.01` | The share of good pages that `smart` keeps, except with the level `failures` |
 | `BLACKBOX_FIRST_N` | `20` | The first good pages of each callback, which are always kept |
 | `BLACKBOX_RULES` | `[]` | Other options for some requests. See [Rules](rules-and-metadata.md) |
-| `BLACKBOX_REQUIRED_FIELDS` | `{}` | Fields that must not be empty, for each item class or `"*"` |
+| `BLACKBOX_REQUIRED_FIELDS` | `{}` | Fields that must not be empty, for each item class. The class of a dict is `"dict"`, and `"*"` fits all |
 | `BLACKBOX_WATCH_FIELDS` | `True` | Warns if a field is suddenly empty. See [Field warnings](field-warnings.md) |
 | `BLACKBOX_IGNORE_FIELDS` | `[]` | Fields that a replay does not compare, such as a date |
 | `BLACKBOX_EMPTY_IS_FAILURE` | `True` | A callback that yields nothing counts as a failure |
@@ -20,7 +20,7 @@ value that is not allowed stops the spider at the start.
 | `BLACKBOX_REPORT` | `"off"` | Write a [report](report.md) after each crawl: `"off"`, `"failures"` or `"always"` |
 | `BLACKBOX_REPORT_MAX_MB` | `25` | The size limit of a report |
 | `BLACKBOX_REPORT_BODIES` | `True` | Put saved pages in the report |
-| `BLACKBOX_KEEP_RUNS` | `10` | How many runs to keep for each spider, besides protected ones |
+| `BLACKBOX_KEEP_RUNS` | `10` | How many older runs to keep for each spider when a new one starts, besides protected ones |
 | `BLACKBOX_MAX_RUN_MB` | `500` | The size limit of a run |
 | `BLACKBOX_MAX_BODY_KB` | `5120` | Larger pages are recorded without their body |
 | `BLACKBOX_BUFFER_MB` | `64` | Memory for pages that wait to be saved |
@@ -55,7 +55,6 @@ For a large crawl every night, keep the failures and get a report about them:
 BLACKBOX_ENABLED = True
 BLACKBOX_RECORD = "failures"
 BLACKBOX_FIRST_N = 50  # good pages of each callback, to compare with
-BLACKBOX_SAMPLE = 0.001
 BLACKBOX_REQUIRED_FIELDS = {"ProductItem": ["name", "price"], "*": ["url"]}
 BLACKBOX_REPORT = "failures"
 BLACKBOX_REPORT_MAX_MB = 10

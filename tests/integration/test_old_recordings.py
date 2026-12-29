@@ -1,12 +1,17 @@
-"""Every command must work with the recordings of every earlier version.
+"""The commands must work with the recordings of every earlier version.
 
-``tests/old_recordings`` has the same small crawl, recorded by each release. Add one for
-each release whose recordings are different.
+``tests/old_recordings`` has the same small crawl, recorded by each release. See
+``make.py`` there to add one.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
@@ -18,6 +23,7 @@ from scrapy.http import Response, TextResponse
 from scrapy_blackbox.replay.compare import Outcome
 from tests.commands import execute
 from tests.integration.conftest import Replay
+from tests.old_recordings import make
 
 RECORDINGS = sorted((Path(__file__).parent.parent / "old_recordings").glob("*.db"))
 
@@ -69,6 +75,7 @@ def test_there_are_recordings() -> None:
         (["why", "shop", f"{SITE}/gone"], 1, "404"),
         (["diff", "shop", "--field", "price"], 1, "div.product > p.cost"),
         (["slow", "shop"], 0, "Time of one request"),
+        (["show", "shop", f"{SITE}/p/1", "--json"], 0, "Relay 1"),
     ],
 )
 def test_the_commands(
@@ -106,3 +113,36 @@ def test_a_replay(recording: Path, replay_offline: Replay) -> None:
     assert outcomes["1"] is Outcome.SAME
     assert outcomes["2"] is Outcome.FIXED
     assert outcomes["3"] is Outcome.SAME
+
+
+def test_a_folder_with_runs_of_all_versions(tmp_path: Path, capsys: Any) -> None:
+    folder = tmp_path / "shop"
+    folder.mkdir()
+    for number, path in enumerate(RECORDINGS):
+        shutil.copy(path, folder / f"2020010{number + 1}-000000-aaaaaa.db")
+    capsys.readouterr()
+
+    assert execute(tmp_path, "runs", "--json") == 0
+    runs = json.loads(capsys.readouterr().out)
+    assert {run["failures"] for run in runs} == {3}
+    assert len(runs) == len(RECORDINGS)
+    assert execute(tmp_path, "accept", "shop") == 0
+    # The newest one is also the last with good pages.
+    assert execute(tmp_path, "clean", "shop", "--yes", BLACKBOX_KEEP_RUNS=2) == 0
+    assert len(list(folder.glob("*.db"))) == 2
+
+
+def test_the_script_still_makes_one(tmp_path: Path) -> None:
+    script = Path(make.__file__)
+    copy = tmp_path / "make.py"
+    copy.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
+
+    environment = os.environ | {"PYTHONPATH": str(script.parents[2] / "src")}
+    subprocess.run(
+        [sys.executable, str(copy), "new"], check=True, timeout=60, env=environment
+    )
+
+    data = (tmp_path / "new.db").read_bytes()
+    assert str(tmp_path).encode() not in data
+    assert platform.node().encode() not in data
+    assert b"secret" not in data

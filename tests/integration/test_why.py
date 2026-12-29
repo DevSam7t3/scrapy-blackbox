@@ -312,7 +312,10 @@ def test_several_matches_are_listed(why: Why, shop: tuple[Path, Site]) -> None:
     header, first, second = output.splitlines()
 
     assert code == 2
-    assert header == "2 requests match. Choose one with --request:"
+    assert (
+        header == "No request has exactly this URL. 2 differ only in their query. "
+        "Choose one with --request:"
+    )
     assert first.endswith("/both?n=1")
     request_id = second.split()[0]
     assert execute(shop[0], "why", "site", "--request", request_id) == 0
@@ -772,7 +775,7 @@ def test_many_matches_are_listed_as_data_too(ask: Ask) -> None:
 
     answer = ask(ManySpider, "/many")
 
-    assert answer["error"].startswith("25 requests match")
+    assert answer["error"].startswith("No request has exactly this URL. 25 differ")
     assert answer["error"].endswith("... and 5 more")
     assert [m["url"].rpartition("=")[2] for m in answer["matches"]] == [
         str(number) for number in range(20)
