@@ -13,3 +13,5 @@ dist/
 *.db
 *.db-shm
 *.db-wal
+# These are made up. See tests/integration/test_old_recordings.py.
+!tests/old_recordings/*.db

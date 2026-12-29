@@ -5,6 +5,16 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Documentation pages in `docs/`, with an example for every setting, metadata key and
+  command.
+
+### Fixed
+
+- A page whose callback awaits `response.follow(...)` can be replayed. Its request was
+  mistaken for a retry.
+
 ## [0.4.0a1] - 2026-12-29
 
 ### Added

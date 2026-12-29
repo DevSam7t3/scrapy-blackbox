@@ -684,7 +684,9 @@ class Recorder:
         previous = self._parent_of(request, None)
         waiting = self._waiting_callback()
         is_awaited_again = waiting is not None and waiting.id == request.id
-        if previous is not None and not is_awaited_again:
+        # Scrapy also sets the parent of a request from ``response.follow``.
+        is_attempt = previous is not None and previous is not waiting
+        if previous is not None and is_attempt and not is_awaited_again:
             # An attempt of an inline request that was retried or redirected.
             record = self._register(request, previous, Kind.OTHER)
             record.awaited_by = previous.awaited_by

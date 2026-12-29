@@ -70,6 +70,22 @@ def test_an_inline_request_gets_its_recorded_answer(
     assert result.items[0]["price"] == "9.50"
 
 
+@pytest.mark.parametrize("path", ["/stock", "/redirect", "/flaky"])
+def test_an_awaited_follow_request_gets_its_recorded_answer(
+    record: Record, replay_offline: Replay, path: str
+) -> None:
+    class Spider(SiteSpider):
+        async def parse(self, response: Response) -> AsyncIterator[Any]:
+            # Scrapy sets the parent of this request itself.
+            stock = await response.follow(path)
+            yield {"price": stock.css(".price::text").get()}
+
+    (result,) = replay_offline(Spider, record(Spider))
+
+    assert (result.outcome, result.error) == (Outcome.SAME, None)
+    assert result.items[0]["price"] == "9.50"
+
+
 def test_an_old_recording_finds_answers_by_url(
     record: Record, replay_offline: Replay
 ) -> None:
