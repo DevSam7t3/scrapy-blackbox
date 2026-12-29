@@ -32,6 +32,10 @@ What differs inside of div.product  (- good page, + bad page):
     h1.name
 -   p.price   <- here
 +   p.cost   <- here
+
+Suggestion: response.css(".cost::text").get()
+  It finds a value in all 21 saved pages without "price" that were tried.
+  In 20 of them an earlier run had the same value.
 ```
 
 - The bad page is the newest one of the run that lacks the field, or the one whose URL you
@@ -45,7 +49,23 @@ What differs inside of div.product  (- good page, + bad page):
 - **The cause is likely, not certain.** If the pages do not show it, for example because the
   spider calculates the value, the answer is "unknown".
 
-The answers mean:
+### The suggested selector
+
+If the bad page has the value, `diff` looks for a selector that gets it. It tries each one on up
+to 20 other pages with the same problem, and compares the values with those of earlier runs. If
+none works on nearly all of them, there is no suggestion.
+
+- It prefers names that say what an element is, such as `itemprop`, the class `price-now` or the
+  label of a table row. Generated names such as `css-1x9k` are never used.
+- On a list, the selector belongs in the loop over the items, so it starts with `item`.
+- For JSON it suggests a path for `response.jmespath()`.
+- If a site has an old and a new form of its pages at the same time, it says for how many the
+  old selector is still needed.
+- **It is a proposal.** Put it in your spider, and check it with
+  [`replay`](replay.md) on all saved pages.
+
+### What the answers mean
+
 
 | Likely cause | What the pages show |
 |---|---|

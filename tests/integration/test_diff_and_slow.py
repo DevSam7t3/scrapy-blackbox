@@ -97,6 +97,9 @@ def test_a_renamed_class_with_a_protected_run_as_the_good_example(
     text = capsys.readouterr().out
     assert "Likely cause: the selector." in text
     assert "+   p.cost   <- here" in text
+    assert """Suggestion: response.css(".cost::text").get()""" in text
+    assert "It finds a value in all 3 saved pages" in text
+    assert "In 3 of them an earlier run had the same value." in text
     assert "Try your code on it: scrapy blackbox replay site --run" in text
 
 

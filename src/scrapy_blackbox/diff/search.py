@@ -29,6 +29,12 @@ LAST_WITH_SPACES = "\u2e7f"
 # What a number can have next to it, such as "EUR", and still look like a price.
 MAX_LETTERS_AROUND_NUMBER = 4
 
+# A text with more letters is a name, also if it has a number, such as "Part 2".
+MAX_LETTERS_OF_NUMBER = 12
+
+# Menus often repeat the name of the page.
+_NAVIGATION = re.compile(r"^(nav|header|footer)\b|breadcrumb|\bmenu\b", re.IGNORECASE)
+
 _NUMBER = re.compile(r"\d[\d.,'\s]*")
 _PRICE = re.compile(r"\D{1,4}?(\d[\d.,]*\d)|(\d[\d.,]*\d)\D{1,4}")
 # The names of attributes in a label say nothing about the value, such as [name="x"].
@@ -139,16 +145,30 @@ def only_exact(places: list[Place]) -> list[Place]:
     return exact or places
 
 
-def rank(place: Place, field: str) -> tuple[bool, bool, bool, bool, bool]:
+def rank(place: Place, field: str) -> tuple[bool, ...]:
     """Spiders mostly read elements of the page itself, named like the field."""
     label = _ATTRIBUTE_NAME.sub("[", place.node.label.casefold())
-    words = [word for word in re.split(r"[\W_]+", field.casefold()) if word]
+    words = words_of(field)
     return (
         place.node.is_code,
         any(node.label == "head" for node in place.node.path()),
+        any(_NAVIGATION.search(node.label) for node in place.node.path(place.scope)),
         not any(word in label for word in words),
         not place.is_exact,
         place.attribute is not None,
+    )
+
+
+def words_of(field: str) -> list[str]:
+    return [word for word in re.split(r"[\W_]+", field.casefold()) if word]
+
+
+def is_value(text: str, value: Any) -> bool:
+    """Whether a text is or contains an encoded value of an item."""
+    text = text.casefold()
+    return any(
+        text == each or (len(each) >= MIN_LENGTH_IN_TEXT and _contains(text, each))
+        for each in map(str.casefold, spellings(value))
     )
 
 
@@ -159,7 +179,8 @@ def looks_like(text: str, example: str) -> bool:
     """
     if not text:
         return False
-    if _NUMBER.search(example) is None:
+    is_number = _NUMBER.search(example) is not None
+    if not is_number or _count_letters(example) > MAX_LETTERS_OF_NUMBER:
         return True
     return _NUMBER.search(text) is not None and (
         _count_letters(text) <= _count_letters(example) + MAX_LETTERS_AROUND_NUMBER

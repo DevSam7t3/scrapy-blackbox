@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+from dataclasses import asdict
 from typing import Any
 
 from scrapy_blackbox.commands.common import FAILURE_FOUND, CommandError, Context
@@ -12,15 +13,20 @@ from scrapy_blackbox.diff import (
     Comparison,
     Example,
     Finding,
+    Suggestion,
     compare,
     find_bad,
     find_good,
+    more_bad,
+    more_good,
+    suggest,
 )
 from scrapy_blackbox.diff.outline import shorten_lines
 from scrapy_blackbox.diff.search import Place
 from scrapy_blackbox.explain import gaps
 from scrapy_blackbox.inputs import callback_text
 from scrapy_blackbox.outcomes import BODY_TEXTS, BodyState
+from scrapy_blackbox.store.runs import Run
 from scrapy_blackbox.text import (
     columns,
     json_text,
@@ -33,6 +39,12 @@ from scrapy_blackbox.text import (
 
 # How much of a long path is shown.
 LAST_LABELS = 5
+
+# On how many other pages or items a suggested selector is tried.
+MAX_TO_TRY = 20
+
+# With these causes the bad page has a value that a selector can find.
+CAUSES_WITH_VALUE = (Cause.MOVED, Cause.SAME_PLACE)
 
 
 def diff(context: Context, arguments: list[str]) -> int:
@@ -63,12 +75,68 @@ def diff(context: Context, arguments: list[str]) -> int:
             "No earlier run has a saved page with this field for the same item, so "
             "this compares it with another item of the same callback."
         )
+    suggestion = _suggest(comparison, earlier_runs)
     if options.json:
-        print(json_text(_to_json(comparison) | {"notes": notes}))
+        data = _to_json(comparison) | {
+            "suggestion": _suggestion_json(suggestion),
+            "notes": notes,
+        }
+        print(json_text(data))
     else:
-        text = "\n\n".join(_paragraphs(comparison, notes))
+        paragraphs = _paragraphs(comparison, notes)
+        if suggestion is not None:
+            paragraphs.append(_suggestion_text(suggestion, bad))
+        text = "\n\n".join(paragraphs)
         print(f"{text}\n\n{_next_step(context, arguments[0], bad)}")
     return FAILURE_FOUND
+
+
+def _suggest(comparison: Comparison, earlier_runs: list[Run]) -> Suggestion | None:
+    finding, bad = comparison.finding, comparison.bad
+    if finding.cause not in CAUSES_WITH_VALUE or finding.bad_place is None:
+        return None
+    others = more_bad(bad, earlier_runs, MAX_TO_TRY)
+    good = more_good(bad, MAX_TO_TRY)
+    return suggest(
+        finding.bad_place,
+        bad,
+        others,
+        good,
+        is_confirmed=finding.has_same_value and comparison.is_same_item,
+    )
+
+
+def _suggestion_text(suggestion: Suggestion, bad: Example) -> str:
+    receiver = "item" if suggestion.is_in_item else "response"
+    what = "items of the list" if suggestion.is_in_item else "saved pages"
+    tried = _share(suggestion.n_found, suggestion.n_tried)
+    lines = [
+        one_line(f"Suggestion: {receiver}.{suggestion.query.code}"),
+        f"  It finds a value in {tried} {what} "
+        f'without "{one_line(bad.field)}" that were tried.',
+    ]
+    if suggestion.is_in_item:
+        lines[0] += "   (in the loop over the items)"
+    if confirmed := suggestion.n_confirmed:
+        lines.append(f"  In {confirmed} of them an earlier run had the same value.")
+    if suggestion.n_found_in_good < suggestion.n_good:
+        lines.append(
+            f"  Of {suggestion.n_good} that have the field it only works in "
+            f"{suggestion.n_found_in_good}, so keep the old selector for the others."
+        )
+    return "\n".join(lines)
+
+
+def _share(count: int, total: int) -> str:
+    return f"all {total}" if count == total else f"{count} of {total}"
+
+
+def _suggestion_json(suggestion: Suggestion | None) -> dict[str, Any] | None:
+    if suggestion is None:
+        return None
+    data = asdict(suggestion)
+    query = data.pop("query")
+    return {"code": suggestion.query.code, **query, **data}
 
 
 def _named_page(context: Context, arguments: list[str]) -> tuple[str | None, list[str]]:

@@ -5,6 +5,16 @@ and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `scrapy blackbox diff` suggests a selector for a value that has moved. It is tried on the
+  other saved pages with the same problem first, and compared with the values of earlier runs.
+
+### Changed
+
+- `diff` prefers headings to menus and breadcrumbs, and no longer takes a name with a number in
+  it for a price.
+
 ## [0.4.1] - 2026-12-29
 
 The first release that is not an alpha. It has everything of the alpha releases below, and

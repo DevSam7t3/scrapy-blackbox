@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import zlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -85,10 +85,10 @@ def find_bad(
             items = _items(recording, page)
             for name, item_class in _fields_to_try(field, items, lost, names[-1]):
                 fitting = [i for i in items if item_class in (None, i.item_class)]
-                example = _lacking(run, page, fitting, name, known)
-                if example is None:
+                examples = _all_lacking(run, page, fitting, name, known)
+                if not examples:
                     continue
-                example = _with_body(recording, example)
+                example = _with_body(recording, examples[0])
                 if _is_best(example):
                     return example
                 if best is None or _usefulness(example) > _usefulness(best):
@@ -127,6 +127,62 @@ def find_good(bad: Example, earlier_runs: list[Run]) -> tuple[Example | None, bo
     return None, False
 
 
+def more_bad(
+    bad: Example, earlier_runs: list[Run], limit: int
+) -> list[tuple[Example, Any]]:
+    """Other items with the same problem, with the value that an earlier run knows."""
+    known = _fields_of_kinds([bad.run, *earlier_runs])
+
+    def choose(page: Row, items: list[_Item]) -> list[Example]:
+        fitting = [i for i in items if bad.item_class in (None, i.item_class)]
+        return _all_lacking(bad.run, page, fitting, bad.field, known)
+
+    found = _more(bad, choose, limit)
+    return [(example, _known_value(example, earlier_runs)) for example in found]
+
+
+def more_good(bad: Example, limit: int) -> list[Example]:
+    """Items of the same run and callback that have the field."""
+
+    def choose(page: Row, items: list[_Item]) -> list[Example]:
+        return _all_filled(bad.run, page, items, bad)
+
+    return _more(bad, choose, limit)
+
+
+def _more(
+    bad: Example, choose: Callable[[Row, list[_Item]], list[Example]], limit: int
+) -> list[Example]:
+    """Items from the bad page and others of its callback, if the body is saved.
+
+    Each page only gives some of them, so that a long list is not all there is.
+    """
+    found: list[Example] = []
+    own = (bad.page["request_id"], bad.position)
+    with open_recording(bad.run.path) as connection:
+        recording = Recording(connection)
+        for page in map(dict, connection.execute(PAGES)):
+            if len(found) >= limit:
+                break
+            if page["callback"] != bad.page["callback"]:
+                continue
+            examples = [
+                example
+                for example in choose(page, _items(recording, page))
+                if (page["request_id"], example.position) != own
+            ][: max(1, limit // 2)]
+            if examples and (body := _with_body(recording, examples[0]).body):
+                found += [replace(example, body=body) for example in examples]
+    return found[:limit]
+
+
+def _known_value(example: Example, earlier_runs: list[Run]) -> Any:
+    for run in earlier_runs:
+        if (same := _same_item(run, example)) is not None:
+            return same.value
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class _Item:
     item_class: str
@@ -159,10 +215,10 @@ def _fields_of_kinds(runs: Iterable[Run]) -> dict[Kind, set[str]]:
     return known
 
 
-def _lacking(
+def _all_lacking(
     run: Run, page: Row, items: list[_Item], field: str, known: dict[Kind, set[str]]
-) -> Example | None:
-    """The page as an example, if an item lacks the field.
+) -> list[Example]:
+    """An example for each item of the page that lacks the field.
 
     Other kinds of items never have it, and that is no problem.
     """
@@ -174,8 +230,9 @@ def _lacking(
     candidates = [item for item in items if should_have(item)]
     lacking = [item for item in candidates if is_empty(item.data.get(field))]
     if lacking:
-        example = _example(run, page, field, lacking[0], items)
-        return replace(example, n_lacking=len(lacking), n_items=len(candidates))
+        n_lacking, n_items = len(lacking), len(candidates)
+        examples = [_example(run, page, field, item, items) for item in lacking]
+        return [replace(e, n_lacking=n_lacking, n_items=n_items) for e in examples]
     yields_field = any(
         name == page["callback"] and field in fields
         for (name, _), fields in known.items()
@@ -185,8 +242,8 @@ def _lacking(
         & set(json.loads(page["reasons_json"] or "[]"))
     )
     if not items and yields_field and has_no_item:
-        return Example(run, page, field, None)
-    return None
+        return [Example(run, page, field, None)]
+    return []
 
 
 def _usefulness(example: Example) -> tuple[bool, bool]:
@@ -299,11 +356,17 @@ def _similar_item(run: Run, bad: Example) -> Example | None:
 
 def _filled(recording: Recording, run: Run, page: Row, bad: Example) -> Example | None:
     """The page as an example, if an item has the field and the body is saved."""
-    items = _items(recording, page)
-    for item in items:
-        is_same_class = bad.item_class in (None, item.item_class)
-        if is_same_class and not is_empty(item.data.get(bad.field)):
-            example = _example(run, page, bad.field, item, items)
-            example = _with_body(recording, example)
-            return None if example.body is None else example
-    return None
+    examples = _all_filled(run, page, _items(recording, page), bad)
+    if not examples:
+        return None
+    example = _with_body(recording, examples[0])
+    return None if example.body is None else example
+
+
+def _all_filled(run: Run, page: Row, items: list[_Item], bad: Example) -> list[Example]:
+    return [
+        _example(run, page, bad.field, item, items)
+        for item in items
+        if bad.item_class in (None, item.item_class)
+        and not is_empty(item.data.get(bad.field))
+    ]

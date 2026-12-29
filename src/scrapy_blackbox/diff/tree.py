@@ -32,6 +32,8 @@ class Node:
     full_text: str = ""
     attributes: dict[str, str] = field(default_factory=dict)
     is_code: bool = False
+    # The element of lxml, or None in JSON data
+    element: Any = None
 
     def path(self, top: Node | None = None) -> list[Node]:
         """The nodes from the root to this one, or those below ``top``."""
@@ -79,7 +81,7 @@ def one_space(text: str) -> str:
 
 
 def _from_element(root: Any) -> Node:
-    tree = Node(_label(root))
+    tree = Node(_label(root), element=root)
     waiting = [(root, tree)]
     in_order = []
     while waiting:
@@ -93,7 +95,7 @@ def _from_element(root: Any) -> Node:
         for child in element:
             # Comments have a function instead of a name.
             if isinstance(child.tag, str):
-                child_node = Node(_label(child), parent=node)
+                child_node = Node(_label(child), parent=node, element=child)
                 node.children.append(child_node)
                 waiting.append((child, child_node))
             parts.append(child.tail or "")
