@@ -8,6 +8,7 @@
   <a href="https://github.com/DevSam7t3/scrapy-blackbox/actions/workflows/ci.yml"><img alt="Tests" src="https://shieldcn.dev/github/DevSam7t3/scrapy-blackbox/ci.svg?theme=zinc&amp;split=true&amp;logo=github" /></a>
   <a href="https://pypi.org/project/scrapy-blackbox/"><img alt="Version on PyPI" src="https://shieldcn.dev/pypi/scrapy-blackbox.svg?split=true" /></a>
   <a href="https://pypi.org/project/scrapy-blackbox/"><img alt="Python 3.11 or later" src="https://shieldcn.dev/pypi/python/scrapy-blackbox.svg?split=true" /></a>
+  <a href="https://pepy.tech/projects/scrapy-blackbox"><img alt="Downloads from PyPI, including mirrors" src="https://shieldcn.dev/badge/dynamic/json.svg?url=https%3A%2F%2Fimg.shields.io%2Fpepy%2Fdt%2Fscrapy-blackbox.json&amp;query=%24.value&amp;label=downloads&amp;split=true" /></a>
   <a href="https://scrapy.org"><img alt="Scrapy 2.20 or later" src="https://shieldcn.dev/badge/scrapy-2.20%2B-3f3f46.svg?split=true&amp;logo=scrapy" /></a>
   <a href="https://github.com/DevSam7t3/scrapy-blackbox/blob/main/LICENSE"><img alt="MIT license" src="https://shieldcn.dev/github/license/DevSam7t3/scrapy-blackbox.svg?split=true" /></a>
 </p>
